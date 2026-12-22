@@ -50,6 +50,13 @@ impl Repository {
 pub struct RepoId(PathBuf);
 
 impl RepoId {
+    /// Rebuilds a key from a stored common-dir path, for example one read
+    /// back from a saved session. The directory may have moved since, so a
+    /// restored key must be confirmed against [`discover`] before use.
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        RepoId(path.into())
+    }
+
     pub fn as_path(&self) -> &Path {
         &self.0
     }
@@ -59,6 +66,11 @@ impl RepoId {
 pub struct WorktreeId(PathBuf);
 
 impl WorktreeId {
+    /// Rebuilds a key from a stored git-dir path; see [`RepoId::from_path`].
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        WorktreeId(path.into())
+    }
+
     pub fn as_path(&self) -> &Path {
         &self.0
     }

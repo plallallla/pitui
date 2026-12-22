@@ -10,6 +10,7 @@ mod history;
 mod keys;
 mod sidebar;
 mod state;
+mod tabs;
 mod theme;
 mod workspace;
 

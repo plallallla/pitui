@@ -67,9 +67,9 @@
 **Windows 验证**：开发者目前没有 Windows 环境。CI 的 `desktop` 与 `test` job 在 windows-latest 上执行 fmt/clippy/check/test，这是 Windows 侧的最低门禁；窗口、目录选择、输入法和快捷键等真机走查项在验证记录中保持"未验"，直到有设备时集中补做，不得凭 CI 通过标为完成。
 
 1. **D01 仓库身份（1A，Git 侧）** —— 已完成（2026-12-22，`crates/pitui-git/src/desktop/discovery.rs`，9 个临时仓测试）：在 `crates/pitui-git/src/desktop/` 增加 discovery 查询，返回绝对 root、git-dir、common-dir、object format、HEAD 状态；用同名目录、子目录、指向同一仓的路径和 linked worktree 验证相等性。不要破坏 M0 API 或碰 GPUI。
-2. **D02 工作区会话（1A，状态侧）**：在 `desktop/src/workspace.rs` 写纯状态和测试；窗口、可重排标签、激活历史与关闭恢复，各页复用单仓 Session。注入乱序结果验证「关闭 A → 打开 B → 旧 A 返回」不影响 B。先使用测试构造的身份，集成再导入 D01。
+2. **D02 工作区会话（1A，状态侧）** —— 已完成（2026-12-22，`desktop/src/tabs.rs`，16 个测试）：`OpenWindows` 统一分配窗口/标签 id（永不复用），`TabbedWindow` 管可重排标签、MRU 激活历史与关闭栈（上限 20），每个 `Tab` 持自己的 `Session` 与 `WorktreeKey{RepoId, WorktreeId, root}`。迟到响应按标签 id 路由，关闭/重开后的旧响应即使 generation 相同也丢弃；跨窗口移动标签保留 id 与会话。尚未接入主窗（D04）。
 3. **D03 图计算（1C，算法侧）**：在 `crates/pitui-core/src/graph.rs` 实现页输入/输出、轨道与父边，返回绘图数据，不依赖 GPUI。测试同一拓扑按 1/2/200 行分块的输出与整批一致，包含跨页合并和缺父边。
-4. **D04 接线（串行）**：接 D01/D02，标签与目录选择、加载态、关闭和重开、按页保存选择；接 D03 时移除首版简化列号算法，画真实父边。运行双工作区门禁，手动验跨窗口、目录取消、分支定位和激活后刷新。不要同批加入暂存或 checkout。
+4. **D04 接线（串行）**：接 D01/D02/D03，用 `OpenWindows` 替换 `Workspace` 的单仓 `Session`，画标签栏；标签与目录选择、加载态、关闭和重开、按页保存选择；移除 `tabs.rs` 的 `allow(dead_code)`；接 D03 时移除首版简化列号算法，画真实父边。运行双工作区门禁，手动验跨窗口、目录取消、分支定位和激活后刷新。不要同批加入暂存或 checkout。
 
 ### 每次派工的固定合同
 
