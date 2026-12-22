@@ -7,7 +7,9 @@
 #![forbid(unsafe_code)]
 
 mod diff;
+mod graph;
 mod model;
 
 pub use diff::*;
+pub use graph::*;
 pub use model::*;

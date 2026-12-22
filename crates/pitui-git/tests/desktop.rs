@@ -3,7 +3,7 @@
 
 use std::{ffi::OsStr, fs, path::PathBuf, process::Command};
 
-use pitui_core::{BranchKind, CommitHash, GitPath, WorkingTreeChange};
+use pitui_core::{BranchKind, CommitHash, EdgeKind, GitPath, GraphRow, WorkingTreeChange, layout};
 use pitui_git::desktop::{
     Details, HistoryRow, Snapshot, details, discovery::Head, discovery::ObjectFormat,
     discovery::discover, snapshot,
@@ -269,6 +269,111 @@ fn snapshot_exposes_merge_parents_and_details_follow_the_first_parent() {
             paths: vec![GitPath::from("base.txt")],
         }
     );
+}
+
+#[test]
+fn history_from_git_lays_out_with_every_parent_edge_reaching_its_commit() {
+    let repository = Repo::worktree();
+    repository.write("base.txt", "base\n");
+    let base = repository.commit("base");
+    repository.git(&["checkout", "-b", "feature"]);
+    repository.write("feature.txt", "feature\n");
+    repository.commit("feature");
+    repository.git(&["checkout", "main"]);
+    repository.write("main.txt", "main\n");
+    repository.commit("main");
+    repository.git(&["merge", "--no-ff", "feature", "-m", "merge feature"]);
+    repository.git(&["checkout", "-b", "side", &base.0]);
+    repository.write("side.txt", "side\n");
+    repository.commit("side");
+    repository.git(&["checkout", "main"]);
+    repository.git(&["merge", "--no-ff", "side", "-m", "merge side"]);
+
+    let snapshot = snapshot(&repository.path, 50).unwrap();
+    let oids: Vec<&CommitHash> = snapshot.history.iter().map(|row| &row.oid).collect();
+    let rows: Vec<GraphRow> = layout(
+        snapshot
+            .history
+            .iter()
+            .map(|row| (&row.oid, row.parents.as_slice())),
+    );
+    assert_eq!(rows.len(), snapshot.history.len());
+    assert_eq!(rows[0].lane, 0);
+
+    for (index, row) in rows.iter().enumerate() {
+        let outgoing: Vec<_> = row
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::OutOf)
+            .collect();
+        assert_eq!(outgoing.len(), snapshot.history[index].parents.len());
+        for edge in outgoing {
+            let reached = lane_leads_to(&rows, &oids, index, edge.to);
+            assert!(
+                snapshot.history[index].parents.contains(reached),
+                "edge below {} reaches {}, which is not its parent",
+                oids[index].0,
+                reached.0
+            );
+        }
+        assert!(
+            row.edges
+                .iter()
+                .filter(|edge| edge.kind == EdgeKind::OutOf)
+                .all(|edge| edge.from == row.lane && edge.to < row.lanes_below),
+            "outgoing edges leave the dot for open lanes"
+        );
+        assert!(
+            row.edges
+                .iter()
+                .filter(|edge| edge.kind != EdgeKind::OutOf)
+                .all(|edge| edge.from < row.lanes_above),
+            "incoming and passing edges start in lanes open above"
+        );
+        if let Some(next) = rows.get(index + 1) {
+            assert_eq!(
+                row.lanes_below, next.lanes_above,
+                "lanes continue between rows"
+            );
+            let mut froms: Vec<usize> = next
+                .edges
+                .iter()
+                .filter(|edge| edge.kind != EdgeKind::OutOf)
+                .map(|edge| edge.from)
+                .collect();
+            froms.sort_unstable();
+            froms.dedup();
+            assert_eq!(froms, (0..next.lanes_above).collect::<Vec<_>>());
+        } else {
+            assert_eq!(row.lanes_below, 0, "every lane closes at the root");
+        }
+    }
+}
+
+/// Follows the lane at `column` below row `index` until it reaches a dot.
+fn lane_leads_to<'a>(
+    rows: &[GraphRow],
+    oids: &[&'a CommitHash],
+    index: usize,
+    mut column: usize,
+) -> &'a CommitHash {
+    for (offset, row) in rows.iter().enumerate().skip(index + 1) {
+        if let Some(edge) = row
+            .edges
+            .iter()
+            .find(|edge| edge.kind == EdgeKind::Into && edge.from == column)
+        {
+            assert_eq!(edge.to, row.lane);
+            return oids[offset];
+        }
+        let edge = row
+            .edges
+            .iter()
+            .find(|edge| edge.kind == EdgeKind::Through && edge.from == column)
+            .expect("an open lane continues into the next row");
+        column = edge.to;
+    }
+    panic!("the lane never reaches a commit");
 }
 
 #[test]
