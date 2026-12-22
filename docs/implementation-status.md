@@ -1,4 +1,6 @@
-# Pitui 当前实现状态
+# Pitui TUI 实现状态
+
+> 本文记录根目录 TUI 的重构前基线，不含独立的 [Pitui Desktop](desktop/README.md)。下文所说的唯一运行时和后续优先级仅指旧版。
 
 更新日期：2026-07-18
 

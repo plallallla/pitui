@@ -3,8 +3,16 @@
 > [!IMPORTANT]
 > **Vibe Coding 声明：当前仓库中的全部代码、测试和文档均通过 vibe coding 生成；维护者负责提出需求、审阅结果并运行验证。**
 
-Pitui 是一个使用 Rust、`bevy_ecs`、ratatui 和 Git CLI 实现的 Data Driven Git TUI。
-仓库只有一套正式运行时：根包 `pitui`。所有界面状态、焦点、操作、Git 请求与渲染结果都通过
+## 新方向：Pitui Desktop（开发中）
+
+目标是在 macOS 和 Windows 上用 Rust + GPUI 做个人 Git 客户端，先对齐 Fork 的操作与结果，再做个人调整。
+桌面端是 [独立 Cargo 工作区](desktop/Cargo.toml)，首批只读，尚不能替代 Fork。见
+[设计与进度](docs/desktop/README.md) · [功能对标](docs/desktop/parity.md) · [交互线框](docs/desktop/interaction.md) · [技术方案](docs/desktop/architecture.md) · [分阶段任务](docs/desktop/roadmap.md)。
+
+## 原有版本：Pitui TUI
+
+**以下说明仅针对根目录的终端版本。** 重构期间保留可用版本及其测试作为对照。
+根包 `pitui` 使用 Rust、`bevy_ecs`、ratatui 和 Git CLI。所有界面状态、焦点、操作、Git 请求与渲染结果都通过
 类型化数据表达。
 
 ## 当前能力

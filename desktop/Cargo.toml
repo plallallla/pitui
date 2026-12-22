@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "pitui-desktop"
+version = "0.1.0"
+publish = false
+edition = "2024"
+rust-version = "1.100"
+description = "Native GPUI desktop client for Pitui"
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false }
+pitui-core = { path = "../crates/pitui-core" }
+pitui-git = { path = "../crates/pitui-git" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["runtime_shaders", "font-kit"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform = { version = "=0.3.0", default-features = false }
+
+[profile.dev]
+debug = 0

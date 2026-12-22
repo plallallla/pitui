@@ -16,6 +16,7 @@ use pitui_core::{
     WorkingTreeChange, WorkingTreeDiff, WorkingTreeDiffKind, WorkingTreeDiffSection,
 };
 
+pub mod desktop;
 pub mod logging;
 pub mod parser;
 

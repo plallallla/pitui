@@ -3,7 +3,13 @@
 感谢你改进 Pitui。项目接受人工编写和 AI / vibe-coding 辅助的贡献；无论代码如何产生，提交者
 都必须理解、审阅并验证最终变更。
 
-## 本地开发
+## 桌面端开发
+
+Rust + GPUI 新客户端使用独立的 `desktop/Cargo.toml`。请先读[设计入口和验证命令](docs/desktop/README.md)与[编码任务](docs/desktop/roadmap.md)。
+桌面 UI 不依赖 ECS、ratatui 或 TUI 快捷键表；Git 仍只由 `pitui-git` 启动。修改共享库要同时验证两个工作区。
+下文的 Git 与安全规则对两者都适用；终端架构规则仅针对根工作区的旧入口。
+
+## TUI 本地开发
 
 需要支持 Rust 2024 edition 的 Rust 1.95+，以及可从 `PATH` 调用的 Git。
 
