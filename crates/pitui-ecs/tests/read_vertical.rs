@@ -13,6 +13,17 @@ use pitui_ecs::{
 };
 use pitui_git::GitCommand;
 
+// Windows `canonicalize` yields `\\?\` verbatim paths that git never prints, so
+// the repository identity git reports would not match the test's key.
+fn canonical_path(path: &Path) -> std::path::PathBuf {
+    let canonical = path.canonicalize().unwrap();
+    let text = canonical.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
+        _ => canonical,
+    }
+}
+
 fn git(cwd: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(args)
@@ -64,7 +75,7 @@ fn enqueue(
 #[test]
 fn git_messages_build_the_canonical_dataset_chain_and_keep_cache_on_failure() {
     let temporary = tempfile::tempdir().unwrap();
-    let cwd = temporary.path().canonicalize().unwrap();
+    let cwd = canonical_path(temporary.path());
     git(&cwd, &["init", "-b", "main"]);
     git(&cwd, &["config", "user.name", "Pitui Test"]);
     git(&cwd, &["config", "user.email", "pitui@example.invalid"]);
@@ -319,7 +330,7 @@ fn git_messages_build_the_canonical_dataset_chain_and_keep_cache_on_failure() {
 #[test]
 fn repository_status_rekeys_a_subdirectory_seed_to_the_git_root() {
     let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().canonicalize().unwrap();
+    let root = canonical_path(temporary.path());
     git(&root, &["init", "-b", "main"]);
     let nested = root.join("nested");
     fs::create_dir(&nested).unwrap();
@@ -377,7 +388,7 @@ fn repository_status_rekeys_a_subdirectory_seed_to_the_git_root() {
 #[test]
 fn working_tree_snapshot_builds_three_level_changes_and_invalidates_cached_diff() {
     let temporary = tempfile::tempdir().unwrap();
-    let cwd = temporary.path().canonicalize().unwrap();
+    let cwd = canonical_path(temporary.path());
     git(&cwd, &["init", "-b", "main"]);
     git(&cwd, &["config", "user.name", "Pitui Test"]);
     git(&cwd, &["config", "user.email", "pitui@example.invalid"]);

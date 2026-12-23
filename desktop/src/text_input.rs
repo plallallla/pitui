@@ -445,6 +445,12 @@ pub fn key_from_keystroke(keystroke: &Keystroke) -> Key {
     if modifiers.control || modifiers.function {
         return Key::Unknown;
     }
+    // Alt and the system key never edit on Windows either, so a menu or
+    // history shortcut stays free while a field has the focus.
+    #[cfg(not(target_os = "macos"))]
+    if modifiers.alt || modifiers.platform {
+        return Key::Unknown;
+    }
 
     match (key, shift) {
         ("left", false) => Key::Left,
