@@ -9,6 +9,11 @@
 //! resolves repository and worktree identity before anything is loaded.
 
 pub mod discovery;
+pub mod patch;
+
+pub use patch::{
+    MAX_PATCH_BYTES, PatchContext, PatchOptions, PatchText, file_sizes, patch, patch_with_limit,
+};
 
 use std::{
     collections::HashSet,
@@ -804,6 +809,30 @@ where
     run_git(cwd, args, &[0], &[])
 }
 
+/// The Git process every call of this module spawns: no repository environment
+/// of the caller, hardened against repository hooks, never spawning a console
+/// window, and with stdout and stderr piped. Stdin is left to the caller.
+fn git_command(cwd: &Path, args: &[OsString]) -> Command {
+    let mut command = Command::new("git");
+    command
+        // `core.fsmonitor` can name a command Git would run inside the
+        // repository; a read-only snapshot never needs it.
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in REPOSITORY_ENV {
+        command.env_remove(name);
+    }
+    hide_console(&mut command);
+    command
+}
+
 /// Same boundary as the crate-level `run_git`, but isolated from a caller's Git
 /// environment, hardened against repository hooks, never spawning a console
 /// window, and bounded in memory regardless of what Git prints. `input` is
@@ -822,28 +851,12 @@ where
         .into_iter()
         .map(|argument| argument.as_ref().to_os_string())
         .collect::<Vec<_>>();
-    let mut command = Command::new("git");
-    command
-        // `core.fsmonitor` can name a command Git would run inside the
-        // repository; a read-only snapshot never needs it.
-        .args(["-c", "core.fsmonitor=false"])
-        .args(&args)
-        .current_dir(cwd)
-        .env("GIT_PAGER", "cat")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(if input.is_empty() {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for name in REPOSITORY_ENV {
-        command.env_remove(name);
-    }
-    hide_console(&mut command);
+    let mut command = git_command(cwd, &args);
+    command.stdin(if input.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    });
 
     let shown = display_command(&args);
     let mut child = command

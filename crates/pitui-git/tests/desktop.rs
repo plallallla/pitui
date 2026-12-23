@@ -1,12 +1,15 @@
 //! Integration tests for the read-only Git boundary of the GPUI client: the
 //! snapshot, refs, paged history, commit details and repository identity.
 
-use std::{env, ffi::OsStr, fs, io::Write, path::PathBuf, process::Command, process::Stdio};
+use std::{
+    env, ffi::OsStr, fs, io::Write, path::Path, path::PathBuf, process::Command, process::Stdio,
+};
 
 use pitui_core::{BranchKind, CommitHash, EdgeKind, GitPath, GraphRow, WorkingTreeChange, layout};
 use pitui_git::desktop::{
-    ChangeKind, Details, DiffEnd, FileChange, HistoryRow, MAX_TIPS, Snapshot, compare, details,
-    discovery::Head, discovery::ObjectFormat, discovery::discover, history, refs, scoped_snapshot,
+    ChangeKind, Details, DiffEnd, FileChange, HistoryRow, MAX_TIPS, PatchContext, PatchOptions,
+    PatchText, Snapshot, compare, details, discovery::Head, discovery::ObjectFormat,
+    discovery::discover, file_sizes, history, patch, patch_with_limit, refs, scoped_snapshot,
     snapshot, status, tips,
 };
 use tempfile::TempDir;
@@ -1472,4 +1475,559 @@ fn discovery_reports_the_sha256_object_format() {
             oid: tip,
         }
     );
+}
+
+/// The patch of `path` with the default options, as the diff view asks for it.
+fn file_patch(root: &Path, base: &DiffEnd, target: &DiffEnd, path: &str) -> PatchText {
+    patch(
+        root,
+        base,
+        target,
+        &GitPath::from(path),
+        &PatchOptions::default(),
+    )
+    .unwrap()
+}
+
+/// The lines of the hunks of `text`, without the header that describes the file
+/// and without hunk headers.
+fn body(text: &PatchText) -> Vec<&str> {
+    text.text
+        .lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .filter(|line| !line.starts_with("@@"))
+        .collect()
+}
+
+/// The lines a patch adds or removes, without the context around them.
+fn changes(text: &PatchText) -> Vec<&str> {
+    body(text)
+        .into_iter()
+        .filter(|line| line.starts_with(['+', '-']))
+        .collect()
+}
+
+/// A repository whose `file.txt` says `one`, with that state committed.
+fn patched_worktree() -> (Repo, CommitHash) {
+    let repository = Repo::worktree();
+    repository.write("file.txt", "one\n");
+    let base = repository.commit("base");
+    (repository, base)
+}
+
+#[test]
+fn patch_shows_an_added_file_as_whole_lines_of_additions() {
+    let (repository, base) = patched_worktree();
+    repository.write("added.txt", "one\ntwo\n");
+    let tip = repository.commit("added");
+
+    let text = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(base),
+        &DiffEnd::Commit(tip),
+        "added.txt",
+    );
+
+    assert!(
+        text.text
+            .starts_with("diff --git a/added.txt b/added.txt\n")
+    );
+    assert!(text.text.contains("new file mode 100644\n"));
+    assert!(!text.binary);
+    assert!(!text.truncated);
+    assert_eq!(body(&text), ["+one", "+two"]);
+    assert_eq!((text.old_size, text.new_size), (None, Some(8)));
+}
+
+#[test]
+fn patch_shows_the_requested_context_lines() {
+    let repository = Repo::worktree();
+    let mut contents = String::new();
+    for index in 0..12 {
+        contents.push_str(&format!("line {index}\n"));
+    }
+    repository.write("file.txt", &contents);
+    let base = repository.commit("twelve lines");
+    let mut changed = contents.clone();
+    changed.push_str("line 12\n");
+    repository.write("file.txt", &changed);
+    let path = GitPath::from("file.txt");
+
+    let three = patch(
+        &repository.path,
+        &DiffEnd::Commit(base.clone()),
+        &DiffEnd::Worktree,
+        &path,
+        &PatchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(PatchOptions::default().context, PatchContext::Lines(3));
+    assert!(three.text.contains("@@ -10,3 +10,4 @@"));
+    assert_eq!(body(&three).len(), 4);
+    assert_eq!(
+        body(&three)
+            .iter()
+            .filter(|line| line.starts_with(' '))
+            .count(),
+        3
+    );
+
+    let none = patch(
+        &repository.path,
+        &DiffEnd::Commit(base.clone()),
+        &DiffEnd::Worktree,
+        &path,
+        &PatchOptions {
+            context: PatchContext::Lines(0),
+            ignore_space: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(body(&none), ["+line 12"]);
+    assert!(none.text.contains("@@ -12,0 +13 @@"));
+
+    let whole = patch(
+        &repository.path,
+        &DiffEnd::Commit(base),
+        &DiffEnd::Worktree,
+        &path,
+        &PatchOptions {
+            context: PatchContext::WholeFile,
+            ignore_space: false,
+        },
+    )
+    .unwrap();
+    assert!(whole.text.contains("@@ -1,12 +1,13 @@"));
+    // The first line of the file is context, not a change.
+    assert_eq!(body(&whole)[0], " line 0");
+    assert_eq!(body(&whole)[11], " line 11");
+    assert_eq!(body(&whole)[12], "+line 12");
+    assert_eq!(changes(&whole), ["+line 12"]);
+}
+
+#[test]
+fn patch_shows_a_deleted_file_as_whole_lines_of_deletions() {
+    let repository = Repo::worktree();
+    repository.write("gone.txt", "one\ntwo\n");
+    let tip = repository.commit("added a file");
+    fs::remove_file(repository.path.join("gone.txt")).unwrap();
+
+    let text = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(tip),
+        &DiffEnd::Worktree,
+        "gone.txt",
+    );
+
+    assert!(text.text.starts_with("diff --git a/gone.txt b/gone.txt\n"));
+    assert!(text.text.contains("deleted file mode 100644\n"));
+    assert_eq!(body(&text), ["-one", "-two"]);
+    assert_eq!((text.old_size, text.new_size), (Some(8), None));
+}
+
+#[test]
+fn patch_follows_a_rename_to_the_name_it_came_from() {
+    let repository = Repo::worktree();
+    let mut before = String::new();
+    for index in 0..20 {
+        before.push_str(&format!("line {index}\n"));
+    }
+    let after = before.replace("line 10", "LINE 10");
+    repository.write("old.txt", &before);
+    let base = repository.commit("base");
+    repository.git(&["mv", "old.txt", "new.txt"]);
+    repository.write("new.txt", &after);
+    let tip = repository.commit("renamed with an edit");
+
+    let text = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(base.clone()),
+        &DiffEnd::Commit(tip.clone()),
+        "new.txt",
+    );
+
+    assert!(text.text.starts_with("diff --git a/old.txt b/new.txt\n"));
+    assert!(text.text.contains("similarity index 94%\n"));
+    assert!(
+        text.text
+            .contains("rename from old.txt\nrename to new.txt\n")
+    );
+    assert!(!text.text.contains("new file mode"));
+    assert_eq!(changes(&text), ["-line 10", "+LINE 10"]);
+    assert_eq!(
+        (text.old_size, text.new_size),
+        (Some(before.len() as u64), Some(after.len() as u64))
+    );
+    assert_eq!(
+        file_sizes(
+            &repository.path,
+            &DiffEnd::Commit(base),
+            &DiffEnd::Commit(tip),
+            &GitPath::from("new.txt")
+        )
+        .unwrap(),
+        (Some(before.len() as u64), Some(after.len() as u64))
+    );
+}
+
+#[test]
+fn patch_reports_a_binary_file_without_hunks() {
+    let repository = Repo::worktree();
+    fs::write(repository.path.join("blob.bin"), [0u8, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    let base = repository.commit("base");
+    fs::write(repository.path.join("blob.bin"), [7u8, 6, 5, 4, 3, 2, 1, 0]).unwrap();
+
+    let text = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(base),
+        &DiffEnd::Worktree,
+        "blob.bin",
+    );
+
+    assert!(text.binary);
+    assert!(!text.text.is_empty());
+    assert!(
+        text.text
+            .contains("Binary files a/blob.bin and b/blob.bin differ")
+    );
+    assert!(body(&text).is_empty());
+    assert_eq!((text.old_size, text.new_size), (Some(8), Some(8)));
+}
+
+#[test]
+fn patch_leaves_whitespace_changes_out_when_asked() {
+    let (repository, base) = patched_worktree();
+    repository.write("file.txt", "one  \n");
+    let path = GitPath::from("file.txt");
+    let mut options = PatchOptions::default();
+
+    let plain = patch(
+        &repository.path,
+        &DiffEnd::Commit(base.clone()),
+        &DiffEnd::Worktree,
+        &path,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(body(&plain), ["-one", "+one  "]);
+
+    options.ignore_space = true;
+    let ignored = patch(
+        &repository.path,
+        &DiffEnd::Commit(base),
+        &DiffEnd::Worktree,
+        &path,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(ignored.text, "");
+    assert!(!ignored.binary);
+    assert!(!ignored.truncated);
+    assert_eq!((ignored.old_size, ignored.new_size), (Some(4), Some(6)));
+}
+
+#[cfg(unix)]
+#[test]
+fn patch_reports_a_mode_change_without_hunks() {
+    let (repository, base) = patched_worktree();
+    repository.git(&["config", "core.fileMode", "true"]);
+    repository.git(&["update-index", "--chmod=+x", "file.txt"]);
+
+    let text = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(base),
+        &DiffEnd::Index,
+        "file.txt",
+    );
+
+    assert!(text.text.contains("old mode 100644\n"));
+    assert!(text.text.contains("new mode 100755\n"));
+    assert!(body(&text).is_empty());
+    assert_eq!((text.old_size, text.new_size), (Some(4), Some(4)));
+}
+
+#[test]
+fn patch_reads_the_staged_and_the_unstaged_part_of_one_file() {
+    let (repository, base) = patched_worktree();
+    let staged = "one\ntwo\n";
+    let unstaged = "one\ntwo\nthree\n";
+    repository.write("file.txt", staged);
+    repository.git(&["add", "file.txt"]);
+    repository.write("file.txt", unstaged);
+    let path = GitPath::from("file.txt");
+
+    let index_to_worktree = file_patch(
+        &repository.path,
+        &DiffEnd::Index,
+        &DiffEnd::Worktree,
+        "file.txt",
+    );
+    assert_eq!(changes(&index_to_worktree), ["+three"]);
+
+    let commit_to_index = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(base.clone()),
+        &DiffEnd::Index,
+        "file.txt",
+    );
+    assert_eq!(changes(&commit_to_index), ["+two"]);
+
+    let commit_to_worktree = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(base),
+        &DiffEnd::Worktree,
+        "file.txt",
+    );
+    assert_eq!(changes(&commit_to_worktree), ["+two", "+three"]);
+    assert_eq!(
+        file_sizes(&repository.path, &DiffEnd::Index, &DiffEnd::Worktree, &path).unwrap(),
+        (Some(staged.len() as u64), Some(unstaged.len() as u64))
+    );
+
+    // The working tree is only ever the right end of a comparison.
+    for target in [DiffEnd::Index, DiffEnd::Worktree] {
+        let failure = patch(
+            &repository.path,
+            &DiffEnd::Worktree,
+            &target,
+            &path,
+            &PatchOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure.command,
+            "git diff --unified=<context> <base> <target> -- <path>"
+        );
+        assert!(failure.stderr.contains("Worktree"));
+        assert!(failure.stderr.contains("cannot be the left end"));
+        assert!(!failure.abort_attempted);
+    }
+    let index_against_index = patch(
+        &repository.path,
+        &DiffEnd::Index,
+        &DiffEnd::Index,
+        &path,
+        &PatchOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        index_against_index
+            .stderr
+            .contains("cannot be the left end")
+    );
+}
+
+#[test]
+fn patch_reads_a_root_commit_and_a_stash_entry() {
+    let (repository, root) = patched_worktree();
+    let path = GitPath::from("file.txt");
+
+    let added = file_patch(
+        &repository.path,
+        &DiffEnd::EmptyTree,
+        &DiffEnd::Commit(root.clone()),
+        "file.txt",
+    );
+    assert!(added.text.contains("new file mode 100644\n"));
+    assert_eq!(changes(&added), ["+one"]);
+    assert_eq!((added.old_size, added.new_size), (None, Some(4)));
+
+    repository.write("file.txt", "one\ntwo\n");
+    repository.git(&["stash", "push", "-m", "work in progress"]);
+    let stashed = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(root),
+        &DiffEnd::Stash(0),
+        "file.txt",
+    );
+    assert_eq!(changes(&stashed), ["+two"]);
+    assert_eq!((stashed.old_size, stashed.new_size), (Some(4), Some(8)));
+
+    // An entry the stash list does not have is Git's to report.
+    let missing = patch(
+        &repository.path,
+        &DiffEnd::Stash(0),
+        &DiffEnd::Stash(3),
+        &path,
+        &PatchOptions::default(),
+    )
+    .unwrap_err();
+    assert!(missing.command.contains("refs/stash@{3}"));
+    assert!(!missing.stderr.is_empty());
+}
+
+#[test]
+fn patch_takes_the_path_literally() {
+    let repository = Repo::worktree();
+    repository.write("a[b].txt", "brackets\n");
+    repository.write("ab.txt", "no brackets\n");
+    repository.write("-x.txt", "leading dash\n");
+    let tip = repository.commit("odd names");
+    repository.write("a[b].txt", "brackets!\n");
+    repository.write("-x.txt", "leading dash!\n");
+
+    let brackets = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(tip.clone()),
+        &DiffEnd::Worktree,
+        "a[b].txt",
+    );
+    assert!(
+        brackets
+            .text
+            .starts_with("diff --git a/a[b].txt b/a[b].txt\n")
+    );
+    // `a[b].txt` as a pattern would also have matched `ab.txt`.
+    assert!(!brackets.text.contains("ab.txt"));
+    assert_eq!(body(&brackets), ["-brackets", "+brackets!"]);
+
+    let dash = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(tip.clone()),
+        &DiffEnd::Worktree,
+        "-x.txt",
+    );
+    assert!(dash.text.starts_with("diff --git a/-x.txt b/-x.txt\n"));
+    assert_eq!(body(&dash), ["-leading dash", "+leading dash!"]);
+
+    // A path that differs nowhere is no error, and has no size on either end.
+    let missing = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(tip.clone()),
+        &DiffEnd::Worktree,
+        "no-such.txt",
+    );
+    assert_eq!(missing.text, "");
+    assert!(!missing.binary);
+    assert!(!missing.truncated);
+    assert_eq!(
+        file_sizes(
+            &repository.path,
+            &DiffEnd::Commit(tip),
+            &DiffEnd::Worktree,
+            &GitPath::from("no-such.txt")
+        )
+        .unwrap(),
+        (None, None)
+    );
+}
+
+#[test]
+fn patch_stops_at_the_byte_limit_on_a_line_boundary() {
+    let repository = Repo::worktree();
+    let line = "0123456789abcdef".repeat(8);
+    let mut contents = String::new();
+    for index in 0..20 {
+        contents.push_str(&format!("{line} {index}\n"));
+    }
+    repository.write("file.txt", &contents);
+    let base = repository.commit("long lines");
+    let mut longer = contents.clone();
+    longer.push_str(&format!("{line} 20\n"));
+    repository.write("file.txt", &longer);
+    let path = GitPath::from("file.txt");
+    let options = PatchOptions::default();
+
+    let full = patch(
+        &repository.path,
+        &DiffEnd::Commit(base.clone()),
+        &DiffEnd::Worktree,
+        &path,
+        &options,
+    )
+    .unwrap();
+    assert!(!full.truncated);
+    assert!(!full.text.is_empty());
+
+    let cut = patch_with_limit(
+        &repository.path,
+        &DiffEnd::Commit(base.clone()),
+        &DiffEnd::Worktree,
+        &path,
+        &options,
+        64,
+    )
+    .unwrap();
+    assert!(cut.truncated);
+    assert!(cut.text.len() < full.text.len());
+    assert!(cut.text.ends_with('\n'), "{}", cut.text);
+    assert!(full.text.starts_with(&cut.text));
+    assert_eq!(cut.binary, full.binary);
+
+    // Git was stopped and reaped, so the repository answers the next call.
+    let again = patch(
+        &repository.path,
+        &DiffEnd::Commit(base),
+        &DiffEnd::Worktree,
+        &path,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(again, full);
+}
+
+#[cfg(unix)]
+#[test]
+fn patch_never_runs_a_configured_diff_program() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (repository, base) = patched_worktree();
+    let marker = repository.path.join("diff-program-ran");
+    let script = repository.path.join("diff-program.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script, permissions).unwrap();
+    repository.git(&["config", "diff.external", script.to_str().unwrap()]);
+    repository.write("file.txt", "one\ntwo\n");
+
+    let external = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(base.clone()),
+        &DiffEnd::Worktree,
+        "file.txt",
+    );
+    assert_eq!(changes(&external), ["+two"]);
+    assert!(!marker.exists(), "the configured external diff ran");
+
+    // A textconv driver is another program repository configuration names.
+    repository.git(&["config", "--unset", "diff.external"]);
+    repository.git(&["config", "diff.up.textconv", script.to_str().unwrap()]);
+    repository.write(".gitattributes", "*.txt diff=up\n");
+    let textconv = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(base),
+        &DiffEnd::Worktree,
+        "file.txt",
+    );
+    assert_eq!(changes(&textconv), ["+two"]);
+    assert!(!marker.exists(), "the configured textconv ran");
+}
+
+#[test]
+fn patch_keeps_the_carriage_returns_of_a_file() {
+    let repository = Repo::worktree();
+    repository.write("file.txt", "one\r\ntwo\r\n");
+    let base = repository.commit("base");
+    repository.write("file.txt", "one\r\nTWO\r\n");
+
+    let text = file_patch(
+        &repository.path,
+        &DiffEnd::Commit(base),
+        &DiffEnd::Worktree,
+        "file.txt",
+    );
+
+    // Every line keeps the byte Git read, so the patch still says `\r\n`.
+    assert!(
+        text.text.contains("\n one\r\n-two\r\n+TWO\r\n"),
+        "{}",
+        text.text
+    );
+    assert!(!text.text.contains("-two\n"));
+    assert_eq!((text.old_size, text.new_size), (Some(10), Some(10)));
 }

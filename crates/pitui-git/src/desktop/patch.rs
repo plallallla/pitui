@@ -1,0 +1,504 @@
+//! The patch of one file between two ends of a comparison.
+//!
+//! [`patch`] asks Git for a single file's unified diff and nothing else: no
+//! shell, no external diff and no textconv however the repository is
+//! configured, and never more than [`MAX_PATCH_BYTES`] of output. [`file_sizes`]
+//! reads how large the file is on each end, which the view can show without
+//! loading the patch at all.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Read},
+    path::Path,
+    process::Stdio,
+    thread,
+};
+
+use pitui_core::GitPath;
+
+use crate::{GitFailure, display_command};
+
+use super::{
+    DiffEnd, MAX_STDERR_BYTES, compare, empty_tree, git_command, is_full_oid, lossy, read_capped,
+    revision, run, strip_newline,
+};
+
+/// How many context lines a patch shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PatchContext {
+    /// The lines Git keeps around each change.
+    Lines(usize),
+    /// The whole file, so one change reads in the context of all of it.
+    WholeFile,
+}
+
+impl PatchContext {
+    /// The `--unified` value that asks for this many lines.
+    fn unified(self) -> usize {
+        match self {
+            Self::Lines(lines) => lines,
+            Self::WholeFile => WHOLE_FILE_CONTEXT,
+        }
+    }
+}
+
+/// What a patch shows beyond which ends are compared.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PatchOptions {
+    pub context: PatchContext,
+    /// Whitespace differences are left out, as `git diff -w` leaves them.
+    pub ignore_space: bool,
+}
+
+impl Default for PatchOptions {
+    fn default() -> Self {
+        Self {
+            context: PatchContext::Lines(3),
+            ignore_space: false,
+        }
+    }
+}
+
+/// One file's patch as text, to be parsed by the UI with
+/// `pitui_core::diff::parse_file_patch`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PatchText {
+    /// Raw unified diff, `--no-color`; bytes that are not UTF-8 are replaced.
+    /// Empty when the path does not differ.
+    pub text: String,
+    /// Git reported binary content (`Binary files … differ` / `GIT binary patch`).
+    pub binary: bool,
+    /// Output stopped at the byte limit; `text` is a prefix and must not be
+    /// shown as complete.
+    pub truncated: bool,
+    /// Byte sizes of the old and the new blob where they can be known cheaply
+    /// (see [`file_sizes`]).
+    pub old_size: Option<u64>,
+    pub new_size: Option<u64>,
+}
+
+/// Patch limit: the diff view degrades to a notice above this.
+pub const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// Context [`PatchContext::WholeFile`] asks Git for. Git clamps context to the
+/// length of the file, so any file becomes a single hunk, while a value near
+/// `u32::MAX` overflows Git's hunk arithmetic and prints a broken header.
+const WHOLE_FILE_CONTEXT: usize = 1_000_000;
+
+/// The patch of `path` from `base` to `target` inside `root`, cut at
+/// [`MAX_PATCH_BYTES`]. The ends are the ones [`compare`] accepts; the index and
+/// the working tree are read by Git exactly as it reads them for a comparison,
+/// and a rename is followed to its old name.
+pub fn patch(
+    root: &Path,
+    base: &DiffEnd,
+    target: &DiffEnd,
+    path: &GitPath,
+    options: &PatchOptions,
+) -> Result<PatchText, GitFailure> {
+    patch_with_limit(root, base, target, path, options, MAX_PATCH_BYTES)
+}
+
+/// [`patch`] with a byte limit of its own.
+pub fn patch_with_limit(
+    root: &Path,
+    base: &DiffEnd,
+    target: &DiffEnd,
+    path: &GitPath,
+    options: &PatchOptions,
+    limit: usize,
+) -> Result<PatchText, GitFailure> {
+    refuse(base, target)?;
+    let mut diff = diff_output(root, base, target, &[path], options, limit)?;
+    // Git pairs a rename only when both of its names are in the pathspec, so
+    // the file list of the whole comparison is where the old name comes from.
+    let old_path = if diff.is_added() {
+        rename_source(root, base, target, path)?
+    } else {
+        None
+    };
+    if let Some(old_path) = &old_path {
+        diff = diff_output(root, base, target, &[path, old_path], options, limit)?;
+    }
+    let (old_size, new_size) = sizes(root, base, target, path, old_path.as_ref())?;
+    let binary = diff.is_binary();
+    let truncated = diff.exceeded;
+    let text = diff.text();
+    Ok(PatchText {
+        text,
+        binary,
+        truncated,
+        old_size,
+        new_size,
+    })
+}
+
+/// Byte sizes of `path` on each end: `None` when that side lacks the file. A
+/// working-tree size comes from the file system (a symlink is as long as the
+/// path it names), an index size from `git ls-files -s` and `git cat-file -s`,
+/// and any other from `git ls-tree -l` on the revision that end names.
+pub fn file_sizes(
+    root: &Path,
+    base: &DiffEnd,
+    target: &DiffEnd,
+    path: &GitPath,
+) -> Result<(Option<u64>, Option<u64>), GitFailure> {
+    sizes(root, base, target, path, None)
+}
+
+/// [`file_sizes`] with the old name of a rename the caller already resolved, so
+/// the file list of a comparison is read at most once per patch.
+fn sizes(
+    root: &Path,
+    base: &DiffEnd,
+    target: &DiffEnd,
+    path: &GitPath,
+    old_path: Option<&GitPath>,
+) -> Result<(Option<u64>, Option<u64>), GitFailure> {
+    let old_size = match old_path {
+        Some(old_path) => end_size(root, base, old_path)?,
+        // A base without the new name may still hold the file a rename moved.
+        None => match end_size(root, base, path)? {
+            Some(size) => Some(size),
+            None => match rename_source(root, base, target, path)? {
+                Some(old_path) => end_size(root, base, &old_path)?,
+                None => None,
+            },
+        },
+    };
+    Ok((old_size, end_size(root, target, path)?))
+}
+
+/// Refuses the ends [`compare`] refuses, before any Git process is spawned.
+fn refuse(base: &DiffEnd, target: &DiffEnd) -> Result<(), GitFailure> {
+    if is_comparable(base, target) {
+        return Ok(());
+    }
+    Err(GitFailure::new(
+        "git diff --unified=<context> <base> <target> -- <path>",
+        format!("{base:?} cannot be the left end of a comparison against {target:?}"),
+    ))
+}
+
+/// Whether Git can diff `base` against `target`: the index and the working tree
+/// are targets, except for the index against the working tree.
+fn is_comparable(base: &DiffEnd, target: &DiffEnd) -> bool {
+    !matches!(base, DiffEnd::Worktree)
+        && !matches!((base, target), (DiffEnd::Index, DiffEnd::Index))
+}
+
+/// The name a rename brought `path` to, from the file list of the whole
+/// comparison: a diff that names one path reports a rename as an addition.
+fn rename_source(
+    root: &Path,
+    base: &DiffEnd,
+    target: &DiffEnd,
+    path: &GitPath,
+) -> Result<Option<GitPath>, GitFailure> {
+    if !is_comparable(base, target) {
+        return Ok(None);
+    }
+    let comparison = compare(root, base, target)?;
+    Ok(comparison
+        .files
+        .into_iter()
+        .find(|file| file.path == *path)
+        .and_then(|file| file.old_path))
+}
+
+/// Runs the `git diff` of `paths` and keeps at most `limit` bytes of it.
+fn diff_output(
+    root: &Path,
+    base: &DiffEnd,
+    target: &DiffEnd,
+    paths: &[&GitPath],
+    options: &PatchOptions,
+    limit: usize,
+) -> Result<DiffOutput, GitFailure> {
+    let mut args = vec![
+        OsString::from("diff"),
+        // Repository configuration names programs Git would otherwise run.
+        OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
+        // `diff.noprefix` and `diff.mnemonicPrefix` would move the paths the
+        // patch is read by.
+        OsString::from("--src-prefix=a/"),
+        OsString::from("--dst-prefix=b/"),
+        OsString::from("--no-color"),
+        OsString::from("--find-renames"),
+        OsString::from(format!("--unified={}", options.context.unified())),
+    ];
+    if options.ignore_space {
+        args.push(OsString::from("--ignore-all-space"));
+    }
+    if *target == DiffEnd::Index {
+        args.push(OsString::from("--cached"));
+    }
+    if *base == DiffEnd::EmptyTree {
+        args.push(empty_tree(root)?);
+    } else if let Some(revision) = revision(base) {
+        args.push(revision);
+    }
+    if let Some(revision) = revision(target) {
+        args.push(revision);
+    }
+    // Everything after `--` is a path, so a file named `-x.txt` stays one.
+    args.push(OsString::from("--"));
+    for path in paths {
+        args.push(pathspec(path));
+    }
+    read_diff(root, &args, limit)
+}
+
+/// The pathspec of `path` with the magic that keeps `*`, `?`, `[` and `\` of a
+/// file name literal; `--literal-pathspecs` is a global option, which Git
+/// rejects after `diff`.
+fn pathspec(path: &GitPath) -> OsString {
+    let mut pathspec = OsString::from(":(literal)");
+    pathspec.push(path.to_os_string());
+    pathspec
+}
+
+/// Byte size of `path` on one end of a comparison.
+fn end_size(root: &Path, end: &DiffEnd, path: &GitPath) -> Result<Option<u64>, GitFailure> {
+    if let Some(revision) = tree_of(root, end)? {
+        return tree_size(root, &revision, path);
+    }
+    if *end == DiffEnd::Index {
+        index_size(root, path)
+    } else {
+        // The file on disk is the truth here, and no Git process is needed.
+        Ok(worktree_size(&root.join(path.to_os_string())))
+    }
+}
+
+/// The tree an end is read through, for every end but the index and the
+/// working tree.
+fn tree_of(root: &Path, end: &DiffEnd) -> Result<Option<OsString>, GitFailure> {
+    Ok(match end {
+        DiffEnd::EmptyTree => Some(empty_tree(root)?),
+        DiffEnd::Commit(_) | DiffEnd::Stash(_) => revision(end),
+        DiffEnd::Index | DiffEnd::Worktree => None,
+    })
+}
+
+/// Size of the file on disk, `None` when it is missing.
+fn worktree_size(path: &Path) -> Option<u64> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() {
+        // Git stores a symlink as the path it names, so that path's length is
+        // its size, not the length of what it points at.
+        let target = fs::read_link(path).ok()?;
+        return Some(target.as_os_str().len() as u64);
+    }
+    // A directory is not a file the diff view could show a size for.
+    metadata.is_file().then_some(metadata.len())
+}
+
+/// Size of `path` in the index, `None` while the path is untracked.
+fn index_size(root: &Path, path: &GitPath) -> Result<Option<u64>, GitFailure> {
+    let mut args = vec![
+        OsString::from("ls-files"),
+        OsString::from("-z"),
+        OsString::from("-s"),
+    ];
+    args.push(OsString::from("--"));
+    args.push(pathspec(path));
+    let output = run(root, args)?;
+    for record in records(&output.stdout) {
+        let Some((head, name)) = split_record(record) else {
+            continue;
+        };
+        // The pathspec also matches everything below a directory, and a
+        // conflicted path is listed once per stage.
+        if name != path.as_bytes() {
+            continue;
+        }
+        let mut fields = head.split(|byte| *byte == b' ');
+        // A gitlink names a commit that lives in another repository.
+        if fields.next() == Some(b"160000") {
+            return Ok(None);
+        }
+        let oid = lossy(fields.next().unwrap_or_default());
+        if !is_full_oid(&oid) {
+            return Err(GitFailure::new(
+                "git ls-files -z -s -- <path>",
+                format!("Expected a full 40 or 64 digit object id, got {oid:?}"),
+            ));
+        }
+        return Ok(Some(blob_size(root, &oid)?));
+    }
+    Ok(None)
+}
+
+/// Size of the blob `oid` names, which only complete object ids can make Git
+/// read.
+fn blob_size(root: &Path, oid: &str) -> Result<u64, GitFailure> {
+    let output = run(root, ["cat-file", "-s", oid])?;
+    let size = lossy(strip_newline(&output.stdout));
+    size.parse::<u64>().map_err(|_| {
+        GitFailure::new(
+            "git cat-file -s <object>",
+            format!("Git returned something other than a size, got {size:?}"),
+        )
+    })
+}
+
+/// Size of `path` in the tree `revision` names, `None` when the tree lacks it.
+fn tree_size(root: &Path, revision: &OsStr, path: &GitPath) -> Result<Option<u64>, GitFailure> {
+    let mut args = vec![
+        OsString::from("ls-tree"),
+        OsString::from("-z"),
+        OsString::from("-l"),
+        revision.to_os_string(),
+    ];
+    args.push(OsString::from("--"));
+    args.push(pathspec(path));
+    let output = run(root, args)?;
+    for record in records(&output.stdout) {
+        let Some((head, name)) = split_record(record) else {
+            continue;
+        };
+        if name != path.as_bytes() {
+            continue;
+        }
+        let fields: Vec<&[u8]> = head
+            .split(|byte| *byte == b' ')
+            .filter(|field| !field.is_empty())
+            .collect();
+        let [_mode, kind, _oid, size] = fields.as_slice() else {
+            continue;
+        };
+        // `-` is what Git prints for a directory and for a submodule.
+        if *size == b"-" || *kind == b"commit" {
+            return Ok(None);
+        }
+        let size = lossy(size);
+        return size.parse::<u64>().map(Some).map_err(|_| {
+            GitFailure::new(
+                "git ls-tree -z -l <revision> -- <path>",
+                format!("Git returned something other than a size, got {size:?}"),
+            )
+        });
+    }
+    Ok(None)
+}
+
+/// The NUL-separated records of a `-z` listing.
+fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+}
+
+/// Splits one record of a `-z` listing into its fields and the raw path Git
+/// prints after a tab.
+fn split_record(record: &[u8]) -> Option<(&[u8], &[u8])> {
+    let tab = record.iter().position(|byte| *byte == b'\t')?;
+    Some((&record[..tab], &record[tab + 1..]))
+}
+
+/// One diff as Git printed it, cut at the byte limit.
+struct DiffOutput {
+    bytes: Vec<u8>,
+    /// Git had more to print than the limit allowed.
+    exceeded: bool,
+}
+
+impl DiffOutput {
+    /// Whether the header reports the path as added on the target side, which
+    /// is what a rename looks like while its old name is out of the pathspec.
+    fn is_added(&self) -> bool {
+        self.header().any(|line| line.starts_with(b"new file mode"))
+    }
+
+    /// Whether Git said the file is binary instead of printing hunks.
+    fn is_binary(&self) -> bool {
+        self.lines()
+            .any(|line| line.starts_with(b"Binary files ") || line.starts_with(b"GIT binary patch"))
+    }
+
+    /// The patch as text; one that was cut ends on a line boundary, because Git
+    /// was stopped anywhere.
+    fn text(self) -> String {
+        let mut bytes = self.bytes;
+        if self.exceeded {
+            let end = bytes
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |index| index + 1);
+            bytes.truncate(end);
+        }
+        lossy(&bytes)
+    }
+
+    /// Every line of the diff, as Git printed it.
+    fn lines(&self) -> impl Iterator<Item = &[u8]> {
+        self.bytes.split(|byte| *byte == b'\n')
+    }
+
+    /// The lines before the first hunk, which describe the file itself.
+    fn header(&self) -> impl Iterator<Item = &[u8]> {
+        self.lines().take_while(|line| !line.starts_with(b"@@"))
+    }
+}
+
+/// Runs one `git diff`, keeping at most `limit` bytes of it.
+///
+/// Reading stops as soon as one byte more than `limit` has arrived and Git is
+/// killed, so a diff of any size costs neither the memory nor the time it would
+/// take to print it; the child is always reaped before this returns.
+fn read_diff(root: &Path, args: &[OsString], limit: usize) -> Result<DiffOutput, GitFailure> {
+    let shown = display_command(args);
+    let mut command = git_command(root, args);
+    command.stdin(Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    // stderr is drained while stdout is read, so Git never blocks on a full
+    // pipe; it is only ever reported as a failure reason.
+    let stderr_task = thread::spawn(move || read_capped(&mut stderr, MAX_STDERR_BYTES));
+    let read = read_up_to(&mut stdout, limit);
+    // A failed read ends the call the way the limit does: Git is stopped, and
+    // its exit status is no longer what this call reports. A process that
+    // already ended cannot be killed, and is waited for either way.
+    if !matches!(&read, Ok((_, false))) {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
+    let stderr = stderr_task
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("reading Git stderr failed")))
+        .map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?
+        .0;
+    let (bytes, exceeded) =
+        read.map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
+    if !exceeded && status.code() != Some(0) {
+        return Err(GitFailure::new(
+            shown,
+            String::from_utf8_lossy(&stderr).trim().to_string(),
+        ));
+    }
+    Ok(DiffOutput { bytes, exceeded })
+}
+
+/// Reads until EOF or until `limit + 1` bytes have arrived, and reports whether
+/// there was more; nothing beyond that first extra byte is read.
+fn read_up_to<R: Read>(reader: &mut R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    while bytes.len() <= limit {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok((bytes, false));
+        }
+        let kept = read.min(limit + 1 - bytes.len());
+        bytes.extend_from_slice(&buffer[..kept]);
+    }
+    Ok((bytes, true))
+}
