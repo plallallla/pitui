@@ -7,6 +7,7 @@
 mod app_state;
 mod changes;
 mod details;
+mod file_tree;
 mod git_io;
 mod history;
 mod keys;
