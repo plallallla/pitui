@@ -4,10 +4,13 @@
 //! response guards, selection, change grouping, date and failure formatting —
 //! stay testable without a GPUI context.
 
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use pitui_core::{Branch, BranchKind, CommitHash, WorkingTreeChange};
+use pitui_core::{Branch, BranchKind, CommitHash, GraphRow, WorkingTreeChange, layout};
 use pitui_git::GitFailure;
 use pitui_git::desktop::{Details, HistoryRow, Snapshot};
 
@@ -72,6 +75,8 @@ pub struct Session {
     details_failure: Option<String>,
     notice: Option<String>,
     copied: bool,
+    /// Lane layout of the loaded history, rebuilt whenever a snapshot lands.
+    graph: Rc<[GraphRow]>,
 }
 
 impl Session {
@@ -92,6 +97,7 @@ impl Session {
             details_failure: None,
             notice: None,
             copied: false,
+            graph: Rc::default(),
         }
     }
 
@@ -119,6 +125,7 @@ impl Session {
 
     fn clear_repository(&mut self) {
         self.loaded = None;
+        self.graph = Rc::default();
         self.selected = None;
         self.clear_details();
     }
@@ -148,6 +155,13 @@ impl Session {
                 } else {
                     self.selected_oid().cloned()
                 };
+                self.graph = layout(
+                    snapshot
+                        .history
+                        .iter()
+                        .map(|row| (&row.oid, row.parents.as_slice())),
+                )
+                .into();
                 self.loaded = Some(snapshot);
                 self.failure = None;
                 self.clear_details();
@@ -194,6 +208,20 @@ impl Session {
         self.loaded
             .as_ref()
             .map_or(&[], |snapshot| &snapshot.history)
+    }
+
+    /// Lane layout of [`Self::history`], one entry per row.
+    pub fn graph(&self) -> &[GraphRow] {
+        &self.graph
+    }
+
+    /// Columns the history gutter must reserve for the loaded history.
+    pub fn lane_count(&self) -> usize {
+        self.graph
+            .iter()
+            .map(|row| row.lanes_above.max(row.lanes_below).max(row.lane + 1))
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn head_oid(&self) -> Option<&CommitHash> {
@@ -447,52 +475,6 @@ pub fn branches_of_kind(snapshot: &Snapshot, kind: BranchKind) -> Vec<&Branch> {
 
 pub fn find_commit(history: &[HistoryRow], oid: &CommitHash) -> Option<usize> {
     history.iter().position(|row| &row.oid == oid)
-}
-
-/// Assigns every row a lane derived from its parents so the history gutter can
-/// draw a real (if simplified) graph: the first parent keeps the lane, extra
-/// parents open new ones, and lanes free themselves when their commit appears.
-pub fn graph(history: &[HistoryRow]) -> Vec<usize> {
-    let mut waiting: Vec<Option<CommitHash>> = Vec::new();
-    let mut lanes = Vec::with_capacity(history.len());
-    for row in history {
-        let mut lane = waiting
-            .iter()
-            .position(|slot| slot.as_ref() == Some(&row.oid));
-        if lane.is_none() {
-            lane = Some(
-                waiting
-                    .iter()
-                    .position(|slot| slot.is_none())
-                    .unwrap_or(waiting.len()),
-            );
-            if lane == Some(waiting.len()) {
-                waiting.push(None);
-            }
-        }
-        let lane = lane.unwrap_or(0);
-        for (index, slot) in waiting.iter_mut().enumerate() {
-            if index != lane && slot.as_ref() == Some(&row.oid) {
-                *slot = None;
-            }
-        }
-        waiting[lane] = row.parents.first().cloned();
-        for parent in row.parents.iter().skip(1) {
-            if waiting.iter().any(|slot| slot.as_ref() == Some(parent)) {
-                continue;
-            }
-            let slot = waiting
-                .iter()
-                .position(|slot| slot.is_none())
-                .unwrap_or(waiting.len());
-            if slot == waiting.len() {
-                waiting.push(None);
-            }
-            waiting[slot] = Some(parent.clone());
-        }
-        lanes.push(lane);
-    }
-    lanes
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1055,20 +1037,32 @@ mod tests {
     }
 
     #[test]
-    fn lanes_follow_parents() {
-        let linear = graph(&[row("c", &["b"]), row("b", &["a"]), row("a", &[])]);
-        assert_eq!(linear, vec![0, 0, 0]);
+    fn graph_follows_the_loaded_history() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert!(session.graph().is_empty());
+        assert_eq!(session.lane_count(), 0);
 
-        let merge = graph(&[
-            row("m", &["b", "c"]),
-            row("c", &["a"]),
-            row("b", &["a"]),
-            row("a", &[]),
-        ]);
-        assert_eq!(merge, vec![0, 1, 0, 0]);
+        let generation = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(
+            generation,
+            Ok(snapshot(vec![
+                row("m", &["b", "c"]),
+                row("c", &["a"]),
+                row("b", &["a"]),
+                row("a", &[]),
+            ])),
+        );
+        let lanes: Vec<usize> = session.graph().iter().map(|row| row.lane).collect();
+        assert_eq!(lanes, vec![0, 1, 0, 0]);
+        assert_eq!(session.lane_count(), 2);
 
-        let forked = graph(&[row("y", &["x"]), row("x", &[])]);
-        assert_eq!(forked, vec![0, 0]);
+        let generation = session.begin_load(PathBuf::from("/elsewhere"));
+        assert!(
+            session.graph().is_empty(),
+            "a switch drops the layout at once"
+        );
+        session.apply_snapshot(generation, Ok(snapshot(vec![row("x", &[])])));
+        assert_eq!(session.lane_count(), 1);
     }
 
     #[test]

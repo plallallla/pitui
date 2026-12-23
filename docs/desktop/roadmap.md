@@ -67,9 +67,9 @@
 **Windows 验证**：开发者目前没有 Windows 环境。CI 的 `desktop` 与 `test` job 在 windows-latest 上执行 fmt/clippy/check/test，这是 Windows 侧的最低门禁；窗口、目录选择、输入法和快捷键等真机走查项在验证记录中保持"未验"，直到有设备时集中补做，不得凭 CI 通过标为完成。
 
 1. **D01 仓库身份（1A，Git 侧）** —— 已完成（2026-12-22，`crates/pitui-git/src/desktop/discovery.rs`，9 个临时仓测试）：在 `crates/pitui-git/src/desktop/` 增加 discovery 查询，返回绝对 root、git-dir、common-dir、object format、HEAD 状态；用同名目录、子目录、指向同一仓的路径和 linked worktree 验证相等性。不要破坏 M0 API 或碰 GPUI。
-2. **D02 工作区会话（1A，状态侧）** —— 已完成（2026-12-22，`desktop/src/tabs.rs`，16 个测试）：`OpenWindows` 统一分配窗口/标签 id（永不复用），`TabbedWindow` 管可重排标签、MRU 激活历史与关闭栈（上限 20），每个 `Tab` 持自己的 `Session` 与 `WorktreeKey{RepoId, WorktreeId, root}`。迟到响应按标签 id 路由，关闭/重开后的旧响应即使 generation 相同也丢弃；跨窗口移动标签保留 id 与会话。尚未接入主窗（D04）。
-3. **D03 图计算（1C，算法侧）** —— 已完成（2026-12-22，`crates/pitui-core/src/graph.rs`）：`Frontier::extend(rows)` 按页消费 `(oid, parents)` 返回 `GraphRow{lane, track, lanes_above, lanes_below, edges}`，边分 Into/OutOf/Through 并带 `TrackId`（颜色跟轨道身份）；槽按待到达 OID 维护，首父续用本列，其余父连已有槽或在末尾开新槽，只在行边界收紧；缺失父保持槽打开，不画成根。10 个黄金测试覆盖线性/菱形/八爪/双根/tip/缺失父/跨页合并及 1·2·3·200 行分块一致；`pitui-git` 真实仓测试校验每条父边沿轨道到达父提交。折叠/过滤映射与像素绘制留给 1C/D04。
-4. **D04 接线（串行）**：接 D01/D02/D03，用 `OpenWindows` 替换 `Workspace` 的单仓 `Session`，画标签栏；标签与目录选择、加载态、关闭和重开、按页保存选择；移除 `tabs.rs` 的 `allow(dead_code)`；接 D03 时移除首版简化列号算法，画真实父边。运行双工作区门禁，手动验跨窗口、目录取消、分支定位和激活后刷新。不要同批加入暂存或 checkout。
+2. **D02 工作区会话（1A，状态侧）** —— 已完成（2026-12-22，`desktop/src/tabs.rs`，17 个测试）：`OpenWindows` 统一分配窗口/标签 id（永不复用），`TabbedWindow` 管可重排标签、MRU 激活历史与关闭栈（上限 20），每个 `Tab` 持自己的 `Session` 与 `WorktreeKey{RepoId, WorktreeId, root}`。迟到响应按标签 id 路由，关闭/重开后的旧响应即使 generation 相同也丢弃；跨窗口移动标签保留 id 与会话。D04 已接入主窗；MRU 切换和标签拖拽接口保留未接（D04 的 ⌥⌘←/→ 先按位置切换）。
+3. **D03 图计算（1C，算法侧）** —— 已完成（2026-12-22，`crates/pitui-core/src/graph.rs`）：`Frontier::extend(rows)` 按页消费 `(oid, parents)` 返回 `GraphRow{lane, track, lanes_above, lanes_below, edges}`，边分 Into/OutOf/Through 并带 `TrackId`（颜色跟轨道身份）；槽按待到达 OID 维护，首父续用本列，其余父连已有槽或在末尾开新槽，只在行边界收紧；缺失父保持槽打开，不画成根。10 个黄金测试覆盖线性/菱形/八爪/双根/tip/缺失父/跨页合并及 1·2·3·200 行分块一致；`pitui-git` 真实仓测试校验每条父边沿轨道到达父提交。折叠/过滤映射留给 1C；像素绘制已在 D04 完成。
+4. **D04 接线（串行）** —— 已完成（2026-12-23，`desktop/src/app_state.rs`、`workspace.rs`、`history.rs`、`main.rs`）：`AppState` 持 `OpenWindows` 和每标签滚动句柄，`Workspace` 只读转发；标签栏、`+`/⌘T 开第二个标签、⌘O 复用已有标签并抬窗、⌘W/⇧⌘T/⌥⌘←→/⌘N、打开失败的 **COULD NOT OPEN** 横幅、`on_window_should_close` 回收标签到后继窗口；历史按 D03 的 `GraphRow` 画真实父边；`tabs.rs` 去掉了整文件 `allow(dead_code)`，只剩拖拽/改名/MRU 的定点标记。双工作区门禁全过，`cargo run` 以本仓库、临时 bare 仓、不存在路径启动均稳定。真机走查（标签栏、父边、多窗口、目录选择、快捷键）未做，见验证记录。
 
 ### 每次派工的固定合同
 

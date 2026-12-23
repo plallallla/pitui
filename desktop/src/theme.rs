@@ -2,10 +2,14 @@
 //! metrics that keep panes aligned.
 
 use gpui::{
-    App, ClickEvent, Div, FontWeight, Hsla, SharedString, Stateful, Window, div, prelude::*, px,
-    rgb,
+    App, ClickEvent, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, Window, div,
+    prelude::*, px, rgb,
 };
+use pitui_core::TrackId;
 
+pub const TAB_STRIP_HEIGHT: f32 = 36.0;
+pub const TAB_HEIGHT: f32 = 28.0;
+pub const TAB_MAX_WIDTH: f32 = 200.0;
 pub const TOPBAR_HEIGHT: f32 = 46.0;
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 pub const ROW_HEIGHT: f32 = 24.0;
@@ -85,10 +89,11 @@ pub fn notice_soft() -> Hsla {
     rgb(0xeaf1fb).into()
 }
 
-/// One color per history lane, cycled by lane index.
-pub fn lane_color(lane: usize) -> Hsla {
-    const LANES: [u32; 6] = [0x2f6ce0, 0x8a5cd6, 0x2c8f7a, 0xc08a2e, 0xc45a8a, 0x6d7783];
-    rgb(LANES[lane % LANES.len()]).into()
+/// One color per graph track, cycled by track id so a line keeps its color
+/// across rows and column shifts.
+pub fn track_color(track: TrackId) -> Hsla {
+    const TRACKS: [u32; 6] = [0x2f6ce0, 0x8a5cd6, 0x2c8f7a, 0xc08a2e, 0xc45a8a, 0x6d7783];
+    rgb(TRACKS[(track.as_u32() % TRACKS.len() as u32) as usize]).into()
 }
 
 /// Uppercase 10px label used for column heads and section titles.
@@ -123,6 +128,29 @@ pub fn badge(text: impl Into<SharedString>, color: Hsla, background: Hsla) -> Di
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .child(text.into())
+}
+
+/// Small square button of the tab strip: `+` and each tab's close box.
+pub fn tab_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(18.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.0))
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .line_height(px(12.0))
+        .text_color(text_muted())
+        .hover(|style| style.bg(hover()))
+        .on_click(on_click)
+        .child(label)
 }
 
 /// Flat 26px button. `primary` picks the blue fill used for the main action of

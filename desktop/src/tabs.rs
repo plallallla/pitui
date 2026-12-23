@@ -7,9 +7,6 @@
 //! leaves the others untouched. Moving a tab between windows keeps its id and
 //! session, so responses already in flight still apply.
 
-// Only tests exercise this module until the workspace renders the tab strip.
-#![allow(dead_code)]
-
 use std::path::PathBuf;
 
 use pitui_git::GitFailure;
@@ -25,6 +22,12 @@ const MAX_CLOSED: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TabId(u64);
+
+impl TabId {
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct WindowId(u64);
@@ -141,11 +144,6 @@ impl TabbedWindow {
         self.tab(self.active?)
     }
 
-    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
-        let active = self.active?;
-        self.tab_mut(active)
-    }
-
     pub fn tab(&self, id: TabId) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
     }
@@ -156,10 +154,6 @@ impl TabbedWindow {
 
     pub fn position(&self, id: TabId) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.id == id)
-    }
-
-    pub fn closed_count(&self) -> usize {
-        self.closed.len()
     }
 
     /// Makes `id` active and records the tab that was active as most recently
@@ -180,12 +174,26 @@ impl TabbedWindow {
     }
 
     /// Switches to the most recently used tab when there is one.
+    #[allow(dead_code)] // most-recently-used cycling joins once the strip has more than two tabs' worth of shortcuts
     pub fn activate_previous(&mut self) -> Option<TabId> {
         let previous = self.recent.first().copied()?;
         self.activate(previous).then_some(previous)
     }
 
     /// Moves a tab to `index` in the strip, clamped to the ends.
+    /// Activates the tab `delta` positions away in the strip, wrapping around.
+    pub fn activate_offset(&mut self, delta: isize) -> Option<TabId> {
+        let len = self.tabs.len();
+        if len == 0 {
+            return None;
+        }
+        let current = self.active.and_then(|id| self.position(id)).unwrap_or(0) as isize;
+        let id = self.tabs[(current + delta).rem_euclid(len as isize) as usize].id;
+        self.activate(id);
+        Some(id)
+    }
+
+    #[allow(dead_code)] // tab dragging arrives with the strip interactions
     pub fn move_tab_to(&mut self, id: TabId, index: usize) -> bool {
         let Some(from) = self.position(id) else {
             return false;
@@ -197,6 +205,7 @@ impl TabbedWindow {
     }
 
     /// Replaces the directory name with `title`; `None` restores the default.
+    #[allow(dead_code)] // inline renaming arrives with the strip interactions
     pub fn rename(&mut self, id: TabId, title: Option<String>) -> bool {
         let Some(tab) = self.tab_mut(id) else {
             return false;
@@ -245,11 +254,11 @@ impl TabbedWindow {
         Some(closed)
     }
 
-    fn with_tab(id: WindowId, tab: Tab) -> Self {
+    fn empty(id: WindowId) -> Self {
         Self {
             id,
-            active: Some(tab.id),
-            tabs: vec![tab],
+            tabs: Vec::new(),
+            active: None,
             recent: Vec::new(),
             closed: Vec::new(),
         }
@@ -300,29 +309,32 @@ pub struct OpenWindows {
 }
 
 impl OpenWindows {
-    /// One window showing `worktree`.
-    pub fn single(worktree: WorktreeKey) -> Self {
-        let mut this = Self {
+    /// No window at all; the first one arrives through [`Self::open_window`]
+    /// or [`Self::open_empty_window`].
+    pub fn empty() -> Self {
+        Self {
             windows: Vec::new(),
             focused: None,
             next_id: 0,
-        };
-        this.open_window(worktree);
-        this
+        }
     }
 
+    #[cfg(test)]
     pub fn ids(&self) -> impl Iterator<Item = WindowId> + '_ {
         self.windows.iter().map(TabbedWindow::id)
     }
 
+    #[cfg(test)]
     pub fn focused_id(&self) -> Option<WindowId> {
         self.focused
     }
 
+    #[cfg(test)]
     pub fn focused(&self) -> Option<&TabbedWindow> {
         self.window(self.focused?)
     }
 
+    #[cfg(test)]
     pub fn focused_mut(&mut self) -> Option<&mut TabbedWindow> {
         let focused = self.focused?;
         self.window_mut(focused)
@@ -364,6 +376,17 @@ impl OpenWindows {
             .and_then(|window| window.tab_mut(tab))
     }
 
+    /// Activates `tab` in whichever window holds it; see [`TabbedWindow::activate`].
+    pub fn activate(&mut self, tab: TabId) -> bool {
+        let Some(window) = self.find(tab) else {
+            return false;
+        };
+        let Some(window) = self.window_mut(window) else {
+            return false;
+        };
+        window.activate(tab)
+    }
+
     /// Shows `worktree` in the focused window. A tab for it that is already
     /// open in any window is brought to the front instead of opening another.
     pub fn open(&mut self, worktree: WorktreeKey) -> Option<TabId> {
@@ -386,16 +409,6 @@ impl OpenWindows {
     pub fn open_another(&mut self, worktree: WorktreeKey) -> Option<TabId> {
         let window = self.focused?;
         self.insert(window, worktree, None)
-    }
-
-    /// Opens a new window showing `worktree` and focuses it.
-    pub fn open_window(&mut self, worktree: WorktreeKey) -> WindowId {
-        self.next_id += 1;
-        let id = WindowId(self.next_id);
-        let tab = self.new_tab(worktree, None);
-        self.windows.push(TabbedWindow::with_tab(id, tab));
-        self.focused = Some(id);
-        id
     }
 
     /// Reopens the most recently closed tab of the focused window as a new
@@ -438,6 +451,7 @@ impl OpenWindows {
 
     /// Moves a tab to the end of another window and focuses that window. The
     /// tab keeps its id and session.
+    #[allow(dead_code)] // tab dragging arrives with the strip interactions
     pub fn move_tab(&mut self, tab: TabId, to: WindowId) -> bool {
         let Some(from) = self.find(tab) else {
             return false;
@@ -456,17 +470,30 @@ impl OpenWindows {
         true
     }
 
-    /// Closes a window; its tabs become reopenable in the window that takes
-    /// focus, the active one last so it reopens first. Its own closed tabs
-    /// go before those. The last window cannot be closed.
-    pub fn close_window(&mut self, id: WindowId) -> bool {
-        let count = self.windows.len();
-        if count == 1 {
-            return false;
-        }
+    /// A new window with no tab, focused; the first repository opened lands in
+    /// it.
+    pub fn open_empty_window(&mut self) -> WindowId {
+        self.next_id += 1;
+        let id = WindowId(self.next_id);
+        self.windows.push(TabbedWindow::empty(id));
+        self.focused = Some(id);
+        id
+    }
+
+    /// Removes a window whose native window closed. Its tabs become reopenable
+    /// in the window that takes focus, the active one last so it reopens
+    /// first; its own closed tabs go before those. Returns whether the window
+    /// existed.
+    pub fn window_closed(&mut self, id: WindowId) -> bool {
         let Some(index) = self.windows.iter().position(|window| window.id == id) else {
             return false;
         };
+        let count = self.windows.len();
+        if count == 1 {
+            self.windows.clear();
+            self.focused = None;
+            return true;
+        }
         let TabbedWindow {
             mut tabs,
             mut closed,
@@ -521,6 +548,13 @@ mod tests {
     use super::*;
     use pitui_core::{CommitHash, GitPath, WorkingTreeChange};
     use pitui_git::desktop::{HistoryRow, discovery};
+
+    fn window_with(worktree: WorktreeKey) -> OpenWindows {
+        let mut windows = OpenWindows::empty();
+        windows.open_empty_window();
+        windows.open(worktree);
+        windows
+    }
 
     fn worktree(root: &str) -> WorktreeKey {
         let root = PathBuf::from(root);
@@ -588,7 +622,7 @@ mod tests {
     #[test]
     fn opening_focuses_an_existing_tab_and_open_another_adds_one() {
         let a = worktree("/a");
-        let mut windows = OpenWindows::single(a.clone());
+        let mut windows = window_with(a.clone());
         let window = windows.focused_id().unwrap();
         let a_id = active_id(&windows);
 
@@ -609,7 +643,7 @@ mod tests {
 
     #[test]
     fn a_worktree_is_one_tab_however_its_root_is_spelled() {
-        let mut windows = OpenWindows::single(worktree("/pitui-test/repo"));
+        let mut windows = window_with(worktree("/pitui-test/repo"));
         let mut alias = worktree("/pitui-test/repo");
         alias.root = PathBuf::from("/pitui-test/repo/./");
         assert_eq!(windows.open(alias).unwrap(), active_id(&windows));
@@ -618,19 +652,19 @@ mod tests {
 
     #[test]
     fn ids_are_never_reused() {
-        let mut windows = OpenWindows::single(worktree("/a"));
+        let mut windows = window_with(worktree("/a"));
         let b = windows.open(worktree("/b")).unwrap();
         assert!(windows.close(b).is_some());
 
         let reopened = windows.reopen_closed().unwrap();
         assert_ne!(reopened, b);
-        assert_eq!(windows.focused().unwrap().closed_count(), 0);
+        assert_eq!(windows.focused().unwrap().closed.len(), 0);
         assert!(windows.close(b).is_none(), "the old id stays invalid");
     }
 
     #[test]
     fn activation_history_goes_back_to_the_previous_tab() {
-        let mut windows = OpenWindows::single(worktree("/a"));
+        let mut windows = window_with(worktree("/a"));
         let a = active_id(&windows);
         let b = windows.open(worktree("/b")).unwrap();
         let c = windows.open(worktree("/c")).unwrap();
@@ -650,8 +684,28 @@ mod tests {
     }
 
     #[test]
+    fn cycling_steps_through_the_strip_and_wraps_around() {
+        let mut windows = window_with(worktree("/a"));
+        let a = active_id(&windows);
+        let b = windows.open(worktree("/b")).unwrap();
+        let c = windows.open(worktree("/c")).unwrap();
+        assert_eq!(order(windows.focused().unwrap()), vec![a, b, c]);
+
+        assert_eq!(windows.focused_mut().unwrap().activate_offset(1), Some(a));
+        assert_eq!(windows.focused_mut().unwrap().activate_offset(1), Some(b));
+        assert_eq!(windows.focused_mut().unwrap().activate_offset(-1), Some(a));
+        assert_eq!(windows.focused_mut().unwrap().activate_offset(-1), Some(c));
+        assert_eq!(windows.focused_mut().unwrap().activate_offset(4), Some(a));
+
+        windows.close(a);
+        windows.close(b);
+        windows.close(c);
+        assert_eq!(windows.focused_mut().unwrap().activate_offset(1), None);
+    }
+
+    #[test]
     fn closing_prefers_the_right_neighbour_then_the_last_tab() {
-        let mut windows = OpenWindows::single(worktree("/a"));
+        let mut windows = window_with(worktree("/a"));
         let a = active_id(&windows);
         let b = windows.open(worktree("/b")).unwrap();
         let c = windows.open(worktree("/c")).unwrap();
@@ -672,7 +726,7 @@ mod tests {
 
     #[test]
     fn reordering_tabs_keeps_the_active_tab() {
-        let mut windows = OpenWindows::single(worktree("/a"));
+        let mut windows = window_with(worktree("/a"));
         let a = active_id(&windows);
         let b = windows.open(worktree("/b")).unwrap();
         let c = windows.open(worktree("/c")).unwrap();
@@ -690,7 +744,7 @@ mod tests {
 
     #[test]
     fn reopening_restores_the_pane_and_the_custom_title() {
-        let mut windows = OpenWindows::single(worktree("/a"));
+        let mut windows = window_with(worktree("/a"));
         let b = windows.open(worktree("/b")).unwrap();
         {
             let window = windows.focused_mut().unwrap();
@@ -715,7 +769,7 @@ mod tests {
         let sep = std::path::MAIN_SEPARATOR;
         let a_root = PathBuf::from("/pitui-test/one/pitui");
         let a = worktree("/pitui-test/one/pitui");
-        let mut windows = OpenWindows::single(a.clone());
+        let mut windows = window_with(a.clone());
         let a_id = active_id(&windows);
         assert_eq!(
             windows.focused().unwrap().title(a_id).as_deref(),
@@ -747,7 +801,7 @@ mod tests {
     #[test]
     fn a_late_response_for_a_closed_tab_never_lands_in_its_replacement() {
         let a = worktree("/a");
-        let mut windows = OpenWindows::single(a.clone());
+        let mut windows = window_with(a.clone());
         let a_id = active_id(&windows);
         let a_load = windows
             .tab_mut(a_id)
@@ -800,7 +854,7 @@ mod tests {
 
     #[test]
     fn a_details_response_for_a_closed_tab_is_dropped() {
-        let mut windows = OpenWindows::single(worktree("/a"));
+        let mut windows = window_with(worktree("/a"));
         let a_id = active_id(&windows);
         let load = windows
             .tab_mut(a_id)
@@ -823,7 +877,7 @@ mod tests {
     #[test]
     fn moving_a_tab_keeps_its_session_and_in_flight_responses() {
         let a = worktree("/a");
-        let mut windows = OpenWindows::single(a.clone());
+        let mut windows = window_with(a.clone());
         let first = windows.focused_id().unwrap();
         let a_id = active_id(&windows);
         let load = windows
@@ -847,7 +901,8 @@ mod tests {
             .session
             .begin_details(CommitHash("a2".into()));
 
-        let second = windows.open_window(worktree("/b"));
+        let second = windows.open_empty_window();
+        windows.open(worktree("/b")).unwrap();
         assert!(!windows.move_tab(a_id, first), "already there");
         assert!(windows.move_tab(a_id, second));
         assert_eq!(windows.find(a_id), Some(second));
@@ -891,17 +946,17 @@ mod tests {
 
     #[test]
     fn windows_do_not_affect_each_other() {
-        let mut windows = OpenWindows::single(worktree("/a"));
+        let mut windows = window_with(worktree("/a"));
         let first = windows.focused_id().unwrap();
         let a = active_id(&windows);
-        let second = windows.open_window(worktree("/b"));
-        let b = active_id(&windows);
+        let second = windows.open_empty_window();
+        let b = windows.open(worktree("/b")).unwrap();
         let c = windows.open(worktree("/c")).unwrap();
         assert_eq!(windows.window(first).unwrap().active_id(), Some(a));
 
         windows.close(c);
-        assert_eq!(windows.window(first).unwrap().closed_count(), 0);
-        assert_eq!(windows.window(second).unwrap().closed_count(), 1);
+        assert_eq!(windows.window(first).unwrap().closed.len(), 0);
+        assert_eq!(windows.window(second).unwrap().closed.len(), 1);
 
         assert!(windows.focus(first));
         assert_eq!(windows.reopen_closed(), None, "acts on the focused window");
@@ -916,29 +971,30 @@ mod tests {
 
     #[test]
     fn closing_a_window_makes_its_tabs_reopenable_in_the_next_window() {
-        let mut windows = OpenWindows::single(worktree("/a"));
+        let mut windows = window_with(worktree("/a"));
         let first = windows.focused_id().unwrap();
         let b = windows.open(worktree("/b")).unwrap();
         windows
             .focused_mut()
             .unwrap()
             .rename(b, Some("kept".into()));
-        let second = windows.open_window(worktree("/c"));
-        let d = windows.open(worktree("/d")).unwrap();
+        let second = windows.open_empty_window();
+        windows.open(worktree("/c")).unwrap();
+        let d = windows.open_another(worktree("/d")).unwrap();
         assert_eq!(windows.focused_id(), Some(second));
         assert_eq!(active_id(&windows), d);
 
-        assert!(!windows.close_window(WindowId(u64::MAX)));
-        assert!(windows.close_window(second));
+        assert!(!windows.window_closed(WindowId(u64::MAX)));
+        assert!(windows.window_closed(second));
         assert_eq!(windows.ids().count(), 1);
         assert_eq!(windows.focused_id(), Some(first));
-        assert_eq!(windows.window(first).unwrap().closed_count(), 2);
+        assert_eq!(windows.window(first).unwrap().closed.len(), 2);
 
         assert!(windows.tab(b).is_some(), "b is still open");
         assert_eq!(active_id(&windows), b);
         assert_eq!(order(windows.window(first).unwrap()).len(), 2);
         windows.close(b);
-        assert_eq!(windows.window(first).unwrap().closed_count(), 3);
+        assert_eq!(windows.window(first).unwrap().closed.len(), 3);
 
         let reopened_b = windows.reopen_closed().unwrap();
         assert_eq!(
@@ -950,17 +1006,62 @@ mod tests {
         let reopened_c = windows.reopen_closed().unwrap();
         assert_eq!(windows.tab(reopened_c).unwrap().worktree, worktree("/c"));
         assert_eq!(windows.reopen_closed(), None);
-        assert!(!windows.close_window(first), "the last window stays");
+
+        assert!(
+            windows.window_closed(first),
+            "the last window goes with its window"
+        );
+        assert_eq!(windows.ids().count(), 0);
+        assert_eq!(windows.focused_id(), None);
+        assert_eq!(windows.reopen_closed(), None);
+    }
+
+    #[test]
+    fn an_empty_window_takes_the_first_repository_and_its_close_is_final() {
+        let mut windows = OpenWindows::empty();
+        assert_eq!(windows.ids().count(), 0);
+        assert_eq!(windows.focused_id(), None);
+        assert_eq!(windows.open(worktree("/a")), None);
+
+        let first = windows.open_empty_window();
+        assert_eq!(windows.focused_id(), Some(first));
+        assert_eq!(windows.window(first).unwrap().tabs().len(), 0);
+        assert_eq!(windows.window(first).unwrap().active_id(), None);
+        assert_eq!(windows.reopen_closed(), None);
+
+        let a = windows.open(worktree("/a")).unwrap();
+        assert_eq!(windows.find(a), Some(first));
+        assert_eq!(windows.window(first).unwrap().tabs().len(), 1);
+        windows.close(a);
+        assert_eq!(windows.window(first).unwrap().tabs().len(), 0);
+
+        let second = windows.open_empty_window();
+        assert_eq!(windows.focused_id(), Some(second));
+        let b = windows.open(worktree("/b")).unwrap();
+        assert_eq!(windows.find(b), Some(second));
+
+        assert!(!windows.activate(a), "a closed tab is not activated");
+        windows.open(worktree("/other")).unwrap();
+        assert!(windows.activate(b), "b sits in the second window");
+        assert_eq!(
+            windows.focused_id(),
+            Some(second),
+            "activation keeps the focused window"
+        );
+        assert_eq!(windows.window(first).unwrap().active_id(), None);
+        assert!(windows.window_closed(first));
+        assert_eq!(windows.ids().count(), 1);
+        assert_eq!(windows.focused_id(), Some(second));
     }
 
     #[test]
     fn closed_tabs_are_bounded_and_the_oldest_are_forgotten() {
-        let mut windows = OpenWindows::single(worktree("/0"));
+        let mut windows = window_with(worktree("/0"));
         for index in 0..=25 {
             let id = windows.open(worktree(&format!("/{index}"))).unwrap();
             windows.close(id);
         }
-        assert_eq!(windows.focused().unwrap().closed_count(), MAX_CLOSED);
+        assert_eq!(windows.focused().unwrap().closed.len(), MAX_CLOSED);
 
         let mut roots = Vec::new();
         while let Some(id) = windows.reopen_closed() {
@@ -974,7 +1075,7 @@ mod tests {
 
     #[test]
     fn a_tab_is_dirty_while_its_snapshot_lists_changes() {
-        let mut windows = OpenWindows::single(worktree("/a"));
+        let mut windows = window_with(worktree("/a"));
         let a = active_id(&windows);
         assert!(!windows.tab(a).unwrap().is_dirty());
 

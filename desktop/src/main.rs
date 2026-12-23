@@ -1,9 +1,10 @@
 //! pitui Desktop: a read-only native Git client built on GPUI.
 //!
-//! The app opens a single window over one repository. A repository path may be
-//! passed as the only command line argument; otherwise the working directory is
-//! used. Every Git call runs off the UI thread and never writes.
+//! The app opens windows over repositories; the first one shows the path
+//! passed as the only command line argument, else the working directory.
+//! Every Git call runs off the UI thread and never writes.
 
+mod app_state;
 mod changes;
 mod git_io;
 mod history;
@@ -17,11 +18,12 @@ mod workspace;
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext as _, Bounds, QuitMode, TaskExt, TitlebarOptions, WindowBounds, WindowOptions,
-    px, size,
+    App, AppContext as _, Bounds, Entity, QuitMode, TaskExt, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
 };
 use gpui_platform::application;
 
+use crate::app_state::AppState;
 use crate::workspace::Workspace;
 
 const WINDOW_TITLE: &str = "pitui Desktop";
@@ -32,30 +34,53 @@ fn main() {
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         keys::install(cx);
 
-        let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
-        let target = initial_target();
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(WINDOW_TITLE.into()),
-                    ..Default::default()
-                }),
-                window_min_size: Some(size(px(880.0), px(560.0))),
-                app_id: Some("pitui-desktop".into()),
-                focus: true,
-                show: true,
-                ..Default::default()
-            },
-            move |window, cx| {
-                let view = cx.new(|cx| Workspace::new(target.clone(), cx));
-                let handle = view.read(cx).focus_handle();
-                window.focus(&handle, cx);
-                view
-            },
-        )
-        .detach_and_log_err(cx);
+        let app = cx.new(|_| AppState::new());
+        open_window(&app, Some(initial_target()), cx);
     });
+}
+
+/// Opens a native window over the shared state and, when `target` is given,
+/// resolves it into the window's first tab.
+pub(crate) fn open_window(app: &Entity<AppState>, target: Option<PathBuf>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
+    let window = app.update(cx, |app, cx| app.new_window(cx));
+    let view_app = app.clone();
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(WINDOW_TITLE.into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(880.0), px(560.0))),
+            app_id: Some("pitui-desktop".into()),
+            focus: true,
+            show: true,
+            ..Default::default()
+        },
+        move |native, cx| {
+            let view = cx.new(|cx| {
+                Workspace::new(
+                    view_app.clone(),
+                    window,
+                    native.window_handle().window_id(),
+                    cx,
+                )
+            });
+            let handle = view.read(cx).focus_handle();
+            native.focus(&handle, cx);
+            let closing_app = view_app.clone();
+            native.on_window_should_close(cx, move |_, cx| {
+                closing_app.update(cx, |app, cx| app.window_closed(window, cx));
+                true
+            });
+            view
+        },
+    )
+    .detach_and_log_err(cx);
+    if let Some(target) = target {
+        app.update(cx, |app, cx| app.open_path(window, target, false, cx));
+    }
 }
 
 /// The repository to open first: the first command line argument when present,

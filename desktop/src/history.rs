@@ -2,15 +2,15 @@
 //! gutter, and the details of the selected commit.
 
 use std::ops::Range;
-use std::rc::Rc;
 use std::time::SystemTime;
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, Stateful, div, prelude::*, px, uniform_list,
 };
+use pitui_core::{EdgeKind, GraphRow};
 use pitui_git::desktop::{Details, HistoryRow};
 
-use crate::state;
+use crate::state::{self, Session};
 use crate::theme;
 use crate::workspace::Workspace;
 
@@ -21,6 +21,8 @@ const COLUMN_DATE: f32 = 104.0;
 const MAX_REF_BADGES: usize = 2;
 /// File rows listed in the details pane; the rest are only counted.
 const MAX_FILE_ROWS: usize = 200;
+const LINE_WIDTH: f32 = 2.0;
+const DOT_SIZE: f32 = 6.0;
 
 /// Lane geometry shared by every row of one frame.
 #[derive(Clone, Copy)]
@@ -38,18 +40,15 @@ impl Gutter {
             width: lanes as f32 * theme::LANE_WIDTH + 6.0,
         }
     }
+
+    /// Center of `lane`, or of the last column once lanes overflow.
+    fn x(&self, lane: usize) -> f32 {
+        lane.min(self.lanes - 1) as f32 * theme::LANE_WIDTH + theme::LANE_WIDTH / 2.0
+    }
 }
 
-/// What a row needs to know about itself beyond its commit.
-#[derive(Clone, Copy)]
-struct RowState {
-    lane: usize,
-    selected: bool,
-    is_head: bool,
-}
-
-pub(crate) fn render_history(view: &Workspace, cx: &mut Context<Workspace>) -> Div {
-    if view.session.history().is_empty() {
+pub(crate) fn render_history(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
+    if session.history().is_empty() {
         return div()
             .flex_1()
             .min_w(px(0.0))
@@ -58,11 +57,9 @@ pub(crate) fn render_history(view: &Workspace, cx: &mut Context<Workspace>) -> D
             .flex_col()
             .bg(theme::surface())
             .child(render_columns(Gutter::new(0).width))
-            .child(empty_history(view));
+            .child(empty_history(session));
     }
-    let lanes = view.lanes.clone();
-    let lane_count = lanes.iter().copied().max().map_or(0, |lane| lane + 1);
-    let gutter = Gutter::new(lane_count);
+    let gutter = Gutter::new(session.lane_count());
     div()
         .flex_1()
         .min_w(px(0.0))
@@ -71,22 +68,20 @@ pub(crate) fn render_history(view: &Workspace, cx: &mut Context<Workspace>) -> D
         .flex_col()
         .bg(theme::surface())
         .child(render_columns(gutter.width))
-        .child(render_list(view, lanes, gutter, cx))
-        .when(view.session.has_more(), |this| {
-            this.child(render_load_more(cx))
-        })
+        .child(render_list(view, session, gutter, cx))
+        .when(session.has_more(), |this| this.child(render_load_more(cx)))
         .child(render_details(view, cx))
 }
 
 /// Shown when the snapshot landed without a single commit: an unborn branch and
 /// a detached checkout get their own explanation.
-fn empty_history(view: &Workspace) -> Div {
-    let (title, message) = if view.session.is_unborn() {
+fn empty_history(session: &Session) -> Div {
+    let (title, message) = if session.is_unborn() {
         (
             "No commits yet",
             "The current branch has no commits. History appears after the first commit.",
         )
-    } else if view.session.is_detached() {
+    } else if session.is_detached() {
         (
             "No commits found",
             "HEAD is detached and Git reported no commits for this snapshot.",
@@ -135,31 +130,40 @@ fn render_columns(gutter: f32) -> Div {
 
 fn render_list(
     view: &Workspace,
-    lanes: Rc<Vec<usize>>,
+    session: &Session,
     gutter: Gutter,
-    cx: &mut Context<Workspace>,
+    cx: &Context<Workspace>,
 ) -> Div {
-    let scroll = view.history_scroll.clone();
-    let count = view.session.history().len();
+    let scroll = view.scroll_handle(cx);
+    let count = session.history().len();
     div().flex_1().min_h(px(0.0)).relative().child(
         uniform_list(
             "history",
             count,
             cx.processor(move |view, range: Range<usize>, _window, cx| {
-                let head = view.session.head_oid().cloned();
-                let selected = view.session.selected_index();
+                let Some(session) = view.session(cx) else {
+                    return Vec::new();
+                };
+                let head = session.head_oid().cloned();
+                let selected = session.selected_index();
                 let mut rows: Vec<Stateful<Div>> =
                     Vec::with_capacity(range.end.saturating_sub(range.start));
                 for index in range {
-                    let Some(row) = view.session.history().get(index).cloned() else {
+                    let Some(row) = session.history().get(index) else {
                         continue;
                     };
-                    let row_state = RowState {
-                        lane: lanes.get(index).copied().unwrap_or(0),
-                        selected: selected == Some(index),
-                        is_head: head.as_ref() == Some(&row.oid),
+                    let Some(graph) = session.graph().get(index) else {
+                        continue;
                     };
-                    rows.push(commit_row(index, row, row_state, gutter, cx));
+                    rows.push(commit_row(
+                        index,
+                        row.clone(),
+                        graph,
+                        selected == Some(index),
+                        head.as_ref() == Some(&row.oid),
+                        gutter,
+                        cx,
+                    ));
                 }
                 rows
             }),
@@ -169,20 +173,17 @@ fn render_list(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_row(
     index: usize,
     row: HistoryRow,
-    row_state: RowState,
+    graph: &GraphRow,
+    selected: bool,
+    is_head: bool,
     gutter: Gutter,
-    cx: &mut Context<Workspace>,
+    cx: &Context<Workspace>,
 ) -> Stateful<Div> {
-    let RowState {
-        lane,
-        selected,
-        is_head,
-    } = row_state;
     let refs = state::ref_labels(&row.decorations);
-    let color = theme::lane_color(lane);
     div()
         .id(index)
         .h(px(theme::ROW_HEIGHT))
@@ -197,7 +198,7 @@ fn commit_row(
             this.hover(|style| style.bg(theme::hover()))
         })
         .on_click(cx.listener(move |view, _, _window, cx| view.select_index(index, cx)))
-        .child(gutter_cell(lane, gutter, color))
+        .child(gutter_cell(graph, gutter))
         .child(subject_cell(&row.subject, is_head))
         .child(refs_cell(&refs))
         .child(oid_cell(&row.oid))
@@ -205,31 +206,75 @@ fn commit_row(
         .child(date_cell(&row.date))
 }
 
-/// A dot in this commit's lane, joined by a thin segment of the same color so
-/// consecutive rows read as a line. A commit whose lane is beyond the last
-/// column shares that column, so every row keeps its dot.
-fn gutter_cell(lane: usize, gutter: Gutter, color: Hsla) -> Div {
-    let dot_lane = lane.min(gutter.lanes - 1);
+/// The commit graph of one row, drawn as orthogonal segments: every line
+/// entering from above ends at the dot's row, every line leaving starts there,
+/// and a line that merely passes shifts columns just below the dot so it never
+/// reads as a parent. Lanes beyond the last column share it, so every row keeps
+/// its dot.
+fn gutter_cell(graph: &GraphRow, gutter: Gutter) -> Div {
+    let middle = theme::ROW_HEIGHT / 2.0;
+    let shift = middle + 5.0;
+    let lines = graph.edges.iter().map(|edge| {
+        let color = theme::track_color(edge.track);
+        let (from, to) = (gutter.x(edge.from), gutter.x(edge.to));
+        match edge.kind {
+            EdgeKind::Into => vec![
+                vertical(from, 0.0, middle, color),
+                horizontal(middle, from, to, color),
+            ],
+            EdgeKind::OutOf => vec![
+                horizontal(middle, from, to, color),
+                vertical(to, middle, theme::ROW_HEIGHT, color),
+            ],
+            EdgeKind::Through if from == to => vec![vertical(from, 0.0, theme::ROW_HEIGHT, color)],
+            EdgeKind::Through => vec![
+                vertical(from, 0.0, shift, color),
+                horizontal(shift, from, to, color),
+                vertical(to, shift, theme::ROW_HEIGHT, color),
+            ],
+        }
+    });
+    let dot_x = gutter.x(graph.lane) - DOT_SIZE / 2.0;
     div()
         .flex_none()
         .w(px(gutter.width))
         .h_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .children((0..gutter.lanes).map(|index| {
+        .relative()
+        .children(lines.flatten())
+        .child(
             div()
-                .w(px(theme::LANE_WIDTH))
-                .h_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .when(index == dot_lane, |this| {
-                    this.child(div().w(px(2.0)).flex_1().bg(color.opacity(0.3)))
-                        .child(div().flex_none().size(px(6.0)).rounded(px(3.0)).bg(color))
-                        .child(div().w(px(2.0)).flex_1().bg(color.opacity(0.3)))
-                })
-        }))
+                .absolute()
+                .top(px(middle - DOT_SIZE / 2.0))
+                .left(px(dot_x))
+                .size(px(DOT_SIZE))
+                .rounded(px(DOT_SIZE / 2.0))
+                .bg(theme::track_color(graph.track)),
+        )
+}
+
+fn vertical(x: f32, top: f32, bottom: f32, color: Hsla) -> Div {
+    bar(x - LINE_WIDTH / 2.0, top, LINE_WIDTH, bottom - top, color)
+}
+
+fn horizontal(y: f32, from: f32, to: f32, color: Hsla) -> Div {
+    let (left, right) = if from <= to { (from, to) } else { (to, from) };
+    bar(
+        left - LINE_WIDTH / 2.0,
+        y - LINE_WIDTH / 2.0,
+        right - left + LINE_WIDTH,
+        LINE_WIDTH,
+        color,
+    )
+}
+
+fn bar(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Div {
+    div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(width))
+        .h(px(height))
+        .bg(color)
 }
 
 fn subject_cell(subject: &str, is_head: bool) -> Div {
@@ -298,7 +343,7 @@ fn date_cell(iso: &str) -> Div {
         .child(state::format_date(iso, SystemTime::now()))
 }
 
-fn render_load_more(cx: &mut Context<Workspace>) -> Div {
+fn render_load_more(cx: &Context<Workspace>) -> Div {
     div()
         .flex_none()
         .w_full()
@@ -318,13 +363,18 @@ fn render_load_more(cx: &mut Context<Workspace>) -> Div {
         .child(div().flex_none().w_1())
 }
 
-pub(crate) fn render_details(view: &Workspace, cx: &mut Context<Workspace>) -> Div {
-    let Some(row) = view.session.selected_row().cloned() else {
+pub(crate) fn render_details(view: &Workspace, cx: &Context<Workspace>) -> Div {
+    let Some(session) = view.session(cx) else {
         return details_shell(div().flex_1().px_3().py_2().child(theme::hint(
             "Select a commit to read its message and changed files.",
         )));
     };
-    let body = match (view.session.details(), view.session.details_failure()) {
+    let Some(row) = session.selected_row().cloned() else {
+        return details_shell(div().flex_1().px_3().py_2().child(theme::hint(
+            "Select a commit to read its message and changed files.",
+        )));
+    };
+    let body = match (session.details(), session.details_failure()) {
         (Some(details), _) => details_body(&row, details),
         (None, Some(failure)) => details_scroll(vec![
             div()
@@ -346,7 +396,7 @@ pub(crate) fn render_details(view: &Workspace, cx: &mut Context<Workspace>) -> D
         ]),
         (None, None) => details_scroll(vec![theme::hint("Loading commit…").into_any_element()]),
     };
-    let copied = view.session.copied();
+    let copied = session.copied();
     let oid = row.oid.clone();
     details_shell(
         div()
@@ -386,7 +436,7 @@ fn details_shell(child: impl gpui::IntoElement) -> Div {
         .child(child)
 }
 
-fn details_header(oid: &pitui_core::CommitHash, copied: bool, cx: &mut Context<Workspace>) -> Div {
+fn details_header(oid: &pitui_core::CommitHash, copied: bool, cx: &Context<Workspace>) -> Div {
     div()
         .flex_none()
         .h(px(28.0))

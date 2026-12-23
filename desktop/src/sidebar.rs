@@ -2,11 +2,12 @@
 
 use gpui::{AnyElement, Context, Div, FontWeight, Stateful, div, prelude::*, px};
 
-use crate::state::{self, Pane};
+use crate::state::{self, Pane, Session};
 use crate::theme;
 use crate::workspace::Workspace;
 
-pub(crate) fn render_sidebar(view: &Workspace, cx: &mut Context<Workspace>) -> Div {
+/// `session` is `None` while the window has no active tab.
+pub(crate) fn render_sidebar(session: Option<&Session>, cx: &Context<Workspace>) -> Div {
     div()
         .flex_none()
         .w(px(theme::SIDEBAR_WIDTH))
@@ -19,7 +20,7 @@ pub(crate) fn render_sidebar(view: &Workspace, cx: &mut Context<Workspace>) -> D
         .pt_1()
         .px_1()
         .child(nav_row(
-            view,
+            session.map(|session| session.pane),
             Pane::History,
             "nav-history",
             "All Commits",
@@ -27,27 +28,27 @@ pub(crate) fn render_sidebar(view: &Workspace, cx: &mut Context<Workspace>) -> D
             cx,
         ))
         .child(nav_row(
-            view,
+            session.map(|session| session.pane),
             Pane::Changes,
             "nav-changes",
             "Local Changes",
-            Some(view.session.working_tree_count()),
+            session.map(Session::working_tree_count),
             cx,
         ))
         .child(div().flex_none().h(px(8.0)))
         .child(div().px_2().child(theme::caption("BRANCHES")))
-        .child(branch_list(view, cx))
+        .child(branch_list(session, cx))
 }
 
 fn nav_row(
-    view: &Workspace,
+    current: Option<Pane>,
     pane: Pane,
     id: &'static str,
     label: &'static str,
     count: Option<usize>,
-    cx: &mut Context<Workspace>,
+    cx: &Context<Workspace>,
 ) -> Stateful<Div> {
-    let selected = view.session.pane == pane;
+    let selected = current == Some(pane);
     let count = count.filter(|count| *count > 0);
     div()
         .id(id)
@@ -65,7 +66,7 @@ fn nav_row(
         .when(!selected, |this| {
             this.hover(|style| style.bg(theme::hover()))
         })
-        .on_click(cx.listener(move |view, _, _window, cx| view.show_pane(pane, cx)))
+        .on_click(cx.listener(move |view, _, _, cx| view.show_pane(pane, cx)))
         .child(
             div()
                 .flex_1()
@@ -85,9 +86,9 @@ fn nav_row(
         )
 }
 
-fn branch_list(view: &Workspace, cx: &mut Context<Workspace>) -> Stateful<Div> {
+fn branch_list(session: Option<&Session>, cx: &Context<Workspace>) -> Stateful<Div> {
     let mut items: Vec<AnyElement> = Vec::new();
-    match view.session.snapshot() {
+    match session.and_then(Session::snapshot) {
         Some(snapshot) => {
             let local = state::branches_of_kind(snapshot, pitui_core::BranchKind::Local);
             let remote = state::branches_of_kind(snapshot, pitui_core::BranchKind::Remote);
@@ -139,7 +140,7 @@ fn hint_row(message: &'static str) -> Div {
         .child(theme::hint(message))
 }
 
-fn branch_row(branch: &pitui_core::Branch, cx: &mut Context<Workspace>) -> Stateful<Div> {
+fn branch_row(branch: &pitui_core::Branch, cx: &Context<Workspace>) -> Stateful<Div> {
     let name = branch.name.0.clone();
     let label = name.clone();
     let short_head = branch.short_head.clone();
@@ -162,7 +163,7 @@ fn branch_row(branch: &pitui_core::Branch, cx: &mut Context<Workspace>) -> State
         .when(!is_current, |this| {
             this.hover(|style| style.bg(theme::hover()))
         })
-        .on_click(cx.listener(move |view, _, _window, cx| view.locate_commit(&tip, &name, cx)))
+        .on_click(cx.listener(move |view, _, _, cx| view.locate_commit(&tip, &name, cx)))
         .child(
             div()
                 .flex_none()

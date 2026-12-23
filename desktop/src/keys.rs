@@ -4,19 +4,57 @@ use gpui::{App, KeyBinding, actions};
 
 actions!(
     pitui,
-    [OpenRepository, Refresh, Quit, SelectPrev, SelectNext]
+    [
+        OpenRepository,
+        NewTab,
+        NewWindow,
+        CloseTab,
+        ReopenTab,
+        PreviousTab,
+        NextTab,
+        Refresh,
+        Quit,
+        SelectPrev,
+        SelectNext
+    ]
 );
 
 /// `cmd` on macOS and `ctrl` elsewhere, bound globally so the workspace root
 /// only has to stay focused.
 pub fn install(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    let (open, refresh, quit) = ("cmd-o", "cmd-r", "cmd-q");
+    let (open, new_tab, new_window, close_tab, reopen, previous, next, refresh, quit) = (
+        "cmd-o",
+        "cmd-t",
+        "cmd-n",
+        "cmd-w",
+        "cmd-shift-t",
+        "cmd-shift-[",
+        "cmd-shift-]",
+        "cmd-r",
+        "cmd-q",
+    );
     #[cfg(not(target_os = "macos"))]
-    let (open, refresh, quit) = ("ctrl-o", "ctrl-r", "ctrl-q");
+    let (open, new_tab, new_window, close_tab, reopen, previous, next, refresh, quit) = (
+        "ctrl-o",
+        "ctrl-t",
+        "ctrl-n",
+        "ctrl-w",
+        "ctrl-shift-t",
+        "ctrl-shift-tab",
+        "ctrl-tab",
+        "ctrl-r",
+        "ctrl-q",
+    );
 
     cx.bind_keys([
         KeyBinding::new(open, OpenRepository, None),
+        KeyBinding::new(new_tab, NewTab, None),
+        KeyBinding::new(new_window, NewWindow, None),
+        KeyBinding::new(close_tab, CloseTab, None),
+        KeyBinding::new(reopen, ReopenTab, None),
+        KeyBinding::new(previous, PreviousTab, None),
+        KeyBinding::new(next, NextTab, None),
         KeyBinding::new(refresh, Refresh, None),
         KeyBinding::new(quit, Quit, None),
         KeyBinding::new("up", SelectPrev, None),

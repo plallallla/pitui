@@ -1,18 +1,16 @@
 //! Local Changes pane: working tree entries grouped by porcelain state.
 
-use gpui::{AnyElement, Context, Div, div, prelude::*, px};
+use gpui::{AnyElement, Div, div, prelude::*, px};
 
-use crate::state::{self, ChangeGroup};
+use crate::state::{self, ChangeGroup, Session};
 use crate::theme;
-use crate::workspace::Workspace;
 
-pub(crate) fn render_changes(view: &Workspace, _cx: &mut Context<Workspace>) -> Div {
-    let groups = view
-        .session
+pub(crate) fn render_changes(session: &Session) -> Div {
+    let groups = session
         .snapshot()
         .map(|snapshot| state::group_changes(&snapshot.changes))
         .unwrap_or_default();
-    let total = view.session.working_tree_count();
+    let total = session.working_tree_count();
     let mut items: Vec<AnyElement> = Vec::new();
     if groups.is_empty() {
         items.push(

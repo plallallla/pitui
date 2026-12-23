@@ -17,6 +17,12 @@ use crate::CommitHash;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TrackId(u32);
 
+impl TrackId {
+    pub fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EdgeKind {
     /// From the top of the row into the commit dot.

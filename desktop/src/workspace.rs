@@ -1,255 +1,128 @@
-//! The single window view: repository toolbar, banner, sidebar and the active
-//! pane. All Git work is spawned onto the background executor and every
-//! response is checked against the generation and commit it was requested for.
-
-use std::path::PathBuf;
-use std::rc::Rc;
+//! One native window: its tab strip, the repository toolbar, the banner, the
+//! sidebar and the active pane. The Git state itself lives in [`AppState`],
+//! which every window shares; this view only reads it and forwards actions.
 
 use gpui::{
-    App, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, PathPromptOptions,
-    ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, px, rgb,
+    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Subscription, Window,
+    WindowId as NativeWindowId, div, prelude::*, px, rgb,
 };
-use pitui_core::CommitHash;
-use pitui_git::GitFailure;
-use pitui_git::desktop::Snapshot;
 
+use crate::app_state::{AppState, TabItem};
 use crate::changes::render_changes;
-use crate::git_io;
 use crate::history::render_history;
-use crate::keys::{OpenRepository, Quit, Refresh, SelectNext, SelectPrev};
+use crate::keys::{
+    CloseTab, NewTab, NewWindow, NextTab, OpenRepository, PreviousTab, Quit, Refresh, ReopenTab,
+    SelectNext, SelectPrev,
+};
 use crate::sidebar::render_sidebar;
-use crate::state::{self, Generation, Outcome, Pane, Session};
+use crate::state::{Pane, Session};
+use crate::tabs::{TabId, WindowId};
 use crate::theme;
 
 pub struct Workspace {
     focus_handle: FocusHandle,
-    pub(crate) session: Session,
-    pub(crate) history_scroll: UniformListScrollHandle,
-    /// Lane of every loaded commit, derived once per snapshot rather than per frame.
-    pub(crate) lanes: Rc<Vec<usize>>,
+    window: WindowId,
+    app: Entity<AppState>,
+    title: String,
+    /// Re-renders whenever the shared state changes.
+    _subscription: Subscription,
 }
 
 impl Workspace {
-    pub(crate) fn new(target: PathBuf, cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
+    pub(crate) fn new(
+        app: Entity<AppState>,
+        window: WindowId,
+        native: NativeWindowId,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        app.update(cx, |app, _| app.attach(window, native));
+        let subscription = cx.observe(&app, |_, _, cx| cx.notify());
+        Self {
             focus_handle: cx.focus_handle(),
-            session: Session::initial(target),
-            history_scroll: UniformListScrollHandle::new(),
-            lanes: Rc::default(),
-        };
-        let target = this.session.load_target().to_path_buf();
-        this.load(target, cx);
-        this
+            window,
+            app,
+            title: String::new(),
+            _subscription: subscription,
+        }
     }
 
     pub(crate) fn focus_handle(&self) -> FocusHandle {
         self.focus_handle.clone()
     }
 
-    fn load(&mut self, target: PathBuf, cx: &mut Context<Self>) {
-        // `begin_load` may reset the page for a new target, so read it after.
-        let generation = self.session.begin_load(target.clone());
-        let limit = self.session.limit;
-        let task = cx.background_spawn(git_io::load_snapshot(target, limit));
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            _ = this.update(cx, |view, cx| view.accept_snapshot(generation, outcome, cx));
-        })
-        .detach();
+    pub(crate) fn session<'a>(&self, cx: &'a App) -> Option<&'a Session> {
+        self.app.read(cx).session(self.window)
     }
 
-    fn accept_snapshot(
+    /// Scroll handle of the active tab's history list.
+    pub(crate) fn scroll_handle(&self, cx: &App) -> gpui::UniformListScrollHandle {
+        let app = self.app.read(cx);
+        app.active_tab(self.window)
+            .map(|tab| app.scroll_handle(tab))
+            .unwrap_or_default()
+    }
+
+    fn with_app<R>(
         &mut self,
-        generation: Generation,
-        outcome: Result<Snapshot, GitFailure>,
         cx: &mut Context<Self>,
-    ) {
-        match self.session.apply_snapshot(generation, outcome) {
-            Outcome::Stale => {}
-            Outcome::Applied { replaced } => {
-                self.lanes = Rc::new(state::graph(self.session.history()));
-                if let Some(index) = self.session.selected_index() {
-                    let strategy = if replaced {
-                        ScrollStrategy::Top
-                    } else {
-                        ScrollStrategy::Nearest
-                    };
-                    self.history_scroll.scroll_to_item(index, strategy);
-                }
-                self.sync_details(cx);
-                cx.notify();
+        update: impl FnOnce(&mut AppState, &mut Context<AppState>) -> R,
+    ) -> R {
+        self.app.update(cx, update)
+    }
+
+    /// Keeps the native title in step with the active tab so several windows
+    /// of one repository stay tellable apart in the system's window list.
+    fn sync_title(&mut self, window: &mut Window, cx: &App) {
+        let title = self
+            .app
+            .read(cx)
+            .tab_strip(self.window)
+            .into_iter()
+            .find(|tab| tab.active)
+            .map(|tab| tab.title)
+            .unwrap_or_else(|| "pitui".to_string());
+        if self.title != title {
+            self.title = title;
+            window.set_window_title(&self.title);
+        }
+    }
+
+    fn render_tabs(&self, cx: &Context<Self>) -> Div {
+        let tabs = self.app.read(cx).tab_strip(self.window);
+        div()
+            .flex_none()
+            .h(px(theme::TAB_STRIP_HEIGHT))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap_1()
+            .px_2()
+            .pb_1()
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::border())
+            .children(tabs.into_iter().map(|tab| render_tab(tab, cx)))
+            .child(theme::tab_button(
+                "new-tab",
+                "+",
+                cx.listener(|view, _, _, cx| view.open_repository(true, cx)),
+            ))
+    }
+
+    fn render_toolbar(&self, cx: &Context<Self>) -> Div {
+        let (label, path, changes, loading) = {
+            let app = self.app.read(cx);
+            match app.session(self.window) {
+                Some(session) => (
+                    session.repository_label(),
+                    session.path_label(),
+                    Some(session.working_tree_count()),
+                    session.is_loading(),
+                ),
+                None => ("No repository open".to_string(), String::new(), None, false),
             }
-            Outcome::Failed => {
-                // A refresh that kept its snapshot also kept its selection, but
-                // the details request it interrupted is gone, so ask again.
-                self.sync_details(cx);
-                cx.notify();
-            }
-        }
-    }
-
-    /// Reloads the repository that is currently on screen.
-    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.session.is_loading() {
-            return;
-        }
-        let target = self.session.load_target().to_path_buf();
-        self.load(target, cx);
-    }
-
-    pub(crate) fn load_more(&mut self, cx: &mut Context<Self>) {
-        if self.session.is_loading() {
-            return;
-        }
-        if self.session.load_more() {
-            self.refresh(cx);
-        }
-    }
-
-    pub(crate) fn open_repository(&mut self, cx: &mut Context<Self>) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose a Git repository".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let picked = match answer.await {
-                Ok(Ok(Some(mut paths))) => paths.pop(),
-                Ok(Ok(None)) => None,
-                Ok(Err(error)) => {
-                    _ = this.update(cx, |view, cx| {
-                        view.report(format!("Could not read the folder picker: {error}"), cx)
-                    });
-                    return;
-                }
-                Err(error) => {
-                    _ = this.update(cx, |view, cx| {
-                        view.report(format!("Could not read the folder picker: {error}"), cx)
-                    });
-                    return;
-                }
-            };
-            if picked.is_some() {
-                _ = this.update(cx, |view, cx| view.accept_picked(picked, cx));
-            }
-        })
-        .detach();
-    }
-
-    fn accept_picked(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.session.show_pane(Pane::History);
-        if let Some(path) = path {
-            self.load(path, cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn show_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
-        if self.session.pane != pane {
-            self.session.show_pane(pane);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn select_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.session.select(Some(index)) {
-            self.history_scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
-            self.sync_details(cx);
-            cx.notify();
-        }
-    }
-
-    /// Reveals a branch tip inside the loaded snapshot. This only moves the
-    /// selection: the desktop client never checks out a branch.
-    pub(crate) fn locate_commit(&mut self, tip: &CommitHash, branch: &str, cx: &mut Context<Self>) {
-        self.session.show_pane(Pane::History);
-        match self.session.find_commit(tip) {
-            Some(index) => {
-                self.session.select(Some(index));
-                self.history_scroll
-                    .scroll_to_item(index, ScrollStrategy::Center);
-                self.sync_details(cx);
-                self.session.set_notice(None);
-            }
-            None => {
-                let loaded = self.session.history().len();
-                self.session.set_notice(Some(format!(
-                    "{branch} points at {}, which is outside the {loaded} loaded commits. Load more history to reach it.",
-                    tip.short()
-                )));
-            }
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.session.pane != Pane::History {
-            return;
-        }
-        if self.session.move_selection(delta) {
-            if let Some(index) = self.session.selected_index() {
-                self.history_scroll
-                    .scroll_to_item(index, ScrollStrategy::Nearest);
-            }
-            self.sync_details(cx);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn copy_oid(&mut self, cx: &mut Context<Self>) {
-        if let Some(oid) = self.session.selected_oid().map(|oid| oid.0.clone()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(oid));
-            self.session.mark_copied();
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn retry_details(&mut self, cx: &mut Context<Self>) {
-        self.session.clear_details();
-        self.sync_details(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
-        self.refresh(cx);
-    }
-
-    pub(crate) fn report(&mut self, message: String, cx: &mut Context<Self>) {
-        self.session.set_notice(Some(message));
-        cx.notify();
-    }
-
-    /// Requests the details of the selected commit unless they are already on
-    /// screen or already in flight for it.
-    fn sync_details(&mut self, cx: &mut Context<Self>) {
-        let Some(oid) = self.session.selected_oid().cloned() else {
-            self.session.clear_details();
-            return;
         };
-        let Some(root) = self.session.root().map(|root| root.to_path_buf()) else {
-            return;
-        };
-        if self.session.details_current(&oid) || self.session.details_pending(&oid) {
-            return;
-        }
-        let request = self.session.begin_details(oid.clone());
-        let task = cx.background_spawn(git_io::load_details(root, oid));
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            _ = this.update(cx, |view, cx| {
-                if view.session.apply_details(&request, outcome) {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
-        let changes = self.session.working_tree_count();
         div()
             .flex_none()
             .h(px(theme::TOPBAR_HEIGHT))
@@ -275,7 +148,7 @@ impl Workspace {
                             .line_height(px(17.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
-                            .child(self.session.repository_label()),
+                            .child(label),
                     )
                     .child(
                         div()
@@ -283,31 +156,34 @@ impl Workspace {
                             .text_size(px(10.5))
                             .line_height(px(13.0))
                             .text_color(theme::text_faint())
-                            .child(self.session.path_label()),
+                            .child(path),
                     ),
             )
-            .child(self.render_branch_badge())
-            .child(theme::hint(if self.session.is_loading() {
-                "Loading…".to_string()
-            } else {
-                format!("{} change{}", changes, if changes == 1 { "" } else { "s" })
+            .children(self.render_branch_badge(cx))
+            .children(changes.map(|changes| {
+                theme::hint(if loading {
+                    "Loading…".to_string()
+                } else {
+                    format!("{} change{}", changes, if changes == 1 { "" } else { "s" })
+                })
             }))
             .child(theme::button(
                 "refresh",
                 "Refresh",
                 false,
-                cx.listener(|view, _, _window, cx| view.refresh(cx)),
+                cx.listener(|view, _, _, cx| view.refresh(cx)),
             ))
             .child(theme::button(
                 "open",
                 "Open Repository",
                 true,
-                cx.listener(|view, _, _window, cx| view.open_repository(cx)),
+                cx.listener(|view, _, _, cx| view.open_repository(false, cx)),
             ))
     }
 
-    fn render_branch_badge(&self) -> Div {
-        let snapshot = self.session.snapshot();
+    fn render_branch_badge(&self, cx: &Context<Self>) -> Option<Div> {
+        let session = self.app.read(cx).session(self.window)?;
+        let snapshot = session.snapshot();
         let branch = snapshot.and_then(|snapshot| snapshot.branch.as_deref());
         let head = snapshot.and_then(|snapshot| snapshot.head.as_ref());
         let (label, color, background) = match (branch, head) {
@@ -325,11 +201,24 @@ impl Workspace {
             (Some(branch), Some(_)) => (branch.to_string(), theme::accent(), theme::accent_soft()),
             _ => ("no branch".to_string(), theme::text_muted(), theme::chip()),
         };
-        theme::badge(label, color, background)
+        Some(theme::badge(label, color, background))
     }
 
-    fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if let Some(message) = self.session.failure().map(|message| message.to_string()) {
+    fn render_banner(&self, cx: &Context<Self>) -> Option<Div> {
+        let (failure, notice, open_failure) = {
+            let app = self.app.read(cx);
+            let session = app.session(self.window);
+            (
+                session
+                    .and_then(|session| session.failure())
+                    .map(str::to_string),
+                session
+                    .and_then(|session| session.notice())
+                    .map(str::to_string),
+                app.open_failure(self.window).map(str::to_string),
+            )
+        };
+        if let Some(message) = failure {
             return Some(
                 div()
                     .flex_none()
@@ -358,14 +247,12 @@ impl Workspace {
                         "retry",
                         "Try Again",
                         false,
-                        cx.listener(|view, _, _window, cx| view.retry(cx)),
+                        cx.listener(|view, _, _, cx| view.refresh(cx)),
                     )),
             );
         }
-        self.session
-            .notice()
-            .map(|notice| notice.to_string())
-            .map(|notice| {
+        if let Some(message) = open_failure {
+            return Some(
                 div()
                     .flex_none()
                     .w_full()
@@ -375,9 +262,10 @@ impl Workspace {
                     .gap_2()
                     .px_3()
                     .py_1()
-                    .bg(theme::notice_soft())
+                    .bg(theme::danger_soft())
                     .border_b_1()
-                    .border_color(rgb(0xd2e0f3))
+                    .border_color(rgb(0xecd9d6))
+                    .child(theme::caption("COULD NOT OPEN").text_color(theme::danger()))
                     .child(
                         div()
                             .flex_1()
@@ -385,38 +273,74 @@ impl Workspace {
                             .truncate()
                             .text_size(px(11.0))
                             .line_height(px(15.0))
-                            .text_color(theme::text_muted())
-                            .child(notice),
+                            .text_color(theme::danger())
+                            .child(message),
                     )
                     .child(theme::button(
-                        "dismiss",
-                        "Dismiss",
+                        "open-another",
+                        "Open Repository",
                         false,
-                        cx.listener(|view, _, _window, cx| {
-                            view.session.set_notice(None);
-                            cx.notify();
-                        }),
-                    ))
-            })
+                        cx.listener(|view, _, _, cx| view.open_repository(false, cx)),
+                    )),
+            );
+        }
+        notice.map(|notice| {
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(theme::notice_soft())
+                .border_b_1()
+                .border_color(rgb(0xd2e0f3))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(theme::text_muted())
+                        .child(notice),
+                )
+                .child(theme::button(
+                    "dismiss",
+                    "Dismiss",
+                    false,
+                    cx.listener(|view, _, _, cx| view.dismiss_notice(cx)),
+                ))
+        })
     }
 
-    fn render_empty(&self, cx: &mut Context<Self>) -> Div {
-        let failed = self.session.failure().is_some();
-        let (title, message) = if self.session.is_loading() {
-            (
-                "Reading repository…",
-                "Fetching the first snapshot from Git.",
-            )
-        } else if failed {
-            (
-                "No repository available",
-                "The selected folder could not be read. Try again, or open another folder.",
-            )
-        } else {
-            (
-                "No repository selected",
-                "Open a folder that contains a Git repository.",
-            )
+    fn render_empty(&self, cx: &Context<Self>) -> Div {
+        let (title, message, can_retry) = {
+            let app = self.app.read(cx);
+            match app.session(self.window) {
+                Some(session) if session.is_loading() => (
+                    "Reading repository…",
+                    "Fetching the first snapshot from Git.",
+                    false,
+                ),
+                Some(_) => (
+                    "No repository available",
+                    "The selected folder could not be read. Try again, or open another folder.",
+                    true,
+                ),
+                None if app.open_failure(self.window).is_some() => (
+                    "No repository available",
+                    "The selected folder could not be opened. Open another folder.",
+                    false,
+                ),
+                None => (
+                    "No repository open",
+                    "Open a folder that contains a Git repository.",
+                    false,
+                ),
+            }
         };
         let picker_hint = if cfg!(target_os = "macos") {
             "Press ⌘O to browse for a repository."
@@ -453,31 +377,191 @@ impl Workspace {
                         "empty-open",
                         "Open Repository",
                         true,
-                        cx.listener(|view, _, _window, cx| view.open_repository(cx)),
+                        cx.listener(|view, _, _, cx| view.open_repository(false, cx)),
                     ))
-                    .when(failed, |this| {
+                    .when(can_retry, |this| {
                         this.child(theme::button(
                             "empty-retry",
                             "Try Again",
                             false,
-                            cx.listener(|view, _, _window, cx| view.retry(cx)),
+                            cx.listener(|view, _, _, cx| view.refresh(cx)),
                         ))
                     }),
             )
             .child(theme::hint(picker_hint))
     }
+
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.refresh(window, cx));
+    }
+
+    pub(crate) fn load_more(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.load_more(window, cx));
+    }
+
+    /// `another` opens a second tab for a worktree that is already open;
+    /// otherwise that tab is brought forward.
+    pub(crate) fn open_repository(&mut self, another: bool, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.open_repository(window, another, cx));
+    }
+
+    pub(crate) fn new_window(&mut self, cx: &mut Context<Self>) {
+        crate::open_window(&self.app, None, cx);
+    }
+
+    pub(crate) fn activate_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.activate_tab(window, tab, cx));
+    }
+
+    pub(crate) fn close_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        self.with_app(cx, |app, cx| app.close_tab(tab, cx));
+    }
+
+    pub(crate) fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.app.read(cx).active_tab(self.window) {
+            self.close_tab(tab, cx);
+        }
+    }
+
+    pub(crate) fn reopen_tab(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.reopen_closed(window, cx));
+    }
+
+    pub(crate) fn cycle_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.cycle_tab(window, delta, cx));
+    }
+
+    pub(crate) fn show_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.show_pane(window, pane, cx));
+    }
+
+    pub(crate) fn select_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.select_index(window, index, cx));
+    }
+
+    /// Reveals a branch tip inside the loaded snapshot. This only moves the
+    /// selection: the desktop client never checks out a branch.
+    pub(crate) fn locate_commit(
+        &mut self,
+        tip: &pitui_core::CommitHash,
+        branch: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let window = self.window;
+        let tip = tip.clone();
+        let branch = branch.to_string();
+        self.with_app(cx, |app, cx| app.locate_commit(window, &tip, &branch, cx));
+    }
+
+    pub(crate) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.move_selection(window, delta, cx));
+    }
+
+    pub(crate) fn copy_oid(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.copy_oid(window, cx));
+    }
+
+    pub(crate) fn retry_details(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.retry_details(window, cx));
+    }
+
+    pub(crate) fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.dismiss_notice(window, cx));
+    }
+}
+
+/// The tab body activates; the close button sits beside it as a sibling, so
+/// clicking `×` never also activates the tab.
+fn render_tab(tab: TabItem, cx: &Context<Workspace>) -> Div {
+    let id = tab.id;
+    let active = tab.active;
+    let dirty = tab.dirty;
+    let title = tab.title;
+    div()
+        .flex_none()
+        .h(px(theme::TAB_HEIGHT))
+        .flex()
+        .flex_row()
+        .items_center()
+        .rounded(px(5.0))
+        .map(|this| {
+            if active {
+                this.bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+            } else {
+                this.hover(|style| style.bg(theme::hover()))
+            }
+        })
+        .child(
+            div()
+                .id(("tab", id.as_u64()))
+                .h_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .pl_2()
+                .pr_1()
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| view.activate_tab(id, cx)))
+                .children(dirty.then(|| {
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(theme::warning())
+                }))
+                .child(
+                    div()
+                        .max_w(px(theme::TAB_MAX_WIDTH))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .line_height(px(15.0))
+                        .map(|this| {
+                            if active {
+                                this.font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                            } else {
+                                this.text_color(theme::text_muted())
+                            }
+                        })
+                        .child(title),
+                ),
+        )
+        .child(theme::tab_button(
+            ("close-tab", id.as_u64()),
+            "×",
+            cx.listener(move |view, _, _, cx| view.close_tab(id, cx)),
+        ))
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pane = self.session.pane;
-        let content = if self.session.snapshot().is_some() {
-            match pane {
-                Pane::History => render_history(self, cx),
-                Pane::Changes => render_changes(self, cx),
-            }
-        } else {
-            self.render_empty(cx)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_title(window, cx);
+        let (content, session) = {
+            let app = self.app.read(cx);
+            let session = app.session(self.window);
+            let content = match session.filter(|session| session.snapshot().is_some()) {
+                Some(session) => match session.pane {
+                    Pane::History => render_history(self, session, cx).into_any_element(),
+                    Pane::Changes => render_changes(session).into_any_element(),
+                },
+                None => self.render_empty(cx).into_any_element(),
+            };
+            (content, session)
         };
         div()
             .size_full()
@@ -488,11 +572,20 @@ impl Render for Workspace {
             .line_height(px(17.0))
             .text_color(theme::text())
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|view, _: &OpenRepository, _, cx| view.open_repository(cx)))
+            .on_action(
+                cx.listener(|view, _: &OpenRepository, _, cx| view.open_repository(false, cx)),
+            )
+            .on_action(cx.listener(|view, _: &NewTab, _, cx| view.open_repository(true, cx)))
+            .on_action(cx.listener(|view, _: &NewWindow, _, cx| view.new_window(cx)))
+            .on_action(cx.listener(|view, _: &CloseTab, _, cx| view.close_active_tab(cx)))
+            .on_action(cx.listener(|view, _: &ReopenTab, _, cx| view.reopen_tab(cx)))
+            .on_action(cx.listener(|view, _: &PreviousTab, _, cx| view.cycle_tab(-1, cx)))
+            .on_action(cx.listener(|view, _: &NextTab, _, cx| view.cycle_tab(1, cx)))
             .on_action(cx.listener(|view, _: &Refresh, _, cx| view.refresh(cx)))
             .on_action(cx.listener(|_view, _: &Quit, _window, cx| cx.quit()))
             .on_action(cx.listener(|view, _: &SelectPrev, _, cx| view.move_selection(-1, cx)))
             .on_action(cx.listener(|view, _: &SelectNext, _, cx| view.move_selection(1, cx)))
+            .child(self.render_tabs(cx))
             .child(self.render_toolbar(cx))
             .children(self.render_banner(cx))
             .child(
@@ -501,7 +594,7 @@ impl Render for Workspace {
                     .min_h(px(0.0))
                     .flex()
                     .flex_row()
-                    .child(render_sidebar(self, cx))
+                    .child(render_sidebar(session, cx))
                     .child(content),
             )
     }
