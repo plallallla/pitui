@@ -9,10 +9,12 @@ mod changes;
 mod git_io;
 mod history;
 mod keys;
+mod ref_tree;
 mod sidebar;
 mod state;
 mod tabs;
 mod theme;
+mod watcher;
 mod workspace;
 
 use std::path::PathBuf;

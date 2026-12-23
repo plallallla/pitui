@@ -11,11 +11,11 @@ use std::path::PathBuf;
 
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
-    Details, Snapshot,
+    Details, HistoryPage, Snapshot,
     discovery::{RepoId, Repository, WorktreeId},
 };
 
-use crate::state::{self, DetailsRequest, Generation, Outcome, Pane, Session};
+use crate::state::{self, DetailsRequest, Generation, Outcome, PageRequest, Pane, Session};
 
 /// Closed tabs kept per window for reopening; older ones are forgotten.
 const MAX_CLOSED: usize = 20;
@@ -142,6 +142,10 @@ impl TabbedWindow {
 
     pub fn active_tab(&self) -> Option<&Tab> {
         self.tab(self.active?)
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tab_mut(self.active?)
     }
 
     pub fn tab(&self, id: TabId) -> Option<&Tab> {
@@ -438,6 +442,19 @@ impl OpenWindows {
         }
     }
 
+    /// Applies a history page to `tab`; see [`Self::apply_snapshot`].
+    pub fn apply_page(
+        &mut self,
+        tab: TabId,
+        request: &PageRequest,
+        outcome: Result<HistoryPage, GitFailure>,
+    ) -> Outcome {
+        match self.tab_mut(tab) {
+            Some(tab) => tab.session.apply_page(request, outcome),
+            None => Outcome::Stale,
+        }
+    }
+
     /// Applies a details response to `tab`; see [`Self::apply_snapshot`].
     pub fn apply_details(
         &mut self,
@@ -585,7 +602,9 @@ mod tests {
             branch: Some("main".to_string()),
             head: history.first().map(|first| first.oid.clone()),
             branches: Vec::new(),
+            tags: Vec::new(),
             history,
+            tips: Vec::new(),
             changes,
             has_more: false,
         }
@@ -819,7 +838,7 @@ mod tests {
             .begin_load(b_root.clone());
 
         assert_eq!(
-            windows.apply_snapshot(a_id, a_load, one_commit("/a", "a1")),
+            windows.apply_snapshot(a_id, a_load.generation, one_commit("/a", "a1")),
             Outcome::Stale
         );
         assert!(windows.tab(b_id).unwrap().session.snapshot().is_none());
@@ -833,17 +852,17 @@ mod tests {
             .begin_load(a.root.clone());
         assert_eq!(a_load, a2_load, "generations of different tabs coincide");
         assert_eq!(
-            windows.apply_snapshot(a_id, a_load, one_commit("/a", "a1")),
+            windows.apply_snapshot(a_id, a_load.generation, one_commit("/a", "a1")),
             Outcome::Stale
         );
         assert!(windows.tab(a2).unwrap().session.snapshot().is_none());
 
         assert_eq!(
-            windows.apply_snapshot(b_id, b_load, one_commit("/b", "b1")),
+            windows.apply_snapshot(b_id, b_load.generation, one_commit("/b", "b1")),
             Outcome::Applied { replaced: true }
         );
         assert_eq!(
-            windows.apply_snapshot(a2, a2_load, one_commit("/a", "a1")),
+            windows.apply_snapshot(a2, a2_load.generation, one_commit("/a", "a1")),
             Outcome::Applied { replaced: true }
         );
         let selected =
@@ -861,7 +880,7 @@ mod tests {
             .unwrap()
             .session
             .begin_load(PathBuf::from("/a"));
-        windows.apply_snapshot(a_id, load, one_commit("/a", "a1"));
+        windows.apply_snapshot(a_id, load.generation, one_commit("/a", "a1"));
         let request = windows
             .tab_mut(a_id)
             .unwrap()
@@ -887,7 +906,7 @@ mod tests {
             .begin_load(a.root.clone());
         windows.apply_snapshot(
             a_id,
-            load,
+            load.generation,
             Ok(snapshot(
                 "/a",
                 vec![row("a1", &[]), row("a2", &["a1"])],
@@ -927,7 +946,7 @@ mod tests {
         assert_eq!(
             windows.apply_snapshot(
                 a_id,
-                refresh,
+                refresh.generation,
                 Ok(snapshot(
                     "/a",
                     vec![row("a3", &["a2"]), row("a2", &["a1"]), row("a1", &[])],
@@ -1086,7 +1105,7 @@ mod tests {
             .begin_load(PathBuf::from("/a"));
         windows.apply_snapshot(
             a,
-            load,
+            load.generation,
             Ok(snapshot(
                 "/a",
                 vec![row("a1", &[])],
@@ -1100,7 +1119,7 @@ mod tests {
             .unwrap()
             .session
             .begin_load(PathBuf::from("/a"));
-        windows.apply_snapshot(a, load, one_commit("/a", "a1"));
+        windows.apply_snapshot(a, load.generation, one_commit("/a", "a1"));
         assert!(!windows.tab(a).unwrap().is_dirty());
     }
 

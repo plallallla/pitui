@@ -11,9 +11,10 @@ use crate::app_state::{AppState, TabItem};
 use crate::changes::render_changes;
 use crate::history::render_history;
 use crate::keys::{
-    CloseTab, NewTab, NewWindow, NextTab, OpenRepository, PreviousTab, Quit, Refresh, ReopenTab,
-    SelectNext, SelectPrev,
+    CloseTab, FoldAll, FoldMerge, NewTab, NewWindow, NextTab, OpenRepository, PreviousTab, Quit,
+    Refresh, ReopenTab, SelectNext, SelectPrev, UnfoldAll, UnfoldMerge,
 };
+use crate::ref_tree::Sort;
 use crate::sidebar::render_sidebar;
 use crate::state::{Pane, Session};
 use crate::tabs::{TabId, WindowId};
@@ -442,9 +443,98 @@ impl Workspace {
         self.with_app(cx, |app, cx| app.show_pane(window, pane, cx));
     }
 
-    pub(crate) fn select_index(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// `position` is a row of the history list as drawn, folded rows not counted.
+    pub(crate) fn select_index(&mut self, position: usize, cx: &mut Context<Self>) {
         let window = self.window;
-        self.with_app(cx, |app, cx| app.select_index(window, index, cx));
+        self.with_app(cx, |app, cx| app.select_index(window, position, cx));
+    }
+
+    /// Folds or unfolds the merge drawn at `position`, whatever is selected.
+    pub(crate) fn toggle_fold_at(&mut self, position: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_fold_at(window, position, cx));
+    }
+
+    /// Folds or unfolds the selected merge.
+    pub(crate) fn toggle_fold(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_fold(window, cx));
+    }
+
+    pub(crate) fn fold_all(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.fold_all(window, cx));
+    }
+
+    pub(crate) fn unfold_all(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.unfold_all(window, cx));
+    }
+
+    /// Limits the history to `scope` starting points (`None` is every ref).
+    pub(crate) fn set_scope(&mut self, scope: Option<Vec<String>>, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_scope(window, scope, cx));
+    }
+
+    pub(crate) fn toggle_first_parent(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_first_parent(window, cx));
+    }
+
+    pub(crate) fn toggle_ref_group(&mut self, path: String, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| {
+            if let Some(session) = app.window_session_mut(window) {
+                session.ref_tree_mut().toggle_group(&path);
+                cx.notify();
+            }
+        });
+    }
+
+    pub(crate) fn toggle_pin(&mut self, full_ref: String, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| {
+            if let Some(session) = app.window_session_mut(window) {
+                session.ref_tree_mut().toggle_pin(&full_ref);
+                cx.notify();
+            }
+        });
+    }
+
+    pub(crate) fn expand_ref_groups(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| {
+            if let Some(session) = app.window_session_mut(window) {
+                session.ref_tree_mut().expand_all();
+                cx.notify();
+            }
+        });
+    }
+
+    pub(crate) fn collapse_ref_groups(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| {
+            if let Some(session) = app.window_session_mut(window) {
+                session.ref_tree_mut().collapse_all();
+                cx.notify();
+            }
+        });
+    }
+
+    /// Switches the sidebar between alphabetical and most-recent order.
+    pub(crate) fn toggle_ref_sort(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| {
+            if let Some(session) = app.window_session_mut(window) {
+                let sort = match session.ref_tree().sort() {
+                    Sort::Name => Sort::Recent,
+                    Sort::Recent => Sort::Name,
+                };
+                session.ref_tree_mut().set_sort(sort);
+                cx.notify();
+            }
+        });
     }
 
     /// Reveals a branch tip inside the loaded snapshot. This only moves the
@@ -551,6 +641,18 @@ fn render_tab(tab: TabItem, cx: &Context<Workspace>) -> Div {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_title(window, cx);
+        // Reaching the end of a chain that continues asks for the next page,
+        // so the list fills as the user scrolls instead of waiting for the
+        // button.
+        let at_end = self
+            .app
+            .read(cx)
+            .session(self.window)
+            .is_some_and(|session| session.has_more() && !session.is_paging())
+            && self.scroll_handle(cx).is_scrolled_to_end() == Some(true);
+        if at_end {
+            self.load_more(cx);
+        }
         let (content, session) = {
             let app = self.app.read(cx);
             let session = app.session(self.window);
@@ -585,6 +687,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|_view, _: &Quit, _window, cx| cx.quit()))
             .on_action(cx.listener(|view, _: &SelectPrev, _, cx| view.move_selection(-1, cx)))
             .on_action(cx.listener(|view, _: &SelectNext, _, cx| view.move_selection(1, cx)))
+            // The state layer folds and unfolds alike, so both directions share it.
+            .on_action(cx.listener(|view, _: &FoldMerge, _, cx| view.toggle_fold(cx)))
+            .on_action(cx.listener(|view, _: &UnfoldMerge, _, cx| view.toggle_fold(cx)))
+            .on_action(cx.listener(|view, _: &FoldAll, _, cx| view.fold_all(cx)))
+            .on_action(cx.listener(|view, _: &UnfoldAll, _, cx| view.unfold_all(cx)))
             .child(self.render_tabs(cx))
             .child(self.render_toolbar(cx))
             .children(self.render_banner(cx))

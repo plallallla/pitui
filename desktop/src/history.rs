@@ -5,9 +5,10 @@ use std::ops::Range;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, Stateful, div, prelude::*, px, uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, SharedString, Stateful, Window,
+    div, prelude::*, px, uniform_list,
 };
-use pitui_core::{EdgeKind, GraphRow};
+use pitui_core::{EdgeKind, GraphRow, TrackId};
 use pitui_git::desktop::{Details, HistoryRow};
 
 use crate::state::{self, Session};
@@ -23,6 +24,11 @@ const MAX_REF_BADGES: usize = 2;
 const MAX_FILE_ROWS: usize = 200;
 const LINE_WIDTH: f32 = 2.0;
 const DOT_SIZE: f32 = 6.0;
+/// Merges draw a larger dot, so a hollow ring still leaves a visible hole.
+const MERGE_DOT_SIZE: f32 = 8.0;
+/// Thickness of the ring a folded merge leaves around its hole.
+const RING_WIDTH: f32 = 1.5;
+const CONDITION_BAR_HEIGHT: f32 = 24.0;
 
 /// Lane geometry shared by every row of one frame.
 #[derive(Clone, Copy)]
@@ -68,9 +74,147 @@ pub(crate) fn render_history(view: &Workspace, session: &Session, cx: &Context<W
         .flex_col()
         .bg(theme::surface())
         .child(render_columns(gutter.width))
+        .children(render_conditions(session, cx))
         .child(render_list(view, session, gutter, cx))
-        .when(session.has_more(), |this| this.child(render_load_more(cx)))
+        .when(session.has_more(), |this| {
+            this.child(render_load_more(session.is_paging(), cx))
+        })
         .child(render_details(view, cx))
+}
+
+/// The thin strip above the list that names every active condition — a limited
+/// scope, first-parent mode, folded merges — with the control that clears it.
+fn render_conditions(session: &Session, cx: &Context<Workspace>) -> Option<Div> {
+    let mut chips: Vec<AnyElement> = Vec::new();
+    if let Some(scope) = session.scope() {
+        chips.push(
+            condition_chip(
+                format!("Showing only {}", scope_names(scope)),
+                "clear-scope",
+                cx.listener(|view, _, _window, cx| view.set_scope(None, cx)),
+            )
+            .into_any_element(),
+        );
+    }
+    if session.first_parent() {
+        chips.push(
+            condition_chip(
+                "First parent only",
+                "clear-first-parent",
+                cx.listener(|view, _, _window, cx| view.toggle_first_parent(cx)),
+            )
+            .into_any_element(),
+        );
+    }
+    let hidden = session.hidden_count();
+    if hidden > 0 {
+        chips.push(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(theme::badge(
+                    format!(
+                        "{} commit{} folded",
+                        hidden,
+                        if hidden == 1 { "" } else { "s" }
+                    ),
+                    theme::text_muted(),
+                    theme::surface(),
+                ))
+                .child(condition_button(
+                    "unfold-all",
+                    "Unfold all",
+                    cx.listener(|view, _, _window, cx| view.unfold_all(cx)),
+                ))
+                .into_any_element(),
+        );
+    }
+    if chips.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .flex_none()
+            .h(px(CONDITION_BAR_HEIGHT))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .bg(theme::notice_soft())
+            .border_b_1()
+            .border_color(theme::border())
+            .children(chips),
+    )
+}
+
+/// One removable condition: its label plus the `×` that clears it.
+fn condition_chip(
+    label: impl Into<SharedString>,
+    id: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(theme::badge(label, theme::accent(), theme::surface()))
+        .child(theme::tab_button(id, "×", on_click))
+}
+
+/// Compact 18px button of the condition bar; `theme::button` is 26px tall and
+/// would not fit the 24px strip.
+fn condition_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(18.0))
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::surface())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .text_size(px(10.5))
+        .line_height(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text())
+        .on_click(on_click)
+        .child(label.into())
+}
+
+/// Scope entries as a reader would spell them: `refs/heads/main` becomes `main`
+/// and a full object id is shortened to its first seven characters.
+fn scope_names(scope: &[String]) -> String {
+    scope
+        .iter()
+        .map(|entry| {
+            if is_object_id(entry) {
+                entry.chars().take(7).collect()
+            } else {
+                entry.rsplit('/').next().unwrap_or(entry).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn is_object_id(entry: &str) -> bool {
+    matches!(entry.len(), 40 | 64) && entry.chars().all(|character| character.is_ascii_hexdigit())
 }
 
 /// Shown when the snapshot landed without a single commit: an unborn branch and
@@ -135,7 +279,9 @@ fn render_list(
     cx: &Context<Workspace>,
 ) -> Div {
     let scroll = view.scroll_handle(cx);
-    let count = session.history().len();
+    // One row per commit on screen; rows folded under a merge are absent, so
+    // every position has to be mapped back to its history index.
+    let count = session.visible().len();
     div().flex_1().min_h(px(0.0)).relative().child(
         uniform_list(
             "history",
@@ -148,7 +294,10 @@ fn render_list(
                 let selected = session.selected_index();
                 let mut rows: Vec<Stateful<Div>> =
                     Vec::with_capacity(range.end.saturating_sub(range.start));
-                for index in range {
+                for position in range {
+                    let Some(index) = session.visible().get(position).copied() else {
+                        continue;
+                    };
                     let Some(row) = session.history().get(index) else {
                         continue;
                     };
@@ -156,11 +305,14 @@ fn render_list(
                         continue;
                     };
                     rows.push(commit_row(
+                        position,
                         index,
                         row.clone(),
                         graph,
                         selected == Some(index),
                         head.as_ref() == Some(&row.oid),
+                        session.is_merge(index),
+                        session.is_collapsed(index),
                         gutter,
                         cx,
                     ));
@@ -175,16 +327,21 @@ fn render_list(
 
 #[allow(clippy::too_many_arguments)]
 fn commit_row(
+    position: usize,
     index: usize,
     row: HistoryRow,
     graph: &GraphRow,
     selected: bool,
     is_head: bool,
+    merge: bool,
+    collapsed: bool,
     gutter: Gutter,
     cx: &Context<Workspace>,
 ) -> Stateful<Div> {
     let refs = state::ref_labels(&row.decorations);
     div()
+        // The history index identifies the row, so it survives folding; clicks
+        // speak positions, because that is what the state layer selects by.
         .id(index)
         .h(px(theme::ROW_HEIGHT))
         .w_full()
@@ -197,10 +354,12 @@ fn commit_row(
         .when(!selected, |this| {
             this.hover(|style| style.bg(theme::hover()))
         })
-        .on_click(cx.listener(move |view, _, _window, cx| view.select_index(index, cx)))
-        .child(gutter_cell(graph, gutter))
+        .on_click(cx.listener(move |view, _, _window, cx| view.select_index(position, cx)))
+        .child(gutter_cell(
+            graph, gutter, index, position, merge, collapsed, cx,
+        ))
         .child(subject_cell(&row.subject, is_head))
-        .child(refs_cell(&refs))
+        .child(refs_cell(&refs, graph.track, is_head))
         .child(oid_cell(&row.oid))
         .child(author_cell(&row.author))
         .child(date_cell(&row.date))
@@ -211,7 +370,18 @@ fn commit_row(
 /// and a line that merely passes shifts columns just below the dot so it never
 /// reads as a parent. Lanes beyond the last column share it, so every row keeps
 /// its dot.
-fn gutter_cell(graph: &GraphRow, gutter: Gutter) -> Div {
+///
+/// A merge draws a bigger dot and owns a clickable cell that folds and unfolds
+/// it; folded, the dot becomes a ring in the lane's color around a hole.
+fn gutter_cell(
+    graph: &GraphRow,
+    gutter: Gutter,
+    index: usize,
+    position: usize,
+    merge: bool,
+    collapsed: bool,
+    cx: &Context<Workspace>,
+) -> AnyElement {
     let middle = theme::ROW_HEIGHT / 2.0;
     let shift = middle + 5.0;
     let lines = graph.edges.iter().map(|edge| {
@@ -234,22 +404,45 @@ fn gutter_cell(graph: &GraphRow, gutter: Gutter) -> Div {
             ],
         }
     });
-    let dot_x = gutter.x(graph.lane) - DOT_SIZE / 2.0;
-    div()
+    let size = if merge { MERGE_DOT_SIZE } else { DOT_SIZE };
+    let lane_x = gutter.x(graph.lane);
+    let cell = div()
         .flex_none()
         .w(px(gutter.width))
         .h_full()
         .relative()
         .children(lines.flatten())
-        .child(
-            div()
-                .absolute()
-                .top(px(middle - DOT_SIZE / 2.0))
-                .left(px(dot_x))
-                .size(px(DOT_SIZE))
-                .rounded(px(DOT_SIZE / 2.0))
-                .bg(theme::track_color(graph.track)),
-        )
+        .child(dot(middle, lane_x, size, theme::track_color(graph.track)))
+        .when(collapsed, |this| {
+            this.child(dot(
+                middle,
+                lane_x,
+                size - 2.0 * RING_WIDTH,
+                theme::surface(),
+            ))
+        });
+    if !merge {
+        return cell.into_any_element();
+    }
+    div()
+        .id(format!("gutter/{index}"))
+        .flex_none()
+        .h_full()
+        .cursor_pointer()
+        .on_click(cx.listener(move |view, _, _window, cx| view.toggle_fold_at(position, cx)))
+        .child(cell)
+        .into_any_element()
+}
+
+/// A circle of `size` centered on (`x`, `middle`) of the gutter cell.
+fn dot(middle: f32, x: f32, size: f32, color: Hsla) -> Div {
+    div()
+        .absolute()
+        .top(px(middle - size / 2.0))
+        .left(px(x - size / 2.0))
+        .size(px(size))
+        .rounded(px(size / 2.0))
+        .bg(color)
 }
 
 fn vertical(x: f32, top: f32, bottom: f32, color: Hsla) -> Div {
@@ -289,7 +482,9 @@ fn subject_cell(subject: &str, is_head: bool) -> Div {
         .child(subject.to_string())
 }
 
-fn refs_cell(refs: &[String]) -> Div {
+/// Ref badges take the color of the lane the commit sits on, so a label can be
+/// matched to its line; the current branch keeps the accent.
+fn refs_cell(refs: &[String], track: TrackId, is_head: bool) -> Div {
     div()
         .flex_none()
         .w(px(COLUMN_REFS))
@@ -302,7 +497,16 @@ fn refs_cell(refs: &[String]) -> Div {
         .children(
             refs.iter()
                 .take(MAX_REF_BADGES)
-                .map(|label| theme::badge(label.clone(), theme::accent(), theme::accent_soft())),
+                .enumerate()
+                .map(|(position, label)| {
+                    // Decorations put `HEAD -> branch` first.
+                    if position == 0 && is_head {
+                        theme::badge(label.clone(), theme::accent(), theme::accent_soft())
+                            .font_weight(FontWeight::SEMIBOLD)
+                    } else {
+                        theme::badge(label.clone(), theme::track_color(track), theme::chip())
+                    }
+                }),
         )
         .children(
             (refs.len() > MAX_REF_BADGES)
@@ -343,7 +547,9 @@ fn date_cell(iso: &str) -> Div {
         .child(state::format_date(iso, SystemTime::now()))
 }
 
-fn render_load_more(cx: &Context<Workspace>) -> Div {
+/// The button gives way to a status line while a page is in flight, so the same
+/// request cannot be queued twice.
+fn render_load_more(paging: bool, cx: &Context<Workspace>) -> Div {
     div()
         .flex_none()
         .w_full()
@@ -354,12 +560,17 @@ fn render_load_more(cx: &Context<Workspace>) -> Div {
         .border_t_1()
         .border_color(theme::border())
         .bg(theme::topbar())
-        .child(theme::button(
-            "load-more",
-            "Load more",
-            false,
-            cx.listener(|view, _, _window, cx| view.load_more(cx)),
-        ))
+        .child(if paging {
+            theme::hint("Loading…").into_any_element()
+        } else {
+            theme::button(
+                "load-more",
+                "Load more",
+                false,
+                cx.listener(|view, _, _window, cx| view.load_more(cx)),
+            )
+            .into_any_element()
+        })
         .child(div().flex_none().w_1())
 }
 

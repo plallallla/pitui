@@ -5,14 +5,18 @@
 //! stay testable without a GPUI context.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
-    rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use pitui_core::{Branch, BranchKind, CommitHash, GraphRow, WorkingTreeChange, layout};
+use pitui_core::{
+    Branch, CommitHash, Frontier, GraphRow, Tag, WorkingTreeChange, visible_position, visible_rows,
+};
 use pitui_git::GitFailure;
-use pitui_git::desktop::{Details, HistoryRow, Snapshot};
+use pitui_git::desktop::{Details, HistoryPage, HistoryRow, Snapshot};
+
+use crate::ref_tree::RefTree;
 
 /// Rows fetched per history request.
 pub const HISTORY_PAGE: usize = 200;
@@ -36,6 +40,32 @@ pub enum Pane {
 /// data or let a slow repository overwrite a faster one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Generation(u64);
+
+/// The load a refresh or a switch starts, for the caller to run against Git.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadRequest {
+    pub generation: Generation,
+    /// Directory to run in.
+    pub target: PathBuf,
+    /// Starting points the history is walked from; `None` walks every ref.
+    pub scope: Option<Vec<String>>,
+    pub first_parent: bool,
+    /// Rows to fetch at once: a refresh keeps what the user already paged in.
+    pub limit: usize,
+}
+
+/// Identifies one page request of the history chain on screen. The chain is
+/// anchored on the starting points the first page recorded, so pages keep
+/// their order however refs move while they stream in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageRequest {
+    pub generation: Generation,
+    pub tips: Vec<String>,
+    pub first_parent: bool,
+    /// Rows the chain already delivered; the page starts after them.
+    pub skip: usize,
+    pub limit: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetailsRequest {
@@ -65,9 +95,22 @@ pub struct Session {
     loaded: Option<Snapshot>,
     loading: bool,
     failure: Option<String>,
-    pub limit: usize,
+    /// Starting points the history is walked from; `None` walks every ref.
+    scope: Option<Vec<String>>,
+    first_parent: bool,
+    /// Starting points of the chain on screen, as its first page recorded them.
+    tips: Vec<String>,
+    /// The same starting points as commit ids, for the folding pass.
+    tip_oids: Vec<CommitHash>,
+    page_request: Option<PageRequest>,
     pub pane: Pane,
     selected: Option<usize>,
+    /// Merges whose side lines are folded away.
+    collapsed: HashSet<CommitHash>,
+    /// The row folding hid, brought back when that merge expands again.
+    fold_anchor: Option<CommitHash>,
+    /// Indices into the history that are on screen, ascending.
+    visible: Vec<usize>,
     details: Option<Details>,
     details_oid: Option<CommitHash>,
     details_request: Option<DetailsRequest>,
@@ -75,8 +118,12 @@ pub struct Session {
     details_failure: Option<String>,
     notice: Option<String>,
     copied: bool,
-    /// Lane layout of the loaded history, rebuilt whenever a snapshot lands.
-    graph: Rc<[GraphRow]>,
+    /// Lanes still open below the last row; pages continue from here.
+    frontier: Frontier,
+    /// Lane layout of the loaded history, one entry per row.
+    graph: Vec<GraphRow>,
+    /// Sidebar ref tree: pinning, grouping and narrowing of this repository.
+    ref_tree: RefTree,
 }
 
 impl Session {
@@ -87,9 +134,16 @@ impl Session {
             loaded: None,
             loading: false,
             failure: None,
-            limit: HISTORY_PAGE,
+            scope: None,
+            first_parent: false,
+            tips: Vec::new(),
+            tip_oids: Vec::new(),
+            page_request: None,
             pane: Pane::History,
             selected: None,
+            collapsed: HashSet::new(),
+            fold_anchor: None,
+            visible: Vec::new(),
             details: None,
             details_oid: None,
             details_request: None,
@@ -97,35 +151,51 @@ impl Session {
             details_failure: None,
             notice: None,
             copied: false,
-            graph: Rc::default(),
+            frontier: Frontier::new(),
+            graph: Vec::new(),
+            ref_tree: RefTree::default(),
         }
     }
 
-    /// Invalidates every response in flight and marks the next load. A refresh
-    /// of the repository on screen keeps its data and selection; any other
-    /// target drops them at once, so the old repository never shows while the
-    /// new one loads and a failed switch still has `target` to retry against.
-    pub fn begin_load(&mut self, target: PathBuf) -> Generation {
+    /// Invalidates every response in flight and describes the next load. A
+    /// refresh of the repository on screen keeps its data and selection; any
+    /// other target drops them at once, so the old repository never shows while
+    /// the new one loads and a failed switch still has `target` to retry against.
+    pub fn begin_load(&mut self, target: PathBuf) -> LoadRequest {
         if self
             .loaded
             .as_ref()
             .is_none_or(|snapshot| snapshot.root != target)
         {
             self.clear_repository();
-            self.limit = HISTORY_PAGE;
+            self.scope = None;
+            self.collapsed.clear();
+            self.fold_anchor = None;
+            self.ref_tree = RefTree::default();
         }
         self.generation.0 += 1;
-        self.target = target;
+        self.target = target.clone();
         self.loading = true;
         self.notice = None;
         self.copied = false;
         self.details_request = None;
-        self.generation
+        self.page_request = None;
+        LoadRequest {
+            generation: self.generation,
+            target,
+            scope: self.scope.clone(),
+            first_parent: self.first_parent,
+            limit: self.history().len().max(HISTORY_PAGE),
+        }
     }
 
     fn clear_repository(&mut self) {
         self.loaded = None;
-        self.graph = Rc::default();
+        self.graph.clear();
+        self.frontier = Frontier::new();
+        self.tips.clear();
+        self.tip_oids.clear();
+        self.visible.clear();
         self.selected = None;
         self.clear_details();
     }
@@ -155,21 +225,20 @@ impl Session {
                 } else {
                     self.selected_oid().cloned()
                 };
-                self.graph = layout(
+                self.frontier = Frontier::new();
+                self.graph = self.frontier.extend(
                     snapshot
                         .history
                         .iter()
                         .map(|row| (&row.oid, row.parents.as_slice())),
-                )
-                .into();
+                );
+                self.tips = snapshot.tips.clone();
+                self.tip_oids = tip_oids(&snapshot);
+                self.page_request = None;
                 self.loaded = Some(snapshot);
                 self.failure = None;
                 self.clear_details();
-                let len = self
-                    .loaded
-                    .as_ref()
-                    .map_or(0, |snapshot| snapshot.history.len());
-                self.selected = if len == 0 {
+                self.selected = if self.history().is_empty() {
                     None
                 } else {
                     Some(
@@ -178,6 +247,8 @@ impl Session {
                             .unwrap_or(0),
                     )
                 };
+                self.refold();
+                self.keep_selection_visible();
                 Outcome::Applied { replaced }
             }
             Err(failure) => {
@@ -187,6 +258,114 @@ impl Session {
                 Outcome::Failed
             }
         }
+    }
+
+    /// Describes the next page of the chain, unless none is worth asking for.
+    pub fn begin_page(&mut self) -> Option<PageRequest> {
+        if !self.has_more() || self.loading || self.page_request.is_some() {
+            return None;
+        }
+        let request = PageRequest {
+            generation: self.generation,
+            tips: self.tips.clone(),
+            first_parent: self.first_parent,
+            skip: self.history().len(),
+            limit: HISTORY_PAGE,
+        };
+        self.page_request = Some(request.clone());
+        Some(request)
+    }
+
+    /// Appends a page to the chain. Rows the chain already holds are dropped:
+    /// they can only appear when refs moved under a chain that was not
+    /// refreshed, and the notice says so instead of showing a commit twice.
+    pub fn apply_page(
+        &mut self,
+        request: &PageRequest,
+        outcome: Result<HistoryPage, GitFailure>,
+    ) -> Outcome {
+        if self.page_request.as_ref() != Some(request) || request.generation != self.generation {
+            return Outcome::Stale;
+        }
+        self.page_request = None;
+        let Some(loaded) = self.loaded.as_ref() else {
+            return Outcome::Stale;
+        };
+        match outcome {
+            Ok(page) => {
+                let known: HashSet<&CommitHash> =
+                    loaded.history.iter().map(|row| &row.oid).collect();
+                let mut shifted = false;
+                let fresh: Vec<HistoryRow> = page
+                    .rows
+                    .into_iter()
+                    .filter(|row| {
+                        shifted |= known.contains(&row.oid);
+                        !known.contains(&row.oid)
+                    })
+                    .collect();
+                self.graph.extend(
+                    self.frontier
+                        .extend(fresh.iter().map(|row| (&row.oid, row.parents.as_slice()))),
+                );
+                let loaded = self.loaded.as_mut().expect("checked above");
+                loaded.history.extend(fresh);
+                loaded.has_more = page.has_more;
+                if shifted {
+                    self.notice = Some(
+                        "Refs moved while more history was loading; refresh to reload the list."
+                            .to_string(),
+                    );
+                }
+                self.refold();
+                Outcome::Applied { replaced: false }
+            }
+            Err(failure) => {
+                self.notice = Some(format!(
+                    "Could not load more history: {}",
+                    sanitize_failure(&failure.stderr)
+                ));
+                Outcome::Failed
+            }
+        }
+    }
+
+    pub fn is_paging(&self) -> bool {
+        self.page_request.is_some()
+    }
+
+    pub fn ref_tree(&self) -> &RefTree {
+        &self.ref_tree
+    }
+
+    pub fn ref_tree_mut(&mut self) -> &mut RefTree {
+        &mut self.ref_tree
+    }
+
+    /// Starting points the history is walked from; `None` walks every ref.
+    pub fn scope(&self) -> Option<&[String]> {
+        self.scope.as_deref()
+    }
+
+    /// Limits the history to `scope` starting points (`None` is every ref).
+    /// The caller reloads; reports whether the scope changed.
+    pub fn set_scope(&mut self, scope: Option<Vec<String>>) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        self.scope = scope;
+        true
+    }
+
+    pub fn first_parent(&self) -> bool {
+        self.first_parent
+    }
+
+    /// Switches between the full graph and first-parent chains; the caller
+    /// reloads. Folding is untouched: the two never mix.
+    pub fn toggle_first_parent(&mut self) -> bool {
+        self.first_parent = !self.first_parent;
+        true
     }
 
     pub fn load_target(&self) -> &Path {
@@ -210,6 +389,16 @@ impl Session {
             .map_or(&[], |snapshot| &snapshot.history)
     }
 
+    pub fn branches(&self) -> &[Branch] {
+        self.loaded
+            .as_ref()
+            .map_or(&[], |snapshot| &snapshot.branches)
+    }
+
+    pub fn tags(&self) -> &[Tag] {
+        self.loaded.as_ref().map_or(&[], |snapshot| &snapshot.tags)
+    }
+
     /// Lane layout of [`Self::history`], one entry per row.
     pub fn graph(&self) -> &[GraphRow] {
         &self.graph
@@ -222,6 +411,150 @@ impl Session {
             .map(|row| row.lanes_above.max(row.lanes_below).max(row.lane + 1))
             .max()
             .unwrap_or(0)
+    }
+
+    /// History rows on screen, as indices into [`Self::history`], ascending.
+    pub fn visible(&self) -> &[usize] {
+        &self.visible
+    }
+
+    /// Position of history row `index` on screen; `None` while folded away.
+    pub fn visible_position(&self, index: usize) -> Option<usize> {
+        visible_position(&self.visible, index)
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        self.history().len() - self.visible.len()
+    }
+
+    pub fn is_merge(&self, index: usize) -> bool {
+        self.history()
+            .get(index)
+            .is_some_and(|row| row.parents.len() > 1)
+    }
+
+    pub fn is_collapsed(&self, index: usize) -> bool {
+        self.history()
+            .get(index)
+            .is_some_and(|row| self.collapsed.contains(&row.oid))
+    }
+
+    /// Recomputes which rows the folded merges leave on screen.
+    fn refold(&mut self) {
+        self.visible = visible_rows(
+            self.history()
+                .iter()
+                .map(|row| (&row.oid, row.parents.as_slice())),
+            &self.tip_oids,
+            &self.collapsed,
+        );
+    }
+
+    /// A row folded away hands the selection to the nearest row above it.
+    fn keep_selection_visible(&mut self) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        if self.visible_position(selected).is_some() {
+            return;
+        }
+        let stand_in = self
+            .visible
+            .iter()
+            .rev()
+            .find(|index| **index < selected)
+            .or_else(|| self.visible.first())
+            .copied();
+        if let Some(index) = stand_in {
+            self.select(Some(index));
+        } else {
+            self.selected = None;
+            self.clear_details();
+        }
+    }
+
+    /// Collapses or expands the selected merge. Returns whether the graph
+    /// changed; a commit with one parent is never folded.
+    pub fn toggle_fold(&mut self) -> bool {
+        let Some(index) = self.selected else {
+            return false;
+        };
+        if self.collapsed.contains(&self.history()[index].oid) {
+            self.expand(index)
+        } else {
+            self.collapse(index)
+        }
+    }
+
+    pub fn collapse(&mut self, index: usize) -> bool {
+        let Some(row) = self.history().get(index) else {
+            return false;
+        };
+        if row.parents.len() < 2 || !self.collapsed.insert(row.oid.clone()) {
+            return false;
+        }
+        let selected = self.selected;
+        self.refold();
+        if let Some(selected) = selected
+            && self.visible_position(selected).is_none()
+        {
+            self.fold_anchor = Some(self.history()[selected].oid.clone());
+            self.select(Some(index));
+        }
+        true
+    }
+
+    pub fn expand(&mut self, index: usize) -> bool {
+        let Some(oid) = self.history().get(index).map(|row| row.oid.clone()) else {
+            return false;
+        };
+        if !self.collapsed.remove(&oid) {
+            return false;
+        }
+        self.refold();
+        if let Some(anchor) = self.fold_anchor.take()
+            && let Some(index) = self.find_commit(&anchor)
+            && self.visible_position(index).is_some()
+        {
+            self.select(Some(index));
+        }
+        true
+    }
+
+    pub fn fold_all(&mut self) -> bool {
+        let merges: Vec<CommitHash> = self
+            .history()
+            .iter()
+            .filter(|row| row.parents.len() > 1)
+            .map(|row| row.oid.clone())
+            .collect();
+        if merges.iter().all(|oid| self.collapsed.contains(oid)) {
+            return false;
+        }
+        let selected = self.selected;
+        self.collapsed.extend(merges);
+        self.refold();
+        if let Some(selected) = selected
+            && self.visible_position(selected).is_none()
+        {
+            self.fold_anchor = Some(self.history()[selected].oid.clone());
+            self.keep_selection_visible();
+        }
+        true
+    }
+
+    pub fn unfold_all(&mut self) -> bool {
+        if self.collapsed.is_empty() {
+            return false;
+        }
+        self.collapsed.clear();
+        self.refold();
+        if let Some(anchor) = self.fold_anchor.take()
+            && let Some(index) = self.find_commit(&anchor)
+        {
+            self.select(Some(index));
+        }
+        true
     }
 
     pub fn head_oid(&self) -> Option<&CommitHash> {
@@ -262,15 +595,6 @@ impl Session {
             .is_some_and(|snapshot| snapshot.has_more)
     }
 
-    /// Grows the page and reports whether a reload is worth starting.
-    pub fn load_more(&mut self) -> bool {
-        if !self.has_more() {
-            return false;
-        }
-        self.limit += HISTORY_PAGE;
-        true
-    }
-
     pub fn selected_index(&self) -> Option<usize> {
         self.selected
     }
@@ -281,6 +605,12 @@ impl Session {
 
     pub fn selected_oid(&self) -> Option<&CommitHash> {
         self.selected_row().map(|row| &row.oid)
+    }
+
+    /// On-screen position of the selection; `None` while nothing is selected
+    /// or the selected row is folded away.
+    pub fn selected_visible_position(&self) -> Option<usize> {
+        self.selected.and_then(|index| self.visible_position(index))
     }
 
     pub fn find_commit(&self, oid: &CommitHash) -> Option<usize> {
@@ -305,16 +635,25 @@ impl Session {
         true
     }
 
+    /// Selects the row at an on-screen position.
+    pub fn select_visible(&mut self, position: usize) -> bool {
+        let Some(&index) = self.visible.get(position) else {
+            return false;
+        };
+        self.select(Some(index))
+    }
+
+    /// Moves the selection by on-screen rows, skipping folded ones.
     pub fn move_selection(&mut self, delta: isize) -> bool {
-        if self.history().is_empty() {
+        let count = self.visible.len();
+        if count == 0 {
             return false;
         }
-        let Some(current) = self.selected else {
-            return self.select(Some(0));
+        let Some(current) = self.selected_visible_position() else {
+            return self.select_visible(0);
         };
-        let len = self.history().len() as isize;
-        let next = (current as isize + delta).clamp(0, len - 1);
-        self.select(Some(next as usize))
+        let next = (current as isize + delta).clamp(0, count as isize - 1);
+        self.select_visible(next as usize)
     }
 
     pub fn details(&self) -> Option<&Details> {
@@ -414,6 +753,34 @@ impl Session {
     }
 }
 
+/// The commits the folding pass must keep on screen whatever is folded:
+/// every ref tip of the snapshot.
+fn tip_oids(snapshot: &Snapshot) -> Vec<CommitHash> {
+    let mut oids: Vec<CommitHash> = snapshot
+        .branches
+        .iter()
+        .map(|branch| &branch.head)
+        .chain(snapshot.tags.iter().map(|tag| &tag.target))
+        .chain(snapshot.head.as_ref())
+        .cloned()
+        .collect();
+    oids.extend(
+        snapshot
+            .tips
+            .iter()
+            .filter(|tip| is_oid(tip))
+            .cloned()
+            .map(CommitHash),
+    );
+    oids.sort();
+    oids.dedup();
+    oids
+}
+
+fn is_oid(tip: &str) -> bool {
+    matches!(tip.len(), 40 | 64) && tip.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 pub fn repository_name(root: &Path) -> String {
     root.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -462,14 +829,6 @@ pub fn ref_labels(decorations: &str) -> Vec<String> {
         .map(|label| label.trim())
         .filter(|label| !label.is_empty())
         .map(|label| label.strip_prefix("HEAD -> ").unwrap_or(label).to_string())
-        .collect()
-}
-
-pub fn branches_of_kind(snapshot: &Snapshot, kind: BranchKind) -> Vec<&Branch> {
-    snapshot
-        .branches
-        .iter()
-        .filter(|branch| branch.kind == kind)
         .collect()
 }
 
@@ -642,7 +1001,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pitui_core::{BranchName, GitPath};
+    use pitui_core::{BranchKind, BranchName, GitPath};
     use std::time::Duration;
 
     fn row(oid: &str, parents: &[&str]) -> HistoryRow {
@@ -665,10 +1024,16 @@ mod tests {
             branch: history.first().map(|_| "main".to_string()),
             head: history.first().map(|first| first.oid.clone()),
             branches: Vec::new(),
+            tags: Vec::new(),
             history,
+            tips: Vec::new(),
             changes: Vec::new(),
             has_more: false,
         }
+    }
+
+    fn page(rows: Vec<HistoryRow>, has_more: bool) -> Result<HistoryPage, GitFailure> {
+        Ok(HistoryPage { rows, has_more })
     }
 
     fn details_with(message: &str) -> Details {
@@ -695,21 +1060,48 @@ mod tests {
         (day * SECONDS_PER_DAY + hour * 3600 + minute * 60) as u64
     }
 
+    /// `m` merges `c` into `b`; both share root `a`. Git lists `c` before `b`
+    /// because it is the newer side.
+    fn merge_history() -> Vec<HistoryRow> {
+        vec![
+            row("m", &["b", "c"]),
+            row("c", &["a"]),
+            row("b", &["a"]),
+            row("a", &[]),
+        ]
+    }
+
+    fn loaded(history: Vec<HistoryRow>) -> (Session, LoadRequest) {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let request = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(request.generation, Ok(snapshot(history)));
+        (session, request)
+    }
+
+    fn visible_oids(session: &Session) -> Vec<&str> {
+        session
+            .visible()
+            .iter()
+            .map(|index| session.history()[*index].oid.0.as_str())
+            .collect()
+    }
+
     #[test]
     fn stale_snapshot_responses_are_dropped() {
         let mut session = Session::initial(PathBuf::from("/repo"));
         let first = session.begin_load(PathBuf::from("/repo"));
         let second = session.begin_load(PathBuf::from("/other"));
+        assert_ne!(first.generation, second.generation);
 
         assert_eq!(
-            session.apply_snapshot(first, Ok(snapshot(vec![row("a", &[])]))),
+            session.apply_snapshot(first.generation, Ok(snapshot(vec![row("a", &[])]))),
             Outcome::Stale
         );
         assert!(session.snapshot().is_none());
         assert!(session.is_loading());
 
         assert_eq!(
-            session.apply_snapshot(second, Ok(snapshot(vec![row("b", &[])]))),
+            session.apply_snapshot(second.generation, Ok(snapshot(vec![row("b", &[])]))),
             Outcome::Applied { replaced: true }
         );
         assert_eq!(session.selected_oid(), Some(&CommitHash("b".into())));
@@ -719,10 +1111,10 @@ mod tests {
     #[test]
     fn failed_switch_drops_the_previous_repository() {
         let mut session = Session::initial(PathBuf::from("/repo"));
-        let generation = session.begin_load(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
         session.apply_snapshot(generation, Ok(snapshot(vec![row("a", &[])])));
 
-        let generation = session.begin_load(PathBuf::from("/elsewhere"));
+        let generation = session.begin_load(PathBuf::from("/elsewhere")).generation;
         assert_eq!(
             session.apply_snapshot(
                 generation,
@@ -740,10 +1132,10 @@ mod tests {
     #[test]
     fn failed_refresh_keeps_the_previous_snapshot() {
         let mut session = Session::initial(PathBuf::from("/repo"));
-        let generation = session.begin_load(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
         session.apply_snapshot(generation, Ok(snapshot(vec![row("a", &[])])));
 
-        let generation = session.begin_load(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
         session.apply_snapshot(
             generation,
             Err(GitFailure::new("git log", "fatal: bad revision")),
@@ -756,13 +1148,13 @@ mod tests {
     #[test]
     fn failed_load_of_a_nested_repository_drops_the_previous_snapshot() {
         let mut session = Session::initial(PathBuf::from("/repo"));
-        let generation = session.begin_load(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
         session.apply_snapshot(generation, Ok(snapshot(vec![row("a", &[])])));
 
         // A nested repository shares the prefix of the current root but is
         // still another repository, so its failure must not leave this one on
         // screen and the target has to survive for a retry.
-        let generation = session.begin_load(PathBuf::from("/repo/nested"));
+        let generation = session.begin_load(PathBuf::from("/repo/nested")).generation;
         assert_eq!(
             session.apply_snapshot(
                 generation,
@@ -781,28 +1173,23 @@ mod tests {
     }
 
     #[test]
-    fn switching_repositories_drops_the_selection_and_the_page_size() {
-        let mut session = Session::initial(PathBuf::from("/repo"));
-        let generation = session.begin_load(PathBuf::from("/repo"));
-        let mut truncated = snapshot(vec![row("a", &[]), row("b", &["a"])]);
-        truncated.has_more = true;
-        session.apply_snapshot(generation, Ok(truncated));
+    fn a_refresh_keeps_the_selection_and_a_switch_starts_over() {
+        let (mut session, _) = loaded(vec![row("a", &[]), row("b", &["a"])]);
         assert!(session.select(Some(1)));
-        assert!(session.load_more());
-        assert_eq!(session.limit, HISTORY_PAGE * 2);
 
-        // Refreshing the same repository keeps both, so paging in continues.
-        session.begin_load(PathBuf::from("/repo"));
+        // Refreshing the same repository keeps the selection and asks for every
+        // row already paged in, so paging in continues.
+        let request = session.begin_load(PathBuf::from("/repo"));
+        assert_eq!(request.limit, HISTORY_PAGE.max(2));
         assert_eq!(session.selected_index(), Some(1));
-        assert_eq!(session.limit, HISTORY_PAGE * 2);
 
         // A switch starts over instead of carrying them into the new target,
         // and drops the old snapshot so it cannot show while the new one loads.
         let request = session.begin_details(CommitHash("b".into()));
         assert!(session.apply_details(&request, Ok(details_with("Add the analysis engine"))));
-        session.begin_load(PathBuf::from("/other"));
+        let request = session.begin_load(PathBuf::from("/other"));
+        assert_eq!(request.limit, HISTORY_PAGE);
         assert_eq!(session.selected_index(), None);
-        assert_eq!(session.limit, HISTORY_PAGE);
         assert!(
             session.snapshot().is_none(),
             "another repository must not linger"
@@ -814,9 +1201,7 @@ mod tests {
 
     #[test]
     fn details_for_another_commit_are_ignored() {
-        let mut session = Session::initial(PathBuf::from("/repo"));
-        let generation = session.begin_load(PathBuf::from("/repo"));
-        session.apply_snapshot(generation, Ok(snapshot(vec![row("a", &[])])));
+        let (mut session, _) = loaded(vec![row("a", &[])]);
 
         let request = session.begin_details(CommitHash("a".into()));
         assert!(session.details_pending(&CommitHash("a".into())));
@@ -850,10 +1235,7 @@ mod tests {
 
     #[test]
     fn moving_the_selection_drops_the_details() {
-        let history = vec![row("a", &[]), row("b", &["a"])];
-        let mut session = Session::initial(PathBuf::from("/repo"));
-        let generation = session.begin_load(PathBuf::from("/repo"));
-        session.apply_snapshot(generation, Ok(snapshot(history)));
+        let (mut session, _) = loaded(vec![row("a", &[]), row("b", &["a"])]);
 
         let request = session.begin_details(CommitHash("a".into()));
         assert!(session.apply_details(&request, Ok(details_with("Add the analysis engine"))));
@@ -877,10 +1259,7 @@ mod tests {
 
     #[test]
     fn an_older_response_for_the_same_commit_is_dropped() {
-        let history = vec![row("a", &[]), row("b", &["a"])];
-        let mut session = Session::initial(PathBuf::from("/repo"));
-        let generation = session.begin_load(PathBuf::from("/repo"));
-        session.apply_snapshot(generation, Ok(snapshot(history)));
+        let (mut session, _) = loaded(vec![row("a", &[]), row("b", &["a"])]);
 
         // a -> b -> a asks for the same commit twice in one generation, so only
         // the per-request sequence tells the two answers apart.
@@ -903,10 +1282,7 @@ mod tests {
 
     #[test]
     fn details_for_an_unselected_commit_are_dropped() {
-        let history = vec![row("a", &[]), row("b", &["a"])];
-        let mut session = Session::initial(PathBuf::from("/repo"));
-        let generation = session.begin_load(PathBuf::from("/repo"));
-        session.apply_snapshot(generation, Ok(snapshot(history)));
+        let (mut session, _) = loaded(vec![row("a", &[]), row("b", &["a"])]);
 
         // The request is pending and the generation is current, but the commit
         // is not the one on screen.
@@ -917,11 +1293,9 @@ mod tests {
     }
 
     #[test]
-    fn selection_moves_and_clamps() {
-        let history = vec![row("a", &[]), row("b", &["a"]), row("c", &["b"])];
-        let mut session = Session::initial(PathBuf::from("/repo"));
-        let generation = session.begin_load(PathBuf::from("/repo"));
-        session.apply_snapshot(generation, Ok(snapshot(history)));
+    fn selection_moves_and_clamps_over_visible_rows() {
+        let (mut session, _) = loaded(vec![row("a", &[]), row("b", &["a"]), row("c", &["b"])]);
+        assert_eq!(visible_oids(&session), vec!["a", "b", "c"]);
 
         assert_eq!(session.selected_index(), Some(0));
         assert!(session.move_selection(1));
@@ -933,6 +1307,8 @@ mod tests {
         assert_eq!(session.selected_index(), Some(0));
         assert!(!session.move_selection(-1), "already at the start");
         assert_eq!(session.find_commit(&CommitHash("c".into())), Some(2));
+        assert_eq!(session.selected_visible_position(), Some(0));
+        assert!(!session.select_visible(3));
     }
 
     #[test]
@@ -940,14 +1316,14 @@ mod tests {
         let mut session = Session::initial(PathBuf::from("/repo"));
         assert!(!session.is_unborn() && !session.is_detached());
 
-        let generation = session.begin_load(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
         let mut empty = snapshot(Vec::new());
         empty.branch = Some("main".into());
         session.apply_snapshot(generation, Ok(empty));
         assert!(session.is_unborn());
         assert!(!session.is_detached());
 
-        let generation = session.begin_load(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
         let mut detached = snapshot(vec![row("a", &[])]);
         detached.branch = None;
         session.apply_snapshot(generation, Ok(detached));
@@ -1041,22 +1417,16 @@ mod tests {
         let mut session = Session::initial(PathBuf::from("/repo"));
         assert!(session.graph().is_empty());
         assert_eq!(session.lane_count(), 0);
+        assert!(session.visible().is_empty());
 
-        let generation = session.begin_load(PathBuf::from("/repo"));
-        session.apply_snapshot(
-            generation,
-            Ok(snapshot(vec![
-                row("m", &["b", "c"]),
-                row("c", &["a"]),
-                row("b", &["a"]),
-                row("a", &[]),
-            ])),
-        );
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        session.apply_snapshot(generation, Ok(snapshot(merge_history())));
         let lanes: Vec<usize> = session.graph().iter().map(|row| row.lane).collect();
         assert_eq!(lanes, vec![0, 1, 0, 0]);
         assert_eq!(session.lane_count(), 2);
+        assert_eq!(visible_oids(&session), vec!["m", "c", "b", "a"]);
 
-        let generation = session.begin_load(PathBuf::from("/elsewhere"));
+        let generation = session.begin_load(PathBuf::from("/elsewhere")).generation;
         assert!(
             session.graph().is_empty(),
             "a switch drops the layout at once"
@@ -1066,44 +1436,233 @@ mod tests {
     }
 
     #[test]
-    fn repository_name_falls_back_to_the_whole_path() {
-        assert_eq!(repository_name(Path::new("/home/me/pitui")), "pitui");
-        assert_eq!(repository_name(Path::new("/")), "/");
+    fn collapsing_a_merge_hides_its_side_branch_and_expanding_restores_it() {
+        let (mut session, _) = loaded(merge_history());
+        assert!(session.select(Some(1)), "select c on the folded side");
+        assert!(!session.is_merge(1));
+        assert!(!session.collapse(1), "a commit with one parent never folds");
+        assert!(!session.toggle_fold(), "the selected row is not a merge");
+
+        assert!(session.collapse(0));
+        assert!(session.is_collapsed(0));
+        assert_eq!(visible_oids(&session), vec!["m", "b", "a"]);
+        assert_eq!(session.hidden_count(), 1);
         assert_eq!(
-            branches_of_kind(
-                &Snapshot {
-                    branches: Vec::new(),
-                    ..snapshot(Vec::new())
-                },
-                BranchKind::Remote
-            )
-            .len(),
-            0
+            session.selected_index(),
+            Some(0),
+            "the fold takes the selection along to the merge"
         );
-        let named = pitui_core::Branch {
-            name: BranchName("feature".into()),
-            full_ref: "refs/heads/feature".into(),
-            kind: BranchKind::Local,
-            head: CommitHash("a".into()),
-            short_head: "a".into(),
-            commit_date: String::new(),
-            subject: String::new(),
-            is_current: false,
-        };
-        let mut with_branch = snapshot(Vec::new());
-        with_branch.branches = vec![named];
-        assert_eq!(branches_of_kind(&with_branch, BranchKind::Local).len(), 1);
+        assert!(session.move_selection(1));
+        assert_eq!(session.selected_index(), Some(2), "c is skipped");
+
+        assert!(session.expand(0));
+        assert!(!session.is_collapsed(0));
+        assert_eq!(visible_oids(&session), vec!["m", "c", "b", "a"]);
+        assert_eq!(
+            session.selected_index(),
+            Some(1),
+            "expanding brings the selection back to where it was"
+        );
+        assert_eq!(session.hidden_count(), 0);
     }
 
     #[test]
-    fn load_more_grows_the_page_until_history_is_exhausted() {
+    fn a_commit_only_reachable_through_the_folded_side_disappears_with_it() {
+        let (mut session, _) = loaded(vec![
+            row("m", &["b", "c"]),
+            row("c", &["d"]),
+            row("b", &["a"]),
+            row("d", &[]),
+            row("a", &[]),
+        ]);
+        assert!(session.collapse(0));
+        assert_eq!(visible_oids(&session), vec!["m", "b", "a"]);
+        assert_eq!(session.hidden_count(), 2);
+        assert!(!session.collapse(0), "already collapsed");
+
+        assert!(session.unfold_all());
+        assert_eq!(visible_oids(&session), vec!["m", "c", "b", "d", "a"]);
+        assert!(!session.unfold_all(), "nothing left to unfold");
+    }
+
+    #[test]
+    fn a_ref_tip_on_the_folded_side_stays_visible() {
+        let mut with_tip = snapshot(merge_history());
+        with_tip.branches = vec![pitui_core::Branch {
+            name: BranchName("side".into()),
+            full_ref: "refs/heads/side".into(),
+            kind: BranchKind::Local,
+            head: CommitHash("c".into()),
+            short_head: "c".into(),
+            commit_date: String::new(),
+            subject: String::new(),
+            is_current: false,
+        }];
+        with_tip.tags = vec![Tag {
+            name: "v1".into(),
+            full_ref: "refs/tags/v1".into(),
+            target: CommitHash("a".into()),
+            short_target: "a".into(),
+            date: String::new(),
+            subject: String::new(),
+            is_annotated: false,
+        }];
+        with_tip.tips = vec!["refs/heads/main".into(), "d".repeat(40), "not-a-tip".into()];
+
         let mut session = Session::initial(PathBuf::from("/repo"));
-        assert!(!session.load_more());
-        let generation = session.begin_load(PathBuf::from("/repo"));
-        let mut truncated = snapshot(vec![row("a", &[])]);
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        session.apply_snapshot(generation, Ok(with_tip));
+        assert_eq!(session.tip_oids.len(), 4, "m, b, a and the raw stash id");
+        assert!(session.collapse(0));
+        assert_eq!(visible_oids(&session), vec!["m", "c", "b", "a"]);
+    }
+
+    #[test]
+    fn fold_all_keeps_the_selection_on_screen_and_unfold_all_restores_it() {
+        let (mut session, _) = loaded(vec![
+            row("n", &["m", "e"]),
+            row("e", &["d"]),
+            row("d", &[]),
+            row("m", &["b", "c"]),
+            row("c", &["a"]),
+            row("b", &["a"]),
+            row("a", &[]),
+        ]);
+        assert!(session.select(Some(2)));
+        assert!(session.fold_all());
+        assert!(session.is_collapsed(0) && session.is_collapsed(3));
+        assert!(!session.fold_all(), "every merge is already folded");
+        assert_eq!(
+            session.selected_index(),
+            Some(0),
+            "d was hidden, so the merge above it takes the selection"
+        );
+
+        assert!(session.unfold_all());
+        assert_eq!(session.selected_index(), Some(2));
+        assert_eq!(
+            visible_oids(&session),
+            vec!["n", "e", "d", "m", "c", "b", "a"]
+        );
+    }
+
+    #[test]
+    fn pages_append_to_the_chain_and_stale_pages_are_dropped() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert!(session.begin_page().is_none(), "nothing loaded yet");
+
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        let mut truncated = snapshot(vec![row("c", &["b"])]);
+        truncated.has_more = true;
+        truncated.tips = vec!["refs/heads/main".into()];
+        session.apply_snapshot(generation, Ok(truncated));
+        let request = session.begin_page().expect("more rows are announced");
+        assert_eq!(request.tips, vec!["refs/heads/main".to_string()]);
+        assert_eq!(request.skip, 1);
+        assert_eq!(request.limit, HISTORY_PAGE);
+        assert!(session.is_paging());
+        assert!(
+            session.begin_page().is_none(),
+            "one page request is in flight at a time"
+        );
+
+        assert_eq!(
+            session.apply_page(&request, page(vec![row("b", &["a"])], true)),
+            Outcome::Applied { replaced: false }
+        );
+        assert!(!session.is_paging());
+        assert_eq!(visible_oids(&session), vec!["c", "b"]);
+        let lanes: Vec<usize> = session.graph().iter().map(|row| row.lane).collect();
+        assert_eq!(lanes, vec![0, 0], "the page continues the open lane");
+        assert!(session.has_more());
+
+        let stale = session.begin_page().expect("has_more is still set");
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        session.apply_snapshot(generation, Ok(snapshot(merge_history())));
+        assert_eq!(
+            session.apply_page(&stale, page(vec![row("a", &[])], false)),
+            Outcome::Stale,
+            "a refresh retires the page request it replaced"
+        );
+        assert_eq!(visible_oids(&session), vec!["m", "c", "b", "a"]);
+    }
+
+    #[test]
+    fn rows_a_page_repeats_are_dropped_with_a_notice() {
+        let (mut session, _) = loaded(vec![row("c", &["b"]), row("b", &["a"])]);
+        let mut more = session.loaded.clone().expect("loaded");
+        more.has_more = true;
+        session.loaded = Some(more);
+        session.refold();
+
+        let request = session.begin_page().expect("has_more");
+        assert_eq!(
+            session.apply_page(&request, page(vec![row("b", &["a"]), row("a", &[])], false)),
+            Outcome::Applied { replaced: false }
+        );
+        assert_eq!(visible_oids(&session), vec!["c", "b", "a"]);
+        assert_eq!(
+            session.notice(),
+            Some("Refs moved while more history was loading; refresh to reload the list.")
+        );
+        assert!(!session.has_more());
+    }
+
+    #[test]
+    fn a_failed_page_reports_and_leaves_paging_available() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        let mut truncated = snapshot(vec![row("c", &["b"])]);
         truncated.has_more = true;
         session.apply_snapshot(generation, Ok(truncated));
-        assert!(session.load_more());
-        assert_eq!(session.limit, HISTORY_PAGE * 2);
+
+        let request = session.begin_page().expect("has_more");
+        assert_eq!(
+            session.apply_page(
+                &request,
+                Err(GitFailure::new("git log", "fatal: bad revision"))
+            ),
+            Outcome::Failed
+        );
+        assert_eq!(
+            session.notice(),
+            Some("Could not load more history: fatal: bad revision")
+        );
+        assert!(!session.is_paging());
+        assert!(session.begin_page().is_some(), "the user can scroll again");
+    }
+
+    #[test]
+    fn scope_and_first_parent_travel_with_every_load() {
+        let (mut session, _) = loaded(vec![row("a", &[])]);
+        assert_eq!(session.scope(), None);
+        assert!(!session.first_parent());
+
+        assert!(session.set_scope(Some(vec!["refs/heads/main".into()])));
+        assert!(!session.set_scope(Some(vec!["refs/heads/main".into()])));
+        assert!(session.toggle_first_parent());
+        let request = session.begin_load(PathBuf::from("/repo"));
+        assert_eq!(
+            request.scope.as_deref(),
+            Some(&["refs/heads/main".to_string()][..])
+        );
+        assert!(request.first_parent);
+        assert_eq!(request.limit, HISTORY_PAGE.max(1));
+
+        let request = session.begin_page();
+        assert!(request.is_none(), "the whole history is loaded");
+
+        // A switch drops the scope with the repository; the first-parent view
+        // is a reading preference and stays.
+        let request = session.begin_load(PathBuf::from("/other"));
+        assert_eq!(request.scope, None);
+        assert!(request.first_parent);
+        assert_eq!(session.scope(), None);
+    }
+
+    #[test]
+    fn repository_name_falls_back_to_the_whole_path() {
+        assert_eq!(repository_name(Path::new("/home/me/pitui")), "pitui");
+        assert_eq!(repository_name(Path::new("/")), "/");
     }
 }

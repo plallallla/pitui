@@ -164,6 +164,20 @@ pub struct Branch {
     pub is_current: bool,
 }
 
+/// A tag as `git for-each-ref refs/tags` reports it. `target` is always the
+/// commit the tag points at, peeled when the tag is annotated; the date and
+/// subject belong to the tag object itself in that case.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Tag {
+    pub name: String,
+    pub full_ref: String,
+    pub target: CommitHash,
+    pub short_target: String,
+    pub date: String,
+    pub subject: String,
+    pub is_annotated: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Commit {
     pub hash: CommitHash,

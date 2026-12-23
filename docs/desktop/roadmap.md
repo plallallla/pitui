@@ -71,6 +71,8 @@
 3. **D03 图计算（1C，算法侧）** —— 已完成（2026-12-22，`crates/pitui-core/src/graph.rs`）：`Frontier::extend(rows)` 按页消费 `(oid, parents)` 返回 `GraphRow{lane, track, lanes_above, lanes_below, edges}`，边分 Into/OutOf/Through 并带 `TrackId`（颜色跟轨道身份）；槽按待到达 OID 维护，首父续用本列，其余父连已有槽或在末尾开新槽，只在行边界收紧；缺失父保持槽打开，不画成根。10 个黄金测试覆盖线性/菱形/八爪/双根/tip/缺失父/跨页合并及 1·2·3·200 行分块一致；`pitui-git` 真实仓测试校验每条父边沿轨道到达父提交。折叠/过滤映射留给 1C；像素绘制已在 D04 完成。
 4. **D04 接线（串行）** —— 已完成（2026-12-23，`desktop/src/app_state.rs`、`workspace.rs`、`history.rs`、`main.rs`）：`AppState` 持 `OpenWindows` 和每标签滚动句柄，`Workspace` 只读转发；标签栏、`+`/⌘T 开第二个标签、⌘O 复用已有标签并抬窗、⌘W/⇧⌘T/⌥⌘←→/⌘N、打开失败的 **COULD NOT OPEN** 横幅、`on_window_should_close` 回收标签到后继窗口；历史按 D03 的 `GraphRow` 画真实父边；`tabs.rs` 去掉了整文件 `allow(dead_code)`，只剩拖拽/改名/MRU 的定点标记。双工作区门禁全过，`cargo run` 以本仓库、临时 bare 仓、不存在路径启动均稳定。真机走查（标签栏、父边、多窗口、目录选择、快捷键）未做，见验证记录。
 
+5. **1C 分页、折叠、引用树与刷新（M1-06～09）** —— 已完成（2026-12-23）：Git 侧 `crates/pitui-git/src/desktop.rs` 拆成 `refs`/`status`/`tips`/`history`/`scoped_snapshot`，历史起点固定为对象 ID 经 `--stdin` 喂给 `git log`，`is_tip` 在启动 Git 前拒绝范围、`^{}`、`@{n}` 等写法（33 个临时仓测试）；`crates/pitui-core/src/graph.rs` 增加 `visible_rows`/`visible_position`，折叠只切掉合并到第二及以后父的边，起点 = 无入边的行 ∪ 引用 tip，被其他可见路径引用的节点不消失（10 个黄金测试）；`desktop/src/state.rs` 用 `Frontier` 逐页延伸轨道、`PageRequest` 去重并丢弃迟到页、`collapsed`/`visible`/`fold_anchor` 管折叠与选中、`scope`/`first_parent` 随每次加载下发；`desktop/src/ref_tree.rs` 分组/排序/固定/过滤模型；`desktop/src/watcher.rs` 以 `notify` 监听工作树、git-dir、common-dir，200 ms 静默后刷新，加载中则推迟；侧栏按 `RefRow` 画分区/分组/★/◎，历史只画可见行，合并点空心环表示已折叠，条件条可清除限定/首父/全部展开。**未做**：名称过滤输入框（GPUI 无现成文本框，随 1E 一起解决）、折叠/固定/分组展开的持久化（1B 可恢复配置）、窗口重新激活与事件丢失后的校准、网络盘退回手动刷新、滚动到底自动续页（现为 **Load more** 按钮）。
+
 ### 每次派工的固定合同
 
 ```text

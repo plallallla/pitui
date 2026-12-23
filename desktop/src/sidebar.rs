@@ -1,8 +1,19 @@
-//! Left rail: pane navigation plus the branch list.
+//! Left rail: pane navigation, the first-parent switch and the ref tree with
+//! its sections, folder groups, branches and tags.
+//!
+//! [`crate::ref_tree::RefTree`] decides which rows exist and in what order;
+//! this module only draws them. Clicking a ref locates its tip in the history,
+//! the funnel limits the history to that ref and the star only pins it —
+//! nothing here ever checks out a branch.
 
-use gpui::{AnyElement, Context, Div, FontWeight, Stateful, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, Pixels, Stateful, Window, div,
+    prelude::*, px,
+};
+use pitui_core::{Branch, CommitHash, Tag};
 
-use crate::state::{self, Pane, Session};
+use crate::ref_tree::{RefRow, Section, Sort};
+use crate::state::{Pane, Session};
 use crate::theme;
 use crate::workspace::Workspace;
 
@@ -35,9 +46,15 @@ pub(crate) fn render_sidebar(session: Option<&Session>, cx: &Context<Workspace>)
             session.map(Session::working_tree_count),
             cx,
         ))
+        .child(toggle_row(
+            "nav-first-parent",
+            "First Parent",
+            session.is_some_and(Session::first_parent),
+            cx.listener(|view, _, _, cx| view.toggle_first_parent(cx)),
+        ))
         .child(div().flex_none().h(px(8.0)))
-        .child(div().px_2().child(theme::caption("BRANCHES")))
-        .child(branch_list(session, cx))
+        .child(refs_header(session, cx))
+        .child(ref_list(session, cx))
 }
 
 fn nav_row(
@@ -86,32 +103,137 @@ fn nav_row(
         )
 }
 
-fn branch_list(session: Option<&Session>, cx: &Context<Workspace>) -> Stateful<Div> {
+/// The look of a nav row for a switch instead of a pane: a check mark on the
+/// right while it is on.
+fn toggle_row(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(26.0))
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if on {
+                    theme::text()
+                } else {
+                    theme::text_muted()
+                })
+                .child(label),
+        )
+        .children(on.then(|| {
+            div()
+                .flex_none()
+                .text_size(px(11.0))
+                .line_height(px(13.0))
+                .text_color(theme::accent())
+                .child("✓")
+        }))
+}
+
+/// `REFS` on the left and the sort order on the right; a click on the label
+/// switches between alphabetical and most recent.
+fn refs_header(session: Option<&Session>, cx: &Context<Workspace>) -> Div {
+    let sort = session.map(|session| match session.ref_tree().sort() {
+        Sort::Name => "A–Z",
+        Sort::Recent => "Recent",
+    });
+    div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .pl_2()
+        .pr_1()
+        .child(theme::caption("REFS"))
+        .child(div().flex_1())
+        .children(
+            session
+                .filter(|session| {
+                    !session
+                        .ref_tree()
+                        .rows(session.branches(), session.tags())
+                        .is_empty()
+                })
+                .map(|_| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(header_button("refs-expand-all", "▾", cx, |view, cx| {
+                            view.expand_ref_groups(cx)
+                        }))
+                        .child(header_button("refs-collapse-all", "▸", cx, |view, cx| {
+                            view.collapse_ref_groups(cx)
+                        }))
+                }),
+        )
+        .children(sort.map(|sort| {
+            div()
+                .id("ref-sort")
+                .flex_none()
+                .px_1()
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .text_size(px(10.0))
+                .line_height(px(13.0))
+                .text_color(theme::text_faint())
+                .hover(|style| style.bg(theme::hover()))
+                .on_click(cx.listener(|view, _, _, cx| view.toggle_ref_sort(cx)))
+                .child(sort)
+        }))
+}
+
+fn header_button(
+    id: &'static str,
+    label: &'static str,
+    cx: &Context<Workspace>,
+    action: fn(&mut Workspace, &mut Context<Workspace>),
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px_1()
+        .py(px(1.0))
+        .rounded(px(3.0))
+        .cursor_pointer()
+        .text_size(px(10.0))
+        .line_height(px(13.0))
+        .text_color(theme::text_faint())
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
+        .child(label)
+}
+
+fn ref_list(session: Option<&Session>, cx: &Context<Workspace>) -> Stateful<Div> {
     let mut items: Vec<AnyElement> = Vec::new();
-    match session.and_then(Session::snapshot) {
-        Some(snapshot) => {
-            let local = state::branches_of_kind(snapshot, pitui_core::BranchKind::Local);
-            let remote = state::branches_of_kind(snapshot, pitui_core::BranchKind::Remote);
-            if local.is_empty() && remote.is_empty() {
-                items.push(hint_row("No branches yet").into_any_element());
-            }
-            if !local.is_empty() {
-                items.push(group_caption("LOCAL").into_any_element());
-                for branch in &local {
-                    items.push(branch_row(branch, cx).into_any_element());
-                }
-            }
-            if !remote.is_empty() {
-                items.push(group_caption("REMOTE").into_any_element());
-                for branch in &remote {
-                    items.push(branch_row(branch, cx).into_any_element());
-                }
-            }
-        }
+    match session {
+        Some(session) => collect_rows(session, &mut items, cx),
         None => items.push(hint_row("No repository").into_any_element()),
     }
     div()
-        .id("branches")
+        .id("refs")
         .flex_1()
         .min_h(px(0.0))
         .overflow_y_scroll()
@@ -122,13 +244,338 @@ fn branch_list(session: Option<&Session>, cx: &Context<Workspace>) -> Stateful<D
         .children(items)
 }
 
-fn group_caption(label: &'static str) -> Div {
+/// One element per [`RefRow`], plus the hint that says why the tree is empty.
+/// A filter that matches nothing must not read as a repository without refs.
+fn collect_rows(session: &Session, items: &mut Vec<AnyElement>, cx: &Context<Workspace>) {
+    // Before the first snapshot lands there is nothing to describe yet; the
+    // pane says that the repository is being read.
+    if session.snapshot().is_none() {
+        return;
+    }
+    let branches = session.branches();
+    let tags = session.tags();
+    let tree = session.ref_tree();
+    let rows = tree.rows(branches, tags);
+    if rows.is_empty() {
+        let hint = if tree.filter().is_empty() {
+            "No refs yet"
+        } else {
+            "No matching refs"
+        };
+        items.push(hint_row(hint).into_any_element());
+        return;
+    }
+    let mut section = Section::Pinned;
+    // Paths of the groups around the current leaf, outermost first.
+    let mut groups: Vec<&str> = Vec::new();
+    for row in &rows {
+        match row {
+            RefRow::Section(current) => {
+                section = *current;
+                groups.clear();
+                items.push(section_caption(*current).into_any_element());
+            }
+            RefRow::Group {
+                path,
+                depth,
+                expanded,
+                count,
+            } => {
+                // A group at `depth` sits below the `depth` groups before it.
+                groups.truncate(*depth);
+                groups.push(path.as_str());
+                items.push(
+                    group_row(section, path, *depth, *expanded, *count, cx).into_any_element(),
+                );
+            }
+            RefRow::Branch { index, depth } => {
+                if let Some(branch) = branches.get(*index) {
+                    items.push(
+                        leaf_row(session, Leaf::branch(branch, &groups), *depth, cx)
+                            .into_any_element(),
+                    );
+                }
+            }
+            RefRow::Tag { index, depth } => {
+                if let Some(tag) = tags.get(*index) {
+                    items.push(
+                        leaf_row(session, Leaf::tag(tag, &groups), *depth, cx).into_any_element(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn section_caption(section: Section) -> Div {
     div()
         .flex_none()
         .pt_2()
         .pb_1()
         .pl_2()
-        .child(theme::caption(label))
+        .child(theme::caption(section.label()))
+}
+
+/// Left padding of a group header: 8px plus 12px per nesting level.
+fn group_indent(depth: usize) -> Pixels {
+    px(8.0 + depth as f32 * 12.0)
+}
+
+/// Left padding of a branch or tag: 14px plus 12px per nesting level.
+fn leaf_indent(depth: usize) -> Pixels {
+    px(14.0 + depth as f32 * 12.0)
+}
+
+fn group_row(
+    section: Section,
+    path: &str,
+    depth: usize,
+    expanded: bool,
+    count: usize,
+    cx: &Context<Workspace>,
+) -> Stateful<Div> {
+    // The same folder can open two sections (a pinned `feature/one` beside the
+    // rest of `feature/`), and GPUI keys element state by id, so the id names
+    // the section as well.
+    let id = format!("group/{}/{}", section.label().to_lowercase(), path);
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .to_string();
+    let path = path.to_string();
+    div()
+        .id(id)
+        .h(px(20.0))
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .pl(group_indent(depth))
+        .pr_1()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(cx.listener(move |view, _, _, cx| view.toggle_ref_group(path.clone(), cx)))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(9.0))
+                .text_color(theme::text_faint())
+                .child(if expanded { "▾" } else { "▸" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_muted())
+                .child(name),
+        )
+        .child(theme::badge(
+            count.to_string(),
+            theme::text_muted(),
+            theme::chip(),
+        ))
+}
+
+/// One branch or tag as its row shows it.
+#[derive(Clone, Copy)]
+struct Leaf<'a> {
+    /// `refs/heads/main`: the key for pinning, scoping and element ids.
+    full_ref: &'a str,
+    /// Name below the groups around it, `login` for `feature/auth/login`.
+    label: &'a str,
+    /// Whole name for the notice, `feature/auth/login` or `origin/main`.
+    name: &'a str,
+    /// The commit a click locates.
+    tip: &'a CommitHash,
+    short_tip: &'a str,
+    is_current: bool,
+    is_tag: bool,
+}
+
+impl<'a> Leaf<'a> {
+    fn branch(branch: &'a Branch, groups: &[&'a str]) -> Self {
+        Self {
+            full_ref: &branch.full_ref,
+            label: leaf_label(&branch.name.0, groups),
+            name: &branch.name.0,
+            tip: &branch.head,
+            short_tip: &branch.short_head,
+            is_current: branch.is_current,
+            is_tag: false,
+        }
+    }
+
+    fn tag(tag: &'a Tag, groups: &[&'a str]) -> Self {
+        Self {
+            full_ref: &tag.full_ref,
+            label: leaf_label(&tag.name, groups),
+            name: &tag.name,
+            tip: &tag.target,
+            short_tip: &tag.short_target,
+            is_current: false,
+            is_tag: true,
+        }
+    }
+}
+
+/// The part of `name` below the deepest group around it, which is every prefix
+/// the tree grouped. With no group rows the name stays whole, so a remote the
+/// tree did not fold still reads `origin/main`.
+fn leaf_label<'a>(name: &'a str, groups: &[&'a str]) -> &'a str {
+    groups
+        .iter()
+        .rev()
+        .find_map(|group| name.strip_prefix(*group))
+        .unwrap_or(name)
+}
+
+/// A branch or tag. The name is one click target and the star and funnel are
+/// its siblings rather than its children, so a click on either never also
+/// locates the ref: GPUI fires the click listeners of every hovered element.
+fn leaf_row(session: &Session, leaf: Leaf<'_>, depth: usize, cx: &Context<Workspace>) -> Div {
+    let tree = session.ref_tree();
+    let pinned = tree.is_pinned(leaf.full_ref);
+    let scoped = session
+        .scope()
+        .is_some_and(|scope| scope.len() == 1 && scope[0] == leaf.full_ref);
+    let current = leaf.is_current;
+    let full_ref = leaf.full_ref.to_string();
+    let name = leaf.name.to_string();
+    let tip = leaf.tip.clone();
+    let pin_target = full_ref.clone();
+    let scope_target = full_ref.clone();
+    div()
+        .h(px(22.0))
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .pr_1()
+        .rounded(px(4.0))
+        .when(current, |this| this.bg(theme::selection()))
+        .when(!current, |this| {
+            this.hover(|style| style.bg(theme::hover()))
+        })
+        .child(
+            div()
+                .id(format!("ref/{full_ref}"))
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .pl(leaf_indent(depth))
+                .pr_1()
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| view.locate_commit(&tip, &name, cx)))
+                .child(marker(leaf.is_tag, current))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .when(current, |this| {
+                            this.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                        })
+                        .when(!current, |this| this.text_color(theme::text_muted()))
+                        .child(leaf.label.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(theme::text_faint())
+                        .child(leaf.short_tip.to_string()),
+                ),
+        )
+        .child(icon_button(
+            format!("pin/{full_ref}"),
+            if pinned { "★" } else { "☆" },
+            if pinned {
+                theme::warning()
+            } else {
+                theme::text_faint()
+            },
+            cx.listener(move |view, _, _, cx| view.toggle_pin(pin_target.clone(), cx)),
+        ))
+        .child(icon_button(
+            format!("scope/{full_ref}"),
+            if scoped { "◎" } else { "○" },
+            if scoped {
+                theme::accent()
+            } else {
+                theme::text_faint()
+            },
+            cx.listener(move |view, _, _, cx| {
+                if scoped {
+                    view.set_scope(None, cx)
+                } else {
+                    view.set_scope(Some(vec![scope_target.clone()]), cx)
+                }
+            }),
+        ))
+}
+
+/// The bullet before a leaf: a dot for a branch (accent while it is checked
+/// out) and a small outlined square for a tag. The tag mark is drawn instead of
+/// a `⬦` glyph, which the system font may not carry.
+fn marker(is_tag: bool, is_current: bool) -> Div {
+    if is_tag {
+        div()
+            .flex_none()
+            .size(px(5.0))
+            .rounded(px(1.0))
+            .border_1()
+            .border_color(theme::text_faint())
+    } else {
+        div()
+            .flex_none()
+            .size(px(5.0))
+            .rounded(px(2.5))
+            .bg(if is_current {
+                theme::accent()
+            } else {
+                theme::text_faint()
+            })
+    }
+}
+
+/// 16px glyph button at the right of a leaf: the pin star and the scope funnel.
+fn icon_button(
+    id: String,
+    glyph: &'static str,
+    color: Hsla,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.0))
+        .cursor_pointer()
+        .text_size(px(11.0))
+        .line_height(px(12.0))
+        .text_color(color)
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(on_click)
+        .child(glyph)
 }
 
 fn hint_row(message: &'static str) -> Div {
@@ -138,61 +585,4 @@ fn hint_row(message: &'static str) -> Div {
         .pr_1()
         .py_1()
         .child(theme::hint(message))
-}
-
-fn branch_row(branch: &pitui_core::Branch, cx: &Context<Workspace>) -> Stateful<Div> {
-    let name = branch.name.0.clone();
-    let label = name.clone();
-    let short_head = branch.short_head.clone();
-    let tip = branch.head.clone();
-    let is_current = branch.is_current;
-    div()
-        .id(branch.full_ref.clone())
-        .h(px(22.0))
-        .w_full()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .pl_2()
-        .pr_1()
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .when(is_current, |this| this.bg(theme::selection()))
-        .when(!is_current, |this| {
-            this.hover(|style| style.bg(theme::hover()))
-        })
-        .on_click(cx.listener(move |view, _, _, cx| view.locate_commit(&tip, &name, cx)))
-        .child(
-            div()
-                .flex_none()
-                .size(px(5.0))
-                .rounded(px(2.5))
-                .bg(if is_current {
-                    theme::accent()
-                } else {
-                    theme::text_faint()
-                }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_size(px(11.5))
-                .when(is_current, |this| {
-                    this.font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                })
-                .when(!is_current, |this| this.text_color(theme::text_muted()))
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(10.0))
-                .text_color(theme::text_faint())
-                .child(short_head),
-        )
 }

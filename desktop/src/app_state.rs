@@ -4,7 +4,7 @@
 //! the generation and commit it was requested for, so a closed tab, a tab
 //! moved between windows or a superseded request can never receive stale data.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, time::Instant};
 
 use gpui::{
     AppContext as _, ClipboardItem, Context, PathPromptOptions, ScrollStrategy,
@@ -12,11 +12,12 @@ use gpui::{
 };
 use pitui_core::CommitHash;
 use pitui_git::GitFailure;
-use pitui_git::desktop::{Snapshot, discovery::Repository};
+use pitui_git::desktop::{HistoryPage, Snapshot, discovery::Repository};
 
 use crate::git_io;
-use crate::state::{self, Generation, Outcome, Pane, Session};
+use crate::state::{self, Outcome, PageRequest, Pane, Session};
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
+use crate::watcher::{POLL, WorktreeWatcher};
 
 pub struct AppState {
     windows: OpenWindows,
@@ -27,6 +28,8 @@ pub struct AppState {
     native: HashMap<WindowId, NativeWindowId>,
     /// The folder that could not be opened last, shown in the window that asked.
     open_failure: Option<(WindowId, String)>,
+    /// File-system watcher per tab, alive as long as the tab.
+    watchers: HashMap<TabId, WorktreeWatcher>,
 }
 
 /// One tab of a window's strip as the strip draws it.
@@ -44,6 +47,7 @@ impl AppState {
             scroll: HashMap::new(),
             native: HashMap::new(),
             open_failure: None,
+            watchers: HashMap::new(),
         }
     }
 
@@ -63,6 +67,7 @@ impl AppState {
         if let Some(strip) = self.windows.window(window) {
             for tab in strip.tabs() {
                 self.scroll.remove(&tab.id);
+                self.watchers.remove(&tab.id);
             }
         }
         self.windows.window_closed(window);
@@ -185,10 +190,64 @@ impl AppState {
         };
         self.scroll.insert(tab, UniformListScrollHandle::new());
         self.load(tab, cx);
+        self.watch(tab, cx);
         if let Some(landed) = self.windows.find(tab).filter(|landed| *landed != window) {
             self.bring_to_front(landed, cx);
         }
         cx.notify();
+    }
+
+    /// Starts watching the tab's worktree for external writes; see
+    /// [`crate::watcher`].
+    fn watch(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(worktree) = self.windows.tab(tab).map(|tab| {
+            (
+                tab.worktree.root.clone(),
+                tab.worktree.worktree.as_path().to_path_buf(),
+                tab.worktree.repo.as_path().to_path_buf(),
+            )
+        }) else {
+            return;
+        };
+        let (root, git_dir, common_dir) = worktree;
+        self.watchers
+            .insert(tab, WorktreeWatcher::new(&root, &git_dir, &common_dir));
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                let watching = this
+                    .update(cx, |app, cx| app.poll_watcher(tab, cx))
+                    .unwrap_or(false);
+                if !watching {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One tick of the watcher of `tab`: refreshes once its writes went quiet.
+    /// Returns whether the tab is still watched.
+    fn poll_watcher(&mut self, tab: TabId, cx: &mut Context<Self>) -> bool {
+        let Some(watcher) = self.watchers.get_mut(&tab) else {
+            return false;
+        };
+        if !watcher.due(Instant::now()) {
+            return true;
+        }
+        // A load in flight would be superseded and the refresh it triggers
+        // would only repeat it, so the change waits for that load to land.
+        if self
+            .windows
+            .tab(tab)
+            .is_some_and(|tab| tab.session.is_loading() || tab.session.is_paging())
+        {
+            watcher.defer(Instant::now());
+            return true;
+        }
+        watcher.reset();
+        self.load(tab, cx);
+        true
     }
 
     fn fail_open(&mut self, window: WindowId, message: String, cx: &mut Context<Self>) {
@@ -263,6 +322,7 @@ impl AppState {
     pub(crate) fn close_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
         if self.windows.close(tab).is_some() {
             self.scroll.remove(&tab);
+            self.watchers.remove(&tab);
             cx.notify();
         }
     }
@@ -274,6 +334,7 @@ impl AppState {
         };
         self.scroll.insert(tab, UniformListScrollHandle::new());
         self.load(tab, cx);
+        self.watch(tab, cx);
         cx.notify();
     }
 
@@ -303,6 +364,7 @@ impl AppState {
         self.load(tab, cx);
     }
 
+    /// Loads the next page of the history on screen, unless none is pending.
     pub(crate) fn load_more(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
             return;
@@ -313,8 +375,33 @@ impl AppState {
         if session.is_loading() {
             return;
         }
-        if session.load_more() {
-            self.load(tab, cx);
+        let Some(request) = session.begin_page() else {
+            return;
+        };
+        let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::load_page(root, request.clone()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| app.accept_page(tab, request, outcome, cx));
+        })
+        .detach();
+    }
+
+    fn accept_page(
+        &mut self,
+        tab: TabId,
+        request: PageRequest,
+        outcome: Result<HistoryPage, GitFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            self.windows.apply_page(tab, &request, outcome),
+            Outcome::Stale
+        ) {
+            cx.notify();
         }
     }
 
@@ -322,11 +409,10 @@ impl AppState {
         let Some(session) = self.session_mut(tab) else {
             return;
         };
-        // `begin_load` may reset the page for a new target, so read it after.
-        let target = session.load_target().to_path_buf();
-        let generation = session.begin_load(target.clone());
-        let limit = session.limit;
-        let task = cx.background_spawn(git_io::load_snapshot(target, limit));
+        // `begin_load` resets the chain for a new target, so read it after.
+        let request = session.begin_load(session.load_target().to_path_buf());
+        let generation = request.generation;
+        let task = cx.background_spawn(git_io::load(request));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
@@ -340,7 +426,7 @@ impl AppState {
     fn accept_snapshot(
         &mut self,
         tab: TabId,
-        generation: Generation,
+        generation: crate::state::Generation,
         outcome: Result<Snapshot, GitFailure>,
         cx: &mut Context<Self>,
     ) {
@@ -350,14 +436,14 @@ impl AppState {
                 let selected = self
                     .windows
                     .tab(tab)
-                    .and_then(|tab| tab.session.selected_index());
-                if let Some(index) = selected {
+                    .and_then(|tab| tab.session.selected_visible_position());
+                if let Some(position) = selected {
                     let strategy = if replaced {
                         ScrollStrategy::Top
                     } else {
                         ScrollStrategy::Nearest
                     };
-                    self.scroll_handle(tab).scroll_to_item(index, strategy);
+                    self.scroll_handle(tab).scroll_to_item(position, strategy);
                 }
                 self.sync_details(tab, cx);
                 cx.notify();
@@ -384,20 +470,133 @@ impl AppState {
         }
     }
 
-    pub(crate) fn select_index(&mut self, window: WindowId, index: usize, cx: &mut Context<Self>) {
+    /// `position` is a row of the list as drawn, folded rows not counted.
+    pub(crate) fn select_index(
+        &mut self,
+        window: WindowId,
+        position: usize,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.active_tab(window) else {
             return;
         };
         let Some(session) = self.session_mut(tab) else {
             return;
         };
-        if !session.select(Some(index)) {
+        if !session.select_visible(position) {
             return;
         }
         self.scroll_handle(tab)
-            .scroll_to_item(index, ScrollStrategy::Nearest);
+            .scroll_to_item(position, ScrollStrategy::Nearest);
         self.sync_details(tab, cx);
         cx.notify();
+    }
+
+    /// Folds or unfolds the merge at `position`; other rows never fold.
+    pub(crate) fn toggle_fold_at(
+        &mut self,
+        window: WindowId,
+        position: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let changed = match session.visible().get(position).copied() {
+            Some(index) if session.is_collapsed(index) => session.expand(index),
+            Some(index) => session.collapse(index),
+            None => false,
+        };
+        if changed {
+            self.keep_visible(tab, cx);
+        }
+    }
+
+    pub(crate) fn toggle_fold(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if session.pane != Pane::History {
+            return;
+        }
+        if session.toggle_fold() {
+            self.keep_visible(tab, cx);
+        }
+    }
+
+    pub(crate) fn fold_all(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if session.fold_all() {
+            self.keep_visible(tab, cx);
+        }
+    }
+
+    pub(crate) fn unfold_all(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if session.unfold_all() {
+            self.keep_visible(tab, cx);
+        }
+    }
+
+    /// After a fold: the selection stays on screen, details follow it.
+    fn keep_visible(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        if let Some(position) = self
+            .windows
+            .tab(tab)
+            .and_then(|tab| tab.session.selected_visible_position())
+        {
+            self.scroll_handle(tab)
+                .scroll_to_item(position, ScrollStrategy::Nearest);
+        }
+        self.sync_details(tab, cx);
+        cx.notify();
+    }
+
+    /// Limits the history to `scope` starting points (`None` is every ref)
+    /// and reloads. The scope is a reading filter: nothing is checked out.
+    pub(crate) fn set_scope(
+        &mut self,
+        window: WindowId,
+        scope: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if session.set_scope(scope) {
+            self.load(tab, cx);
+        }
+    }
+
+    pub(crate) fn toggle_first_parent(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if session.toggle_first_parent() {
+            self.load(tab, cx);
+        }
     }
 
     /// Reveals a branch tip inside the loaded snapshot. This only moves the
@@ -428,9 +627,16 @@ impl AppState {
             }
         }
         if let Some(index) = index {
+            // A tip on a folded side line is what the user asked to see, so
+            // the fold that hides it gives way.
+            if session.visible_position(index).is_none() {
+                session.unfold_all();
+            }
             session.select(Some(index));
-            self.scroll_handle(tab)
-                .scroll_to_item(index, ScrollStrategy::Center);
+            if let Some(position) = session.visible_position(index) {
+                self.scroll_handle(tab)
+                    .scroll_to_item(position, ScrollStrategy::Center);
+            }
         }
         self.sync_details(tab, cx);
         cx.notify();
@@ -454,9 +660,9 @@ impl AppState {
         if !session.move_selection(delta) {
             return;
         }
-        if let Some(index) = session.selected_index() {
+        if let Some(position) = session.selected_visible_position() {
             self.scroll_handle(tab)
-                .scroll_to_item(index, ScrollStrategy::Nearest);
+                .scroll_to_item(position, ScrollStrategy::Nearest);
         }
         self.sync_details(tab, cx);
         cx.notify();
@@ -531,5 +737,13 @@ impl AppState {
 
     fn session_mut(&mut self, tab: TabId) -> Option<&mut Session> {
         self.windows.tab_mut(tab).map(|tab| &mut tab.session)
+    }
+
+    /// Session of the window's active tab, for the sidebar's own state.
+    pub(crate) fn window_session_mut(&mut self, window: WindowId) -> Option<&mut Session> {
+        self.windows
+            .window_mut(window)
+            .and_then(|window| window.active_tab_mut())
+            .map(|tab| &mut tab.session)
     }
 }

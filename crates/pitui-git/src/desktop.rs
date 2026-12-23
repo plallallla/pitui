@@ -1,21 +1,25 @@
 //! Read-only Git boundary for the GPUI desktop client.
 //!
-//! Unlike the ECS executor in the crate root this is a plain call API: one
-//! [`snapshot`] gathers everything a frame needs and [`details`] lazily loads a
-//! single commit. Both only ever run read-only Git plumbing. [`discovery`]
+//! Unlike the ECS executor in the crate root this is a plain call API: [`refs`]
+//! and [`status`] read the sidebar and toolbar state, [`history`] walks one
+//! page of a chain anchored on fixed starting points, [`snapshot`] gathers all
+//! of them for a first load, [`scoped_snapshot`] does the same for a chain the
+//! caller chose the starting points of, and [`details`] lazily loads a single
+//! commit. All of them only ever run read-only Git plumbing. [`discovery`]
 //! resolves repository and worktree identity before anything is loaded.
 
 pub mod discovery;
 
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
 };
 
-use pitui_core::{Branch, CommitHash, GitPath, WorkingTreeChange};
+use pitui_core::{Branch, CommitHash, GitPath, Tag, WorkingTreeChange};
 
 use crate::{GitFailure, display_command, parser};
 
@@ -25,6 +29,10 @@ const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// stderr is only ever reported as a failure reason, so longer output is cut.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Starting points one history chain may name; a longer list is reported
+/// instead of handed to Git as a megabyte of input.
+pub const MAX_TIPS: usize = 20_000;
 
 /// Environment that would silently point Git at a repository other than the
 /// worktree the caller asked for.
@@ -38,6 +46,11 @@ const REPOSITORY_ENV: [&str; 6] = [
 ];
 
 const BRANCH_FORMAT: &str = "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(objectname:short)%00%(committerdate:iso8601-strict)%00%(subject)%00%(HEAD)";
+/// Ref, name, object id and short id, then five fields describing the commit
+/// the tag points at: peeled id, short peeled id, date, subject and whether
+/// the tag is annotated. A lightweight tag repeats its own id.
+const TAG_FORMAT: &str = "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(objectname:short)%00%(if)%(*objectname)%(then)%(*objectname)%00%(*objectname:short)%00%(*committerdate:iso8601-strict)%00%(*subject)%00annotated%(else)%(objectname)%00%(objectname:short)%00%(committerdate:iso8601-strict)%00%(subject)%00lightweight%(end)";
+
 const HISTORY_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%D";
 
 /// Fields per history record in [`HISTORY_FORMAT`], each one NUL-terminated.
@@ -52,10 +65,38 @@ pub struct Snapshot {
     /// Full object id of `HEAD`, `None` while the current branch is unborn.
     pub head: Option<CommitHash>,
     pub branches: Vec<Branch>,
+    pub tags: Vec<Tag>,
     /// Newest first, at most `limit` rows.
     pub history: Vec<HistoryRow>,
+    /// Object ids of the starting points [`history`] walked, as [`tips`] lists
+    /// them; later pages of the same chain pass the same list so their order
+    /// cannot shift, even when a ref moves in the meantime.
+    pub tips: Vec<String>,
     pub changes: Vec<WorkingTreeChange>,
     /// History was truncated to the requested `limit`.
+    pub has_more: bool,
+}
+
+/// The refs of a worktree as the sidebar lists them, plus the `HEAD` and stash
+/// ids the history chain starts from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Refs {
+    /// Short branch name, `None` while `HEAD` is detached.
+    pub branch: Option<String>,
+    /// Full object id of `HEAD`, `None` while the current branch is unborn.
+    pub head: Option<CommitHash>,
+    pub branches: Vec<Branch>,
+    pub tags: Vec<Tag>,
+    /// The stash tip, when at least one entry exists.
+    pub stash: Option<CommitHash>,
+}
+
+/// One page of a history chain.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryPage {
+    /// Newest first, at most `limit` rows.
+    pub rows: Vec<HistoryRow>,
+    /// The chain holds more rows after this page.
     pub has_more: bool,
 }
 
@@ -81,32 +122,256 @@ pub struct Details {
     pub paths: Vec<GitPath>,
 }
 
-/// Collects the complete read-only state of the worktree that contains `cwd`.
-pub fn snapshot(cwd: &Path, limit: usize) -> Result<Snapshot, GitFailure> {
+/// Collects the complete read-only state of the worktree that contains `cwd`,
+/// with its history walked from every branch, tag, the stash and `HEAD`.
+///
+/// `first_parent` lets that chain follow only the first parent of every commit,
+/// the same reading mode [`scoped_snapshot`] offers for a scoped chain: a merge
+/// no longer brings in the commits of the branch it closed, while a branch that
+/// still exists remains a starting point of its own. The flag also reaches the
+/// walk over every ref that [`history`] falls back to when there is no single
+/// starting point.
+pub fn snapshot(cwd: &Path, first_parent: bool, limit: usize) -> Result<Snapshot, GitFailure> {
     let root = worktree_root(cwd)?;
-    let branch = optional(&root, ["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-    let head = optional(&root, ["rev-parse", "--verify", "--quiet", "HEAD"])?
-        .map(|oid| full_oid("git rev-parse --verify HEAD", &oid))
+    let refs = refs(&root)?;
+    let changes = status(&root)?;
+    let starting_points = tips(&refs);
+    let page = history(&root, &starting_points, first_parent, 0, limit)?;
+
+    Ok(assemble(root, refs, changes, &starting_points, page))
+}
+
+/// Collects the same state as [`snapshot`] for the worktree that contains
+/// `cwd`, but walks the history only from the caller's `tips`, for example the
+/// name of the one branch being viewed. No tips means no history at all.
+pub fn scoped_snapshot(
+    cwd: &Path,
+    tips: &[String],
+    first_parent: bool,
+    limit: usize,
+) -> Result<Snapshot, GitFailure> {
+    validate_tips(tips)?;
+    let root = worktree_root(cwd)?;
+    let refs = refs(&root)?;
+    let changes = status(&root)?;
+    let page = if tips.is_empty() {
+        HistoryPage {
+            rows: Vec::new(),
+            has_more: false,
+        }
+    } else {
+        history(&root, tips, first_parent, 0, limit)?
+    };
+
+    Ok(assemble(root, refs, changes, tips, page))
+}
+
+fn assemble(
+    root: PathBuf,
+    refs: Refs,
+    changes: Vec<WorkingTreeChange>,
+    tips: &[String],
+    page: HistoryPage,
+) -> Snapshot {
+    Snapshot {
+        root,
+        branch: refs.branch,
+        head: refs.head,
+        branches: refs.branches,
+        tags: refs.tags,
+        history: page.rows,
+        tips: tips.to_vec(),
+        changes,
+        has_more: page.has_more,
+    }
+}
+
+/// Reads the refs of the worktree at `root` as the sidebar lists them.
+pub fn refs(root: &Path) -> Result<Refs, GitFailure> {
+    let branch = optional(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let head = optional(root, ["rev-parse", "--verify", "--quiet", "HEAD"])?
+        .map(|oid| full_oid("git rev-parse --verify --quiet HEAD", &oid))
         .transpose()?;
-    let refs = run(
-        &root,
+    let branches = run(
+        root,
         ["for-each-ref", BRANCH_FORMAT, "refs/heads", "refs/remotes"],
     )?;
-    let status = run(
-        &root,
-        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )?;
-    let (history, has_more) = history(&root, limit)?;
+    let tags = run(root, ["for-each-ref", TAG_FORMAT, "refs/tags"])?;
+    let stash = optional(root, ["rev-parse", "--verify", "--quiet", "refs/stash"])?
+        .map(|oid| full_oid("git rev-parse --verify --quiet refs/stash", &oid))
+        .transpose()?;
 
-    Ok(Snapshot {
-        root,
+    Ok(Refs {
         branch,
         head,
-        branches: parser::parse_branches(&refs.stdout),
-        history,
-        changes: parser::parse_worktree_changes(&status.stdout),
-        has_more,
+        branches: parser::parse_branches(&branches.stdout),
+        tags: parse_tags(&tags.stdout),
+        stash,
     })
+}
+
+/// Lists the working-tree changes of the worktree at `root`, untracked files
+/// included.
+pub fn status(root: &Path) -> Result<Vec<WorkingTreeChange>, GitFailure> {
+    // `--no-optional-locks` keeps Git from refreshing the index while reading
+    // it, so a refresh never writes to the repository it watches.
+    let output = run(
+        root,
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?;
+    Ok(parser::parse_worktree_changes(&output.stdout))
+}
+
+/// The starting points of the history chain of `refs`: the commit every branch
+/// and every tag points at, the stash tip and `HEAD`, each as a full object id
+/// and listed once. Ids rather than ref names, because a ref moves with the
+/// next commit while later pages of a chain must continue where its first page
+/// ended.
+pub fn tips(refs: &Refs) -> Vec<String> {
+    let mut seen = HashSet::new();
+    refs.branches
+        .iter()
+        .map(|branch| &branch.head.0)
+        .chain(refs.tags.iter().map(|tag| &tag.target.0))
+        .chain(refs.stash.iter().map(|stash| &stash.0))
+        .chain(refs.head.iter().map(|head| &head.0))
+        .filter(|oid| seen.insert(*oid))
+        .cloned()
+        .collect()
+}
+
+/// Walks one page of the history chain that starts at `tips`, newest first.
+///
+/// Each tip is a full ref name or a full object id; anything else, and a list
+/// longer than [`MAX_TIPS`], is rejected before Git runs so free text can never
+/// reach Git as a revision. No tips walks every ref instead, which keeps an
+/// empty repository loadable. Rows `skip..skip + limit` come back in Git's
+/// topological order, with one extra row requested to learn whether the chain
+/// continues.
+pub fn history(
+    root: &Path,
+    tips: &[String],
+    first_parent: bool,
+    skip: usize,
+    limit: usize,
+) -> Result<HistoryPage, GitFailure> {
+    validate_tips(tips)?;
+    let mut args = vec![OsString::from("log")];
+    let mut input = Vec::new();
+    if tips.is_empty() {
+        args.push(OsString::from("--all"));
+    } else {
+        args.push(OsString::from("--stdin"));
+        for tip in tips {
+            input.extend_from_slice(tip.as_bytes());
+            input.push(b'\n');
+        }
+    }
+    args.push(OsString::from("--topo-order"));
+    if first_parent {
+        args.push(OsString::from("--first-parent"));
+    }
+    args.push(OsString::from(format!("--skip={skip}")));
+    args.push(OsString::from(format!(
+        "--max-count={}",
+        limit.saturating_add(1)
+    )));
+    args.extend([
+        // Explicit values keep `log.decorate`, `notes.displayRef` and
+        // `log.showSignature` in the repository config from changing the output.
+        OsString::from("--decorate=short"),
+        OsString::from("--no-notes"),
+        OsString::from("--no-show-signature"),
+        OsString::from("--no-color"),
+        OsString::from("-z"),
+        OsString::from(HISTORY_FORMAT),
+    ]);
+
+    let shown = display_command(&args);
+    let output = run_git(root, args, &[0], &input)?;
+    let mut rows = parse_history(&shown, &output.stdout)?;
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    Ok(HistoryPage { rows, has_more })
+}
+
+/// Refuses a starting point list before any Git process is spawned.
+fn validate_tips(tips: &[String]) -> Result<(), GitFailure> {
+    if tips.len() > MAX_TIPS {
+        return Err(GitFailure::new(
+            "git log",
+            format!(
+                "A history chain may start from at most {MAX_TIPS} commits; no revision was run"
+            ),
+        ));
+    }
+    for tip in tips {
+        if !is_tip(tip) {
+            return Err(GitFailure::new(
+                "git log",
+                format!(
+                    "{tip:?} is neither a full ref name nor a full commit id; no revision was run"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A starting point is a full ref name or a complete object id and nothing
+/// else, so it can never be read as a revision option, a range or a path. The
+/// byte and sequence checks mirror what Git forbids in a ref name, so `refs/`
+/// alone cannot smuggle in `^`, `..` or an `@{n}` reflog suffix.
+fn is_tip(tip: &str) -> bool {
+    if !tip.starts_with("refs/") {
+        return is_full_oid(tip);
+    }
+    !tip.contains("..")
+        && !tip.contains("@{")
+        && !tip
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || b" ~^:?*[\\".contains(&byte))
+}
+
+/// Splits `for-each-ref` tag output into [`Tag`] rows in Git's ref name order.
+/// A line without all nine fields is skipped instead of shifting every later
+/// row onto the wrong fields.
+fn parse_tags(bytes: &[u8]) -> Vec<Tag> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|line| {
+            let fields = line.split('\0').collect::<Vec<_>>();
+            let [
+                full_ref,
+                name,
+                _,
+                _,
+                target,
+                short_target,
+                date,
+                subject,
+                kind,
+            ] = fields.as_slice()
+            else {
+                return None;
+            };
+            Some(Tag {
+                name: (*name).to_string(),
+                full_ref: (*full_ref).to_string(),
+                target: CommitHash((*target).to_string()),
+                short_target: (*short_target).to_string(),
+                date: (*date).to_string(),
+                subject: (*subject).to_string(),
+                is_annotated: *kind == "annotated",
+            })
+        })
+        .collect()
 }
 
 /// Loads the message and changed paths of a single commit inside `root`.
@@ -168,30 +433,6 @@ fn worktree_root(cwd: &Path) -> Result<PathBuf, GitFailure> {
     Ok(path_from_bytes(root))
 }
 
-/// `--all` covers `HEAD` too, so a detached checkout still sees its commits.
-fn history(root: &Path, limit: usize) -> Result<(Vec<HistoryRow>, bool), GitFailure> {
-    let args = [
-        OsString::from("log"),
-        OsString::from("--all"),
-        OsString::from("--topo-order"),
-        OsString::from(format!("--max-count={}", limit.saturating_add(1))),
-        // Explicit values keep `log.decorate`, `notes.displayRef` and
-        // `log.showSignature` in the repository config from changing the output.
-        OsString::from("--decorate=short"),
-        OsString::from("--no-notes"),
-        OsString::from("--no-show-signature"),
-        OsString::from("--no-color"),
-        OsString::from("-z"),
-        OsString::from(HISTORY_FORMAT),
-    ];
-    let shown = display_command(&args);
-    let output = run(root, args)?;
-    let mut rows = parse_history(&shown, &output.stdout)?;
-    let has_more = rows.len() > limit;
-    rows.truncate(limit);
-    Ok((rows, has_more))
-}
-
 /// Splits `-z` log output into fixed six-field records. NUL never occurs inside
 /// a field, so no byte of a subject can break a record, and any structural
 /// surprise is an error instead of a silently missing commit.
@@ -248,7 +489,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = run_git(root, args, &[0, 1])?;
+    let output = run_git(root, args, &[0, 1], &[])?;
     let value = line(&output.stdout);
     Ok((!value.is_empty()).then_some(value))
 }
@@ -264,13 +505,17 @@ fn changed_paths(bytes: &[u8]) -> Vec<GitPath> {
 /// Accepts only complete object ids, so an oid can never be read as a revision
 /// option, a range, or a path.
 fn full_oid(command: &str, value: &str) -> Result<CommitHash, GitFailure> {
-    if matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if is_full_oid(value) {
         return Ok(CommitHash(value.to_string()));
     }
     Err(GitFailure::new(
         command,
         format!("Expected a full 40 or 64 digit commit id, got {value:?}"),
     ))
+}
+
+fn is_full_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn strip_newline(bytes: &[u8]) -> &[u8] {
@@ -301,13 +546,19 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git(cwd, args, &[0])
+    run_git(cwd, args, &[0], &[])
 }
 
 /// Same boundary as the crate-level `run_git`, but isolated from a caller's Git
 /// environment, hardened against repository hooks, never spawning a console
-/// window, and bounded in memory regardless of what Git prints.
-fn run_git<I, S>(cwd: &Path, args: I, expected_exit_codes: &[i32]) -> Result<Output, GitFailure>
+/// window, and bounded in memory regardless of what Git prints. `input` is
+/// written to Git's stdin; `args` alone is what a failure reports.
+fn run_git<I, S>(
+    cwd: &Path,
+    args: I,
+    expected_exit_codes: &[i32],
+    input: &[u8],
+) -> Result<Output, GitFailure>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -327,7 +578,11 @@ where
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(Stdio::null())
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for name in REPOSITORY_ENV {
@@ -341,10 +596,20 @@ where
         .map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
-    // Both pipes are drained concurrently so Git never blocks on a full pipe
-    // while this thread waits on the other one; the child is always reaped.
+    let stdin = child.stdin.take();
+    // All pipes are served concurrently so Git never blocks on a full pipe
+    // while this thread waits on another one: a long tip list is written at
+    // the same time as stdout is drained. The child is always reaped.
     let read = thread::scope(|scope| {
         let stderr_task = scope.spawn(move || read_capped(&mut stderr, MAX_STDERR_BYTES));
+        if let Some(mut stdin) = stdin {
+            scope.spawn(move || {
+                // A failed write only means Git stopped reading, which its
+                // exit status reports; dropping the handle closes the pipe so
+                // Git sees EOF.
+                let _ = stdin.write_all(input);
+            });
+        }
         let stdout_read = read_capped(&mut stdout, MAX_OUTPUT_BYTES);
         let stderr_read = stderr_task
             .join()

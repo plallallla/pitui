@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use pitui_core::CommitHash;
 use pitui_git::GitFailure;
-use pitui_git::desktop::{Details, Snapshot, discovery::Repository};
+use pitui_git::desktop::{Details, HistoryPage, Snapshot, discovery::Repository};
+
+use crate::state::{LoadRequest, PageRequest};
 
 /// Resolves the repository and worktree identity of `cwd`; see
 /// [`pitui_git::desktop::discovery::discover`].
@@ -16,8 +18,31 @@ pub async fn discover(cwd: PathBuf) -> Result<Repository, GitFailure> {
     pitui_git::desktop::discovery::discover(&cwd)
 }
 
-pub async fn load_snapshot(target: PathBuf, limit: usize) -> Result<Snapshot, GitFailure> {
-    pitui_git::desktop::snapshot(&target, limit)
+/// Loads the snapshot a refresh or a repository switch asked for. A scope
+/// limits the history to the given starting points; without one every ref is
+/// walked.
+pub async fn load(request: LoadRequest) -> Result<Snapshot, GitFailure> {
+    match &request.scope {
+        Some(tips) => pitui_git::desktop::scoped_snapshot(
+            &request.target,
+            tips,
+            request.first_parent,
+            request.limit,
+        ),
+        None => pitui_git::desktop::snapshot(&request.target, request.first_parent, request.limit),
+    }
+}
+
+/// Loads the next page of the history chain on screen; see
+/// [`pitui_git::desktop::history`].
+pub async fn load_page(root: PathBuf, request: PageRequest) -> Result<HistoryPage, GitFailure> {
+    pitui_git::desktop::history(
+        &root,
+        &request.tips,
+        request.first_parent,
+        request.skip,
+        request.limit,
+    )
 }
 
 pub async fn load_details(root: PathBuf, oid: CommitHash) -> Result<Details, GitFailure> {

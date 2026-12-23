@@ -15,7 +15,11 @@ actions!(
         Refresh,
         Quit,
         SelectPrev,
-        SelectNext
+        SelectNext,
+        FoldMerge,
+        UnfoldMerge,
+        FoldAll,
+        UnfoldAll
     ]
 );
 
@@ -46,6 +50,10 @@ pub fn install(cx: &mut App) {
         "ctrl-r",
         "ctrl-q",
     );
+    #[cfg(target_os = "macos")]
+    let (fold_all, unfold_all) = ("cmd-shift-left", "cmd-shift-right");
+    #[cfg(not(target_os = "macos"))]
+    let (fold_all, unfold_all) = ("ctrl-shift-left", "ctrl-shift-right");
 
     cx.bind_keys([
         KeyBinding::new(open, OpenRepository, None),
@@ -59,5 +67,9 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(quit, Quit, None),
         KeyBinding::new("up", SelectPrev, None),
         KeyBinding::new("down", SelectNext, None),
+        KeyBinding::new("left", FoldMerge, None),
+        KeyBinding::new("right", UnfoldMerge, None),
+        KeyBinding::new(fold_all, FoldAll, None),
+        KeyBinding::new(unfold_all, UnfoldAll, None),
     ]);
 }

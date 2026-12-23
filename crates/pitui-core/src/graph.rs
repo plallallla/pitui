@@ -11,6 +11,13 @@
 //! A parent that never arrives (shallow clone, replaced commit, or one already
 //! drawn further up) simply keeps its slot open, so it is never drawn as a
 //! root; it stays visible in the frontier.
+//!
+//! Folding a merge is a separate question from lane layout: [`visible_rows`]
+//! picks the rows that stay on screen, and a fold only ever removes the side
+//! lines its merge is responsible for — never a commit that another visible
+//! path, or a ref, still reaches.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::CommitHash;
 
@@ -196,6 +203,72 @@ pub fn layout<'a>(
     rows: impl IntoIterator<Item = (&'a CommitHash, &'a [CommitHash])>,
 ) -> Vec<GraphRow> {
     Frontier::new().extend(rows)
+}
+
+/// History rows that stay on screen once the merges in `collapsed` are folded.
+/// `rows` is the loaded history in topo order (children first), `tips` the
+/// commits a ref points at. Returns indices into `rows`, ascending.
+pub fn visible_rows<'a, I>(
+    rows: I,
+    tips: &[CommitHash],
+    collapsed: &HashSet<CommitHash>,
+) -> Vec<usize>
+where
+    I: IntoIterator<Item = (&'a CommitHash, &'a [CommitHash])>,
+{
+    let rows: Vec<(&CommitHash, &[CommitHash])> = rows.into_iter().collect();
+    let index: HashMap<&CommitHash, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(position, (oid, _))| (*oid, position))
+        .collect();
+
+    // A folded merge keeps its first parent and loses the rest. A parent that
+    // is not in `index` lies beyond the loaded page: its edge leads nowhere,
+    // so folding it cannot hide anything.
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    let mut is_parent = vec![false; rows.len()];
+    for (position, &(oid, parents)) in rows.iter().enumerate() {
+        let folded = collapsed.contains(oid);
+        for (side, parent) in parents.iter().enumerate() {
+            let Some(&to) = index.get(parent) else {
+                continue;
+            };
+            // A dropped edge still counts as a reference: a folded side commit
+            // is not a chain tip and must not restart the walk.
+            is_parent[to] = true;
+            if side == 0 || !folded {
+                edges[position].push(to);
+            }
+        }
+    }
+
+    let mut visible = vec![false; rows.len()];
+    let mut pending: Vec<usize> = (0..rows.len())
+        .filter(|&position| !is_parent[position])
+        .collect();
+    for tip in tips {
+        // A ref keeps its commit on screen even when every path to it runs
+        // through a folded side.
+        if let Some(&position) = index.get(tip) {
+            pending.push(position);
+        }
+    }
+    while let Some(position) = pending.pop() {
+        if !visible[position] {
+            visible[position] = true;
+            pending.extend_from_slice(&edges[position]);
+        }
+    }
+
+    (0..rows.len())
+        .filter(|&position| visible[position])
+        .collect()
+}
+
+/// Position of history row `index` among the visible rows, `None` when folded away.
+pub fn visible_position(visible: &[usize], index: usize) -> Option<usize> {
+    visible.binary_search(&index).ok()
 }
 
 fn slot_awaiting(slots: &[Option<Track>], oid: &CommitHash) -> Option<usize> {
@@ -496,5 +569,188 @@ mod tests {
         let mut frontier = Frontier::new();
         assert!(frontier.extend([]).is_empty());
         assert_eq!(frontier.lane_count(), 0);
+    }
+
+    fn folded(names: &[&str]) -> HashSet<CommitHash> {
+        names.iter().map(|name| oid(name)).collect()
+    }
+
+    /// Names of the rows a visibility check kept, in row order.
+    fn names<'a>(rows: &'a [(CommitHash, Vec<CommitHash>)], visible: &[usize]) -> Vec<&'a str> {
+        visible
+            .iter()
+            .map(|&index| rows[index].0.0.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn folding_a_diamond_hides_the_side_line_and_keeps_the_fork_point() {
+        let rows = vec![
+            row("m", &["b", "c"]),
+            row("b", &["base"]),
+            row("c", &["base"]),
+            row("base", &[]),
+        ];
+        let tips = [oid("m")];
+
+        assert_eq!(
+            names(&rows, &visible_rows(refs(&rows), &tips, &folded(&[]))),
+            vec!["m", "b", "c", "base"]
+        );
+        // Only `c` is a side line of `m`; the first parent carries the main
+        // line, so the walk still reaches the fork point.
+        assert_eq!(
+            names(&rows, &visible_rows(refs(&rows), &tips, &folded(&["m"]))),
+            vec!["m", "b", "base"]
+        );
+    }
+
+    #[test]
+    fn a_side_commit_another_merge_reaches_survives_one_fold_but_not_both() {
+        let rows = vec![
+            row("m1", &["a", "s"]),
+            row("m2", &["z", "s"]),
+            row("a", &["r"]),
+            row("s", &["r"]),
+            row("z", &["r"]),
+            row("r", &[]),
+        ];
+
+        assert_eq!(
+            names(&rows, &visible_rows(refs(&rows), &[], &folded(&["m1"]))),
+            vec!["m1", "m2", "a", "s", "z", "r"],
+            "`m2` still reaches `s`, so folding `m1` cannot hide it"
+        );
+        assert_eq!(
+            names(
+                &rows,
+                &visible_rows(refs(&rows), &[], &folded(&["m1", "m2"]))
+            ),
+            vec!["m1", "m2", "a", "z", "r"]
+        );
+    }
+
+    #[test]
+    fn a_ref_keeps_a_folded_side_commit_and_its_ancestors_visible() {
+        let rows = vec![
+            row("m", &["a", "s"]),
+            row("a", &["base"]),
+            row("s", &["x"]),
+            row("x", &["base"]),
+            row("base", &[]),
+        ];
+
+        assert_eq!(
+            names(
+                &rows,
+                &visible_rows(refs(&rows), &[oid("m")], &folded(&["m"]))
+            ),
+            vec!["m", "a", "base"]
+        );
+        assert_eq!(
+            names(
+                &rows,
+                &visible_rows(refs(&rows), &[oid("m"), oid("x")], &folded(&["m"]))
+            ),
+            vec!["m", "a", "x", "base"],
+            "the ref on `x` restarts the walk below the fold"
+        );
+    }
+
+    #[test]
+    fn folding_the_outer_merge_hides_the_inner_merge_and_its_side() {
+        let rows = vec![
+            row("outer", &["m", "inner"]),
+            row("inner", &["b", "s"]),
+            row("b", &["m"]),
+            row("s", &["m"]),
+            row("m", &["base"]),
+            row("base", &[]),
+        ];
+
+        assert_eq!(
+            names(&rows, &visible_rows(refs(&rows), &[], &folded(&["outer"]))),
+            vec!["outer", "m", "base"]
+        );
+        assert_eq!(
+            names(&rows, &visible_rows(refs(&rows), &[], &folded(&["inner"]))),
+            vec!["outer", "inner", "b", "m", "base"],
+            "the inner fold hides its side only; `outer` still shows `inner`"
+        );
+    }
+
+    #[test]
+    fn an_orphan_root_stays_visible_next_to_a_fold() {
+        let rows = vec![
+            row("m", &["a", "s"]),
+            row("a", &[]),
+            row("s", &[]),
+            row("orphan", &[]),
+        ];
+
+        assert_eq!(
+            names(&rows, &visible_rows(refs(&rows), &[], &folded(&["m"]))),
+            vec!["m", "a", "orphan"]
+        );
+    }
+
+    #[test]
+    fn a_side_parent_beyond_the_page_hides_nothing_extra() {
+        let rows = vec![row("m", &["a", "beyond"]), row("a", &[])];
+
+        assert_eq!(
+            names(&rows, &visible_rows(refs(&rows), &[], &folded(&["m"]))),
+            vec!["m", "a"]
+        );
+    }
+
+    #[test]
+    fn first_parent_rows_never_change_under_folding() {
+        let rows = vec![row("c", &["b"]), row("b", &["a"]), row("a", &[])];
+        let visible = visible_rows(refs(&rows), &[oid("c")], &folded(&["c", "b"]));
+
+        assert_eq!(names(&rows, &visible), vec!["c", "b", "a"]);
+    }
+
+    #[test]
+    fn a_folded_oid_that_is_no_loaded_merge_is_ignored() {
+        let rows = vec![row("m", &["a", "s"]), row("a", &[]), row("s", &[])];
+        let visible = visible_rows(refs(&rows), &[], &folded(&["missing", "a"]));
+
+        assert_eq!(names(&rows, &visible), vec!["m", "a", "s"]);
+        assert!(visible_rows([], &[], &folded(&["m"])).is_empty());
+    }
+
+    #[test]
+    fn visible_position_maps_visible_rows_and_reports_folded_ones() {
+        let visible = [0, 1, 3, 4];
+
+        assert_eq!(visible_position(&visible, 0), Some(0));
+        assert_eq!(visible_position(&visible, 3), Some(2));
+        assert_eq!(visible_position(&visible, 4), Some(3));
+        assert_eq!(visible_position(&visible, 2), None);
+        assert_eq!(visible_position(&visible, 9), None);
+        assert_eq!(visible_position(&[], 0), None);
+    }
+
+    #[test]
+    fn visible_rows_follow_the_input_order() {
+        let rows = vec![
+            row("m1", &["a", "s1"]),
+            row("s1", &[]),
+            row("a", &[]),
+            row("m2", &["b", "s2"]),
+            row("s2", &[]),
+            row("b", &[]),
+        ];
+        let visible = visible_rows(refs(&rows), &[], &folded(&["m1", "m2"]));
+
+        assert_eq!(visible, vec![0, 2, 3, 5]);
+        assert_eq!(names(&rows, &visible), vec!["m1", "a", "m2", "b"]);
+        assert_eq!(
+            visible_rows(refs(&rows), &[], &folded(&[])),
+            (0..rows.len()).collect::<Vec<_>>(),
+            "an empty fold keeps every row"
+        );
     }
 }
