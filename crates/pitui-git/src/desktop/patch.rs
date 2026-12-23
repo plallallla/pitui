@@ -4,13 +4,15 @@
 //! shell, no external diff and no textconv however the repository is
 //! configured, and never more than [`MAX_PATCH_BYTES`] of output. [`file_sizes`]
 //! reads how large the file is on each end, which the view can show without
-//! loading the patch at all.
+//! loading the patch at all. For a path that is not in the index, which Git's
+//! diff never lists at all, [`untracked_patch`] synthesizes the same shape from
+//! the working tree.
 
 use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read},
-    path::Path,
+    path::{Component, Path},
     process::Stdio,
     thread,
 };
@@ -86,6 +88,20 @@ pub const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
 /// `u32::MAX` overflows Git's hunk arithmetic and prints a broken header.
 const WHOLE_FILE_CONTEXT: usize = 1_000_000;
 
+/// The mode Git reports for a working-tree file that is not executable.
+const REGULAR_FILE_MODE: u32 = 0o100644;
+/// The mode Git reports for a working-tree file with an executable bit.
+const EXECUTABLE_FILE_MODE: u32 = 0o100755;
+/// The mode Git reports for a symlink, whose blob holds the path it names.
+const SYMLINK_MODE: u32 = 0o120000;
+
+/// `\ No newline at end of file`, printed after a last line the file does not
+/// end with a newline.
+const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
+
+/// Git calls content binary when a NUL byte occurs among its first 8000 bytes.
+const BINARY_PROBE_BYTES: usize = 8000;
+
 /// The patch of `path` from `base` to `target` inside `root`, cut at
 /// [`MAX_PATCH_BYTES`]. The ends are the ones [`compare`] accepts; the index and
 /// the working tree are read by Git exactly as it reads them for a comparison,
@@ -145,6 +161,221 @@ pub fn file_sizes(
     path: &GitPath,
 ) -> Result<(Option<u64>, Option<u64>), GitFailure> {
     sizes(root, base, target, path, None)
+}
+
+/// The patch of an untracked file, cut at [`MAX_PATCH_BYTES`].
+///
+/// The counterpart of [`patch`] for a path Git's diff prints nothing about
+/// because the index does not hold it yet.
+pub fn untracked(root: &Path, path: &GitPath) -> Result<PatchText, GitFailure> {
+    untracked_patch(root, path, MAX_PATCH_BYTES)
+}
+
+/// The patch of an untracked file with a byte limit of its own: the whole file
+/// as an addition, read from the working tree because Git's diff never lists a
+/// path that is not in the index. Cut at `limit` bytes on a line boundary like
+/// [`patch_with_limit`], with the hunk header still naming the number of lines
+/// actually emitted; binary by Git's rule (a NUL byte among the first 8000
+/// bytes), a symlink (Unix) is a 120000 mode whose content is the path it
+/// names, and an executable keeps mode 100755. An empty file is a patch without
+/// hunks, as Git prints it.
+pub fn untracked_patch(root: &Path, path: &GitPath, limit: usize) -> Result<PatchText, GitFailure> {
+    let shown = format!("read {}", path);
+    refuse_outside_worktree(&shown, path)?;
+    let file = root.join(path.to_os_string());
+    let metadata = fs::symlink_metadata(&file)
+        .map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
+    let (bytes, cut, mode, size) = if metadata.file_type().is_symlink() {
+        let target = fs::read_link(&file)
+            .map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
+        (
+            link_bytes(&target),
+            false,
+            SYMLINK_MODE,
+            target.as_os_str().len() as u64,
+        )
+    } else if metadata.is_file() {
+        // Reading stops once the patch can hold no more of the file, so a
+        // working tree of any size costs neither the memory nor the time a
+        // full read would.
+        let mut opened = fs::File::open(&file)
+            .map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
+        let (bytes, cut) = read_up_to(&mut opened, read_cap(path, limit))
+            .map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
+        (bytes, cut, worktree_mode(&metadata), metadata.len())
+    } else {
+        return Err(GitFailure::new(
+            shown,
+            format!("{path} is not a file whose patch can be shown"),
+        ));
+    };
+
+    let binary = bytes[..bytes.len().min(BINARY_PROBE_BYTES)].contains(&0);
+    let name = path.as_str();
+    let head =
+        format!("diff --git a/{name} b/{name}\nnew file mode {mode:o}\nindex 0000000..0000000");
+    let (text, truncated) = if binary {
+        fit_lines(
+            &[head, format!("Binary files /dev/null and b/{name} differ")],
+            limit,
+        )
+    } else if bytes.is_empty() {
+        // An empty file is a patch without hunks, so Git prints no `---`/`+++`
+        // pair for it either.
+        fit_lines(&[head], limit)
+    } else {
+        let header = [head, String::from("--- /dev/null"), format!("+++ b/{name}")];
+        addition_patch(&header, &bytes, cut, limit)
+    };
+
+    Ok(PatchText {
+        text: lossy(&text),
+        binary,
+        truncated,
+        old_size: None,
+        new_size: Some(size),
+    })
+}
+
+/// Refuses a path that would read outside the worktree root: a `..` component
+/// climbs out of it and an absolute path replaces it outright. The paths of a
+/// comparison need no such check because Git resolves them inside the
+/// repository, but this patch reads the file system directly.
+fn refuse_outside_worktree(shown: &str, path: &GitPath) -> Result<(), GitFailure> {
+    let inside = Path::new(&path.to_os_string())
+        .components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    if inside {
+        return Ok(());
+    }
+    Err(GitFailure::new(
+        shown,
+        format!("{path} does not name a file inside the worktree"),
+    ))
+}
+
+/// The mode Git reports for a working-tree file: an executable keeps 100755.
+#[cfg(unix)]
+fn worktree_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.permissions().mode() & 0o111 == 0 {
+        REGULAR_FILE_MODE
+    } else {
+        EXECUTABLE_FILE_MODE
+    }
+}
+
+#[cfg(not(unix))]
+fn worktree_mode(_metadata: &fs::Metadata) -> u32 {
+    REGULAR_FILE_MODE
+}
+
+/// The raw bytes of the path a symlink names, which is what Git stores as the
+/// content of a symlink blob.
+#[cfg(unix)]
+fn link_bytes(target: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    target.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn link_bytes(target: &Path) -> Vec<u8> {
+    target.to_string_lossy().into_owned().into_bytes()
+}
+
+/// Bytes of the working-tree file the patch can ever need: the header is at
+/// worst two paths and fixed lines wide, the hunk header and the end-of-file
+/// marker are bounded too, and binary detection wants the first 8000 bytes.
+fn read_cap(path: &GitPath, limit: usize) -> usize {
+    limit
+        .saturating_add(2 * path.as_bytes().len())
+        .saturating_add(256)
+        .max(BINARY_PROBE_BYTES + 1)
+}
+
+/// The patch of a non-empty text file: the header lines plus one hunk that adds
+/// the whole `bytes` of the file, cut at `limit` bytes on a line boundary with
+/// the hunk header still naming the number of lines actually emitted. `cut`
+/// says the bytes came from a longer file, so the last one may be incomplete
+/// and the file may hold more lines.
+fn addition_patch(header: &[String], bytes: &[u8], cut: bool, limit: usize) -> (Vec<u8>, bool) {
+    let mut segments: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    // A trailing newline leaves an empty segment behind, and a read that
+    // stopped inside the file leaves a line it may have cut in half; neither is
+    // a line of the file. The marker is only honest about a file this read has
+    // seen to the end of.
+    let ends_with_newline = !cut && bytes.ends_with(b"\n");
+    if ends_with_newline || cut {
+        segments.pop();
+    }
+    let count = segments.len();
+    // Bytes of the first `lines` body lines, the `+` and the newline included.
+    let mut cumulative = Vec::with_capacity(count + 1);
+    cumulative.push(0);
+    let mut total = 0;
+    for segment in &segments {
+        total += segment.len() + 2;
+        cumulative.push(total);
+    }
+    let header_cost: usize = header.iter().map(|line| line.len() + 1).sum();
+    // The most lines that fit behind the header, the hunk header and, when the
+    // file itself ends without a newline, the marker that says so.
+    let emitted = (0..=count).rev().find(|lines| {
+        let mut cost = header_cost + hunk_header(*lines).len() + 1 + cumulative[*lines];
+        if *lines == count && !ends_with_newline {
+            cost += NO_NEWLINE_MARKER.len() + 1;
+        }
+        cost <= limit
+    });
+    let Some(emitted) = emitted else {
+        // Not even the hunk header fits behind the header; the header alone is
+        // cut at a line boundary.
+        return (fit_lines(header, limit).0, true);
+    };
+    if emitted == 0 {
+        // The header fits, but not one line of content behind it.
+        return (fit_lines(header, limit).0, true);
+    }
+    let mut lines: Vec<Vec<u8>> = header.iter().map(|line| line.as_bytes().to_vec()).collect();
+    lines.push(hunk_header(emitted).into_bytes());
+    for segment in &segments[..emitted] {
+        let mut line = Vec::with_capacity(segment.len() + 1);
+        line.push(b'+');
+        line.extend_from_slice(segment);
+        lines.push(line);
+    }
+    if emitted == count && !ends_with_newline {
+        lines.push(NO_NEWLINE_MARKER.as_bytes().to_vec());
+    }
+    // The cost of every prefix of these lines is within the limit, so only the
+    // file holding more lines than this can leave the patch truncated.
+    let (text, dropped) = fit_lines(&lines, limit);
+    (text, dropped || emitted < count || cut)
+}
+
+/// The hunk header of an addition from an empty side, with the count Git only
+/// prints when it is not one: `@@ -0,0 +1 @@`.
+fn hunk_header(lines: usize) -> String {
+    if lines == 1 {
+        String::from("@@ -0,0 +1 @@")
+    } else {
+        format!("@@ -0,0 +1,{lines} @@")
+    }
+}
+
+/// Joins `lines` with newlines and a trailing newline, keeping only the whole
+/// lines that fit in `limit` bytes, and reports whether any were dropped.
+fn fit_lines<B: AsRef<[u8]>>(lines: &[B], limit: usize) -> (Vec<u8>, bool) {
+    let mut text = Vec::new();
+    for line in lines {
+        let line = line.as_ref();
+        if text.len() + line.len() + 1 > limit {
+            return (text, true);
+        }
+        text.extend_from_slice(line);
+        text.push(b'\n');
+    }
+    (text, false)
 }
 
 /// [`file_sizes`] with the old name of a rename the caller already resolved, so

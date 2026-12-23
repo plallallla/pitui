@@ -14,9 +14,13 @@ use pitui_core::CommitHash;
 use pitui_git::GitFailure;
 use pitui_git::desktop::{DiffEnd, HistoryPage, Snapshot, discovery::Repository};
 
+use crate::diff_state::{DiffOptions, DiffTarget, PatchRequest};
+use crate::diff_view::DiffScrolls;
+use crate::file_tree::{FileSort, FileView};
 use crate::git_io;
-use crate::state::{self, Copied, Outcome, PageRequest, Pane, Session};
+use crate::state::{self, Copied, DetailsPage, FindEdit, Outcome, PageRequest, Pane, Session};
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
+use crate::text_input::Key;
 use crate::watcher::{POLL, WorktreeWatcher};
 
 pub struct AppState {
@@ -24,6 +28,8 @@ pub struct AppState {
     /// One scroll handle per tab, so a tab keeps its scroll offset while it is
     /// hidden behind another tab.
     scroll: HashMap<TabId, UniformListScrollHandle>,
+    /// The same for the patch column of each tab.
+    diff_scrolls: HashMap<TabId, DiffScrolls>,
     /// Native window behind every window of [`Self::windows`].
     native: HashMap<WindowId, NativeWindowId>,
     /// The folder that could not be opened last, shown in the window that asked.
@@ -45,6 +51,7 @@ impl AppState {
         Self {
             windows: OpenWindows::empty(),
             scroll: HashMap::new(),
+            diff_scrolls: HashMap::new(),
             native: HashMap::new(),
             open_failure: None,
             watchers: HashMap::new(),
@@ -67,6 +74,7 @@ impl AppState {
         if let Some(strip) = self.windows.window(window) {
             for tab in strip.tabs() {
                 self.scroll.remove(&tab.id);
+                self.diff_scrolls.remove(&tab.id);
                 self.watchers.remove(&tab.id);
             }
         }
@@ -97,6 +105,12 @@ impl AppState {
 
     pub(crate) fn scroll_handle(&self, tab: TabId) -> UniformListScrollHandle {
         self.scroll.get(&tab).cloned().unwrap_or_default()
+    }
+
+    /// Scroll handles of the tab's patch column; the handles are shared with
+    /// the view, so the offset lives as long as the tab.
+    pub(crate) fn diff_scrolls(&self, tab: TabId) -> DiffScrolls {
+        self.diff_scrolls.get(&tab).cloned().unwrap_or_default()
     }
 
     pub(crate) fn open_failure(&self, window: WindowId) -> Option<&str> {
@@ -189,6 +203,7 @@ impl AppState {
             return;
         };
         self.scroll.insert(tab, UniformListScrollHandle::new());
+        self.diff_scrolls.insert(tab, DiffScrolls::default());
         self.load(tab, cx);
         self.watch(tab, cx);
         if let Some(landed) = self.windows.find(tab).filter(|landed| *landed != window) {
@@ -316,6 +331,7 @@ impl AppState {
             self.windows.focus(window);
             self.sync_details(tab, cx);
             self.sync_comparison(tab, cx);
+            self.sync_patch(tab, cx);
             cx.notify();
         }
     }
@@ -323,6 +339,7 @@ impl AppState {
     pub(crate) fn close_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
         if self.windows.close(tab).is_some() {
             self.scroll.remove(&tab);
+            self.diff_scrolls.remove(&tab);
             self.watchers.remove(&tab);
             cx.notify();
         }
@@ -334,6 +351,7 @@ impl AppState {
             return;
         };
         self.scroll.insert(tab, UniformListScrollHandle::new());
+        self.diff_scrolls.insert(tab, DiffScrolls::default());
         self.load(tab, cx);
         self.watch(tab, cx);
         cx.notify();
@@ -349,6 +367,7 @@ impl AppState {
         };
         self.sync_details(tab, cx);
         self.sync_comparison(tab, cx);
+        self.sync_patch(tab, cx);
         cx.notify();
     }
 
@@ -449,6 +468,7 @@ impl AppState {
                 }
                 self.sync_details(tab, cx);
                 self.sync_comparison(tab, cx);
+                self.sync_patch(tab, cx);
                 cx.notify();
             }
             Outcome::Failed => {
@@ -456,6 +476,7 @@ impl AppState {
                 // the requests it interrupted are gone, so ask again.
                 self.sync_details(tab, cx);
                 self.sync_comparison(tab, cx);
+                self.sync_patch(tab, cx);
                 cx.notify();
             }
         }
@@ -470,6 +491,7 @@ impl AppState {
         };
         if session.pane != pane {
             session.show_pane(pane);
+            self.sync_patch(tab, cx);
             cx.notify();
         }
     }
@@ -929,8 +951,9 @@ impl AppState {
         cx.notify();
     }
 
-    /// Escape clears the comparison first, then a held preview, then the
-    /// notice, so one key steps back through whatever is on top.
+    /// Escape closes the find field first, then clears the comparison, then a
+    /// held preview, then the notice, so one key steps back through whatever
+    /// is on top.
     pub(crate) fn escape(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
             return;
@@ -938,7 +961,8 @@ impl AppState {
         let Some(session) = self.session_mut(tab) else {
             return;
         };
-        if session.clear_compare() || session.set_previewing(false) {
+        if session.set_find_open(false) || session.clear_compare() || session.set_previewing(false)
+        {
             cx.notify();
         } else if session.notice().is_some() {
             session.set_notice(None);
@@ -965,6 +989,7 @@ impl AppState {
             let outcome = task.await;
             _ = this.update(cx, |app, cx| {
                 if app.windows.apply_comparison(tab, &request, outcome) {
+                    app.sync_patch(tab, cx);
                     cx.notify();
                 }
             });
@@ -1015,11 +1040,309 @@ impl AppState {
             let outcome = task.await;
             _ = this.update(cx, |app, cx| {
                 if app.windows.apply_details(tab, &request, outcome) {
+                    app.sync_patch(tab, cx);
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// Requests the patch of the selected file unless it is already on screen
+    /// or already in flight for it.
+    fn sync_patch(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(request) = session.begin_patch() else {
+            return;
+        };
+        self.run_patch(tab, request, cx);
+    }
+
+    /// Runs one patch request; a late answer is dropped by the session.
+    fn run_patch(&mut self, tab: TabId, request: PatchRequest, cx: &mut Context<Self>) {
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::patch(root, request.clone()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                let Some(session) = app.session_mut(tab) else {
+                    return;
+                };
+                if session.apply_patch(&request, outcome) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Folds or unfolds every directory of the file column; the selection
+    /// stays on its file if that is still shown.
+    pub(crate) fn fold_file_column(
+        &mut self,
+        window: WindowId,
+        unfold: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let changed = if unfold {
+            session.files_mut().expand_all()
+        } else {
+            session.files_mut().collapse_all()
+        };
+        let selection = session.sync_file_selection(false);
+        if changed || selection {
+            cx.notify();
+        }
+    }
+
+    /// Folds or unfolds the directory at `row`; file rows are selected instead.
+    pub(crate) fn toggle_file_row(&mut self, window: WindowId, row: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let clicked = session.files().file_at(row).is_some();
+        let changed = if clicked {
+            session.select_file_row(Some(row))
+        } else {
+            let toggled = session.files_mut().toggle(row);
+            let selection = session.sync_file_selection(true);
+            toggled || selection
+        };
+        if changed {
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Moves the selection of the file column by file rows.
+    pub(crate) fn move_file_selection(
+        &mut self,
+        window: WindowId,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.move_file_selection(delta));
+        if changed {
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Steps the arrangement of the file column: tree → list → combined.
+    pub(crate) fn cycle_file_view(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self.session_mut(tab).is_some_and(|session| {
+            let next = match session.files().view() {
+                FileView::Tree => FileView::List,
+                FileView::List => FileView::Combined,
+                FileView::Combined => FileView::Tree,
+            };
+            let changed = session.files_mut().set_view(next);
+            let selection = session.sync_file_selection(true);
+            changed || selection
+        });
+        if changed {
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Switches the file column between path and status order.
+    pub(crate) fn toggle_file_sort(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self.session_mut(tab).is_some_and(|session| {
+            let next = match session.files().sort() {
+                FileSort::Path => FileSort::Status,
+                FileSort::Status => FileSort::Path,
+            };
+            let changed = session.files_mut().set_sort(next);
+            let selection = session.sync_file_selection(true);
+            changed || selection
+        });
+        if changed {
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Switches the details pane between the commit page and its files.
+    pub(crate) fn show_details_page(
+        &mut self,
+        window: WindowId,
+        page: DetailsPage,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.show_details_page(page));
+        if changed {
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// New options for the patch; Git is asked again when they change what it
+    /// would print.
+    pub(crate) fn set_diff_options(
+        &mut self,
+        window: WindowId,
+        options: DiffOptions,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let request = session.set_diff_options(options);
+        if let Some(request) = request {
+            self.run_patch(tab, request, cx);
+        }
+        cx.notify();
+    }
+
+    /// Column budget for wrapping, measured by the view; the rows follow it.
+    pub(crate) fn set_diff_wrap_width(
+        &mut self,
+        window: WindowId,
+        columns: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_diff_wrap_width(columns));
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Where the patch column of `tab` was scrolled to for the file it drew
+    /// last; the view keeps the offset and tells the session before the file
+    /// or the tab moves.
+    pub(crate) fn remember_diff_scroll(&mut self, tab: TabId, target: &DiffTarget, row: usize) {
+        if let Some(session) = self.session_mut(tab) {
+            session.remember_diff_scroll_for(target, row);
+        }
+    }
+
+    /// Scrolls the patch to its next or previous hunk, counting from the first
+    /// row on screen.
+    pub(crate) fn jump_hunk(&mut self, window: WindowId, forward: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let from = self.diff_scrolls(tab).scroll_row();
+        let Some(row) = self
+            .session_mut(tab)
+            .and_then(|session| session.jump_hunk(from, forward))
+        else {
+            return;
+        };
+        self.diff_scrolls(tab).scroll_to_row(row);
+        cx.notify();
+    }
+
+    /// Opens or closes the find field of the patch column.
+    pub(crate) fn set_find_open(&mut self, window: WindowId, open: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_find_open(open));
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// A key typed into the find field; a submitted query scrolls to its
+    /// next or previous match.
+    pub(crate) fn find_key(
+        &mut self,
+        window: WindowId,
+        key: Key,
+        cx: &mut Context<Self>,
+    ) -> FindEdit {
+        let Some(tab) = self.active_tab(window) else {
+            return FindEdit::Ignored;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return FindEdit::Ignored;
+        };
+        let edit = session.find_key(key);
+        if let FindEdit::Submitted { .. } = edit
+            && let Some(row) = session
+                .diff()
+                .find()
+                .current
+                .and_then(|current| session.diff().find().matches.get(current).map(|m| m.0))
+        {
+            self.diff_scrolls(tab).scroll_to_row(row);
+        }
+        cx.notify();
+        edit
+    }
+
+    /// Steps through the matches of the find field with its ▲ ▼ buttons.
+    pub(crate) fn find_jump(&mut self, window: WindowId, forward: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(row) = self
+            .session_mut(tab)
+            .and_then(|session| session.find_jump(forward))
+        else {
+            return;
+        };
+        self.diff_scrolls(tab).scroll_to_row(row);
+        cx.notify();
+    }
+
+    /// Asks for the patch again after Git refused it.
+    pub(crate) fn retry_patch(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(request) = self
+            .session_mut(tab)
+            .and_then(|session| session.retry_patch())
+        else {
+            return;
+        };
+        self.run_patch(tab, request, cx);
     }
 
     fn session_mut(&mut self, tab: TabId) -> Option<&mut Session> {

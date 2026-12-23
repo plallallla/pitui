@@ -6,36 +6,53 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     App, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    KeyUpEvent, Pixels, Subscription, Window, WindowId as NativeWindowId, div, prelude::*, px, rgb,
+    KeyUpEvent, Keystroke, Pixels, ScrollStrategy, Subscription, Window,
+    WindowId as NativeWindowId, div, prelude::*, px, rgb,
 };
 use pitui_core::CommitHash;
 
 use crate::app_state::{AppState, TabItem};
 use crate::changes::render_changes;
+use crate::diff_state::{DiffOptions, DiffTarget, next_context};
+use crate::diff_view::{DiffAction, DiffScrolls, wrap_columns};
+use crate::file_tree::FileRow;
 use crate::history::render_history;
 use crate::keys::{
     CloseTab, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus, CycleFocusBack,
-    CycleLayout, Escape, FoldAll, FoldMerge, GoBack, GoForward, GoToParent, NewTab, NewWindow,
-    NextTab, OpenRepository, OpenReviewWindow, PreviousTab, Quit, Refresh, ReopenTab, SelectNext,
-    SelectPrev, SwapCompareEnds, ToggleDetails, UnfoldAll, UnfoldMerge,
+    CycleLayout, Escape, Find, FindNext, FindPrev, FoldAll, FoldMerge, GoBack, GoForward,
+    GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenRepository, OpenReviewWindow,
+    PreviousTab, Quit, Refresh, ReopenTab, SelectNext, SelectPrev, SwapCompareEnds, ToggleDetails,
+    UnfoldAll, UnfoldMerge,
 };
 use crate::ref_tree::Sort;
 use crate::sidebar::render_sidebar;
-use crate::state::{Pane, Session};
+use crate::state::{DetailsPage, Pane, Session};
 use crate::tabs::{TabId, WindowId};
+use crate::text_input::{Key, key_from_keystroke};
 use crate::theme;
 
 pub struct Workspace {
     focus_handle: FocusHandle,
-    /// The three panes Tab cycles through; each focuses on click.
+    /// The panes Tab cycles through; each focuses on click.
     sidebar_focus: FocusHandle,
     list_focus: FocusHandle,
     details_focus: FocusHandle,
+    files_focus: FocusHandle,
+    diff_focus: FocusHandle,
+    find_focus: FocusHandle,
     /// Bounds of the history column, measured at paint time: the layout
     /// decision needs its width before the details are arranged.
     column_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Bounds of the list/divider/details container, for the splitter drag.
     split_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Bounds of the patch column as last painted, for the wrap budget.
+    diff_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The patch the column drew last, per tab: its scroll offset belongs to
+    /// it until another patch is drawn.
+    rendered_diff: Option<(TabId, DiffTarget)>,
+    /// Keeps the selected file on screen while the column is stepped through
+    /// with the keyboard.
+    file_scroll: gpui::UniformListScrollHandle,
     window: WindowId,
     app: Entity<AppState>,
     title: String,
@@ -57,8 +74,14 @@ impl Workspace {
             sidebar_focus: cx.focus_handle(),
             list_focus: cx.focus_handle(),
             details_focus: cx.focus_handle(),
+            files_focus: cx.focus_handle(),
+            diff_focus: cx.focus_handle(),
+            find_focus: cx.focus_handle(),
             column_bounds: Rc::new(Cell::new(None)),
             split_bounds: Rc::new(Cell::new(None)),
+            diff_bounds: Rc::new(Cell::new(None)),
+            rendered_diff: None,
+            file_scroll: gpui::UniformListScrollHandle::new(),
             window,
             app,
             title: String::new(),
@@ -80,6 +103,31 @@ impl Workspace {
 
     pub(crate) fn details_focus(&self) -> FocusHandle {
         self.details_focus.clone()
+    }
+
+    pub(crate) fn files_focus(&self) -> FocusHandle {
+        self.files_focus.clone()
+    }
+
+    pub(crate) fn diff_focus(&self) -> FocusHandle {
+        self.diff_focus.clone()
+    }
+
+    pub(crate) fn find_focus(&self) -> FocusHandle {
+        self.find_focus.clone()
+    }
+
+    /// Cell the patch column writes its bounds into at paint time.
+    pub(crate) fn diff_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.diff_bounds.clone()
+    }
+
+    /// Scroll handles of the active tab's patch column.
+    pub(crate) fn diff_scrolls(&self, cx: &App) -> DiffScrolls {
+        let app = self.app.read(cx);
+        app.active_tab(self.window)
+            .map(|tab| app.diff_scrolls(tab))
+            .unwrap_or_default()
     }
 
     /// Bounds of the history column as last painted, if it was.
@@ -112,6 +160,10 @@ impl Workspace {
         app.active_tab(self.window)
             .map(|tab| app.scroll_handle(tab))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn file_scroll_handle(&self) -> gpui::UniformListScrollHandle {
+        self.file_scroll.clone()
     }
 
     fn with_app<R>(
@@ -547,14 +599,26 @@ impl Workspace {
         self.with_app(cx, |app, cx| app.toggle_fold(window, cx));
     }
 
-    pub(crate) fn fold_all(&mut self, cx: &mut Context<Self>) {
-        let window = self.window;
-        self.with_app(cx, |app, cx| app.fold_all(window, cx));
+    /// ⌘⇧← folds every merge on the graph, or every directory of the file
+    /// column while it has the focus.
+    pub(crate) fn fold_all(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let id = self.window;
+        if self.files_focus.is_focused(window) {
+            self.with_app(cx, |app, cx| app.fold_file_column(id, false, cx));
+            self.reveal_file_row(cx);
+        } else {
+            self.with_app(cx, |app, cx| app.fold_all(id, cx));
+        }
     }
 
-    pub(crate) fn unfold_all(&mut self, cx: &mut Context<Self>) {
-        let window = self.window;
-        self.with_app(cx, |app, cx| app.unfold_all(window, cx));
+    pub(crate) fn unfold_all(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let id = self.window;
+        if self.files_focus.is_focused(window) {
+            self.with_app(cx, |app, cx| app.fold_file_column(id, true, cx));
+            self.reveal_file_row(cx);
+        } else {
+            self.with_app(cx, |app, cx| app.unfold_all(id, cx));
+        }
     }
 
     /// Limits the history to `scope` starting points (`None` is every ref).
@@ -635,11 +699,6 @@ impl Workspace {
         let tip = tip.clone();
         let branch = branch.to_string();
         self.with_app(cx, |app, cx| app.locate_commit(window, &tip, &branch, cx));
-    }
-
-    pub(crate) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let window = self.window;
-        self.with_app(cx, |app, cx| app.move_selection(window, delta, cx));
     }
 
     pub(crate) fn copy_oid(&mut self, cx: &mut Context<Self>) {
@@ -742,18 +801,24 @@ impl Workspace {
         self.with_app(cx, |app, cx| app.escape(window, cx));
     }
 
-    /// Moves the keyboard focus between sidebar, commit list and details.
+    /// Moves the keyboard focus between the panes on screen: sidebar, commit
+    /// list, then the file column and the patch of the Changes page or of the
+    /// Local Changes pane, else the commit details.
     pub(crate) fn cycle_focus(
         &mut self,
         delta: isize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let session = self.session(cx);
+        let patch_shown = session.is_some_and(|session| {
+            session.pane == Pane::Changes || session.details_page() == DetailsPage::Changes
+        });
         let mut stops = vec![self.sidebar_focus.clone(), self.list_focus.clone()];
-        if self
-            .session(cx)
-            .is_some_and(|session| session.details_visible())
-        {
+        if patch_shown && session.is_some_and(|session| !session.files().is_empty()) {
+            stops.push(self.files_focus.clone());
+            stops.push(self.diff_focus.clone());
+        } else if session.is_some_and(|session| session.details_visible()) {
             stops.push(self.details_focus.clone());
         }
         let current = stops.iter().position(|stop| stop.is_focused(window));
@@ -788,6 +853,252 @@ impl Workspace {
     pub(crate) fn retry_details(&mut self, cx: &mut Context<Self>) {
         let window = self.window;
         self.with_app(cx, |app, cx| app.retry_details(window, cx));
+    }
+
+    /// Up and down move the file column while it has the focus, else the
+    /// commit list.
+    pub(crate) fn move_selection(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
+        if self.files_focus.is_focused(window) {
+            let window = self.window;
+            self.with_app(cx, |app, cx| app.move_file_selection(window, delta, cx));
+            self.reveal_file_row(cx);
+        } else {
+            let window = self.window;
+            self.with_app(cx, |app, cx| app.move_selection(window, delta, cx));
+        }
+    }
+
+    /// Left folds the directory on the selected row, right unfolds it; any
+    /// other row leaves the key to the history rules.
+    pub(crate) fn fold_file_row(&mut self, unfold: bool, cx: &mut Context<Self>) {
+        let row = self.session(cx).and_then(|session| {
+            match session.files().rows().get(session.file_row()?) {
+                Some(FileRow::Directory { expanded, .. }) if *expanded != unfold => {
+                    session.file_row()
+                }
+                _ => None,
+            }
+        });
+        if let Some(row) = row {
+            self.toggle_file_row(row, cx);
+        }
+    }
+
+    fn reveal_file_row(&self, cx: &App) {
+        if let Some(row) = self.session(cx).and_then(|session| session.file_row()) {
+            self.file_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
+    /// ⌘/Ctrl+↑ goes to the parent commit, unless the patch has the focus,
+    /// where it steps to the previous hunk like Fork's diff navigation.
+    pub(crate) fn up(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.diff_focus.is_focused(window) && self.shows_patch(cx) {
+            self.jump_hunk(false, cx);
+        } else {
+            self.go_to_parent(0, cx);
+        }
+    }
+
+    pub(crate) fn jump_hunk(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.jump_hunk(window, forward, cx));
+    }
+
+    /// Whether a patch is on screen for the focus rules to apply to.
+    fn shows_patch(&self, cx: &App) -> bool {
+        self.session(cx).is_some_and(|session| {
+            (session.pane == Pane::Changes || session.details_page() == DetailsPage::Changes)
+                && session.diff().target().is_some()
+        })
+    }
+
+    pub(crate) fn toggle_file_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_file_row(window, row, cx));
+    }
+
+    pub(crate) fn cycle_file_view(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.cycle_file_view(window, cx));
+    }
+
+    pub(crate) fn toggle_file_sort(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_file_sort(window, cx));
+    }
+
+    pub(crate) fn show_details_page(&mut self, page: DetailsPage, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.show_details_page(window, page, cx));
+    }
+
+    pub(crate) fn set_diff_options(&mut self, options: DiffOptions, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_diff_options(window, options, cx));
+    }
+
+    /// One step of the patch column's header buttons.
+    pub(crate) fn diff_action(&mut self, action: DiffAction, cx: &mut Context<Self>) {
+        let options = self.session(cx).map(|session| session.diff().options());
+        let Some(options) = options else {
+            return;
+        };
+        match action {
+            DiffAction::ToggleLayout => {
+                let layout = options.layout.other();
+                self.set_diff_options(DiffOptions { layout, ..options }, cx);
+            }
+            DiffAction::CycleContext => {
+                let context = next_context(options.context);
+                self.set_diff_options(DiffOptions { context, ..options }, cx);
+            }
+            DiffAction::ToggleIgnoreSpace => {
+                let ignore_space = !options.ignore_space;
+                self.set_diff_options(
+                    DiffOptions {
+                        ignore_space,
+                        ..options
+                    },
+                    cx,
+                );
+            }
+            DiffAction::ToggleWrap => {
+                let wrap = !options.wrap;
+                self.set_diff_options(DiffOptions { wrap, ..options }, cx);
+            }
+            DiffAction::ToggleWhitespace => {
+                let show_whitespace = !options.show_whitespace;
+                self.set_diff_options(
+                    DiffOptions {
+                        show_whitespace,
+                        ..options
+                    },
+                    cx,
+                );
+            }
+            DiffAction::ToggleInline => {
+                let inline_highlight = !options.inline_highlight;
+                self.set_diff_options(
+                    DiffOptions {
+                        inline_highlight,
+                        ..options
+                    },
+                    cx,
+                );
+            }
+            DiffAction::FindNext => self.find_jump(true, cx),
+            DiffAction::FindPrev => self.find_jump(false, cx),
+            DiffAction::HunkNext => self.jump_hunk(true, cx),
+            DiffAction::HunkPrev => self.jump_hunk(false, cx),
+            DiffAction::Retry => self.retry_patch(cx),
+            DiffAction::CloseFind => {
+                let window = self.window;
+                self.with_app(cx, |app, cx| app.set_find_open(window, false, cx));
+            }
+        }
+    }
+
+    /// ⌘/Ctrl+F opens the find field over the patch with the previous query
+    /// selected; the field takes the focus so the keys typed reach it.
+    pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_patch(cx) {
+            return;
+        }
+        {
+            let window = self.window;
+            self.with_app(cx, |app, cx| app.set_find_open(window, true, cx));
+        }
+        self.find_focus.focus(window, cx);
+    }
+
+    /// A key typed while the find field has the focus. The field consumes
+    /// every key it knows; shortcuts such as ⌘F and Tab pass through.
+    pub(crate) fn find_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = key_from_keystroke(keystroke);
+        if matches!(key, Key::Unknown) {
+            return;
+        }
+        let edit = {
+            let window = self.window;
+            self.with_app(cx, |app, cx| app.find_key(window, key, cx))
+        };
+        cx.notify();
+        if matches!(edit, crate::state::FindEdit::Escape) {
+            let id = self.window;
+            self.with_app(cx, |app, cx| app.set_find_open(id, false, cx));
+            self.diff_focus.focus(window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn find_jump(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.find_jump(window, forward, cx));
+    }
+
+    pub(crate) fn retry_patch(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.retry_patch(window, cx));
+    }
+
+    /// Before the patch column is drawn: the offset on screen is kept for the
+    /// patch it belongs to, the new patch gets its own back, and the wrap
+    /// budget follows the column's width.
+    fn sync_diff_view(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.app.read(cx).active_tab(self.window) else {
+            return;
+        };
+        let Some((target, layout, wrap_width, restored_row)) = self.session(cx).map(|session| {
+            let diff = session.diff();
+            (
+                diff.target().cloned(),
+                diff.options().layout,
+                diff.wrap_width(),
+                diff.target()
+                    .and_then(|target| diff.scroll_for(target))
+                    .unwrap_or(0),
+            )
+        }) else {
+            return;
+        };
+        let drawn = self
+            .rendered_diff
+            .as_ref()
+            .map(|(tab, target)| (*tab, target.clone()));
+        let moved = match (&drawn, &target) {
+            (None, None) => false,
+            (Some((drawn_tab, _)), _) if *drawn_tab != tab => true,
+            (Some((_, drawn)), Some(target)) => drawn != target,
+            _ => true,
+        };
+        if moved {
+            if let Some((previous_tab, previous)) = self.rendered_diff.take() {
+                let row = self.app.read(cx).diff_scrolls(previous_tab).scroll_row();
+                self.app.update(cx, |app, _| {
+                    app.remember_diff_scroll(previous_tab, &previous, row)
+                });
+            }
+            self.app
+                .read(cx)
+                .diff_scrolls(tab)
+                .scroll_to_row(restored_row);
+            self.rendered_diff = target.map(|target| (tab, target));
+        }
+        let columns = self
+            .diff_bounds
+            .get()
+            .map(|bounds| wrap_columns(bounds.size.width, layout, window))
+            .unwrap_or(None);
+        if columns != wrap_width {
+            let window = self.window;
+            self.with_app(cx, |app, cx| app.set_diff_wrap_width(window, columns, cx));
+        }
     }
 
     pub(crate) fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
@@ -883,13 +1194,14 @@ impl Render for Workspace {
         {
             self.set_previewing(false, cx);
         }
+        self.sync_diff_view(window, cx);
         let (content, session) = {
             let app = self.app.read(cx);
             let session = app.session(self.window);
             let content = match session.filter(|session| session.snapshot().is_some()) {
                 Some(session) => match session.pane {
-                    Pane::History => render_history(self, session, cx).into_any_element(),
-                    Pane::Changes => render_changes(session).into_any_element(),
+                    Pane::History => render_history(self, session, window, cx).into_any_element(),
+                    Pane::Changes => render_changes(self, session, window, cx).into_any_element(),
                 },
                 None => self.render_empty(cx).into_any_element(),
             };
@@ -915,15 +1227,33 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &NextTab, _, cx| view.cycle_tab(1, cx)))
             .on_action(cx.listener(|view, _: &Refresh, _, cx| view.refresh(cx)))
             .on_action(cx.listener(|_view, _: &Quit, _window, cx| cx.quit()))
-            .on_action(cx.listener(|view, _: &SelectPrev, _, cx| view.move_selection(-1, cx)))
-            .on_action(cx.listener(|view, _: &SelectNext, _, cx| view.move_selection(1, cx)))
-            // The state layer folds and unfolds alike, so both directions share it.
-            .on_action(cx.listener(|view, _: &FoldMerge, _, cx| view.toggle_fold(cx)))
-            .on_action(cx.listener(|view, _: &UnfoldMerge, _, cx| view.toggle_fold(cx)))
-            .on_action(cx.listener(|view, _: &FoldAll, _, cx| view.fold_all(cx)))
-            .on_action(cx.listener(|view, _: &UnfoldAll, _, cx| view.unfold_all(cx)))
+            .on_action(
+                cx.listener(|view, _: &SelectPrev, window, cx| view.move_selection(-1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|view, _: &SelectNext, window, cx| view.move_selection(1, window, cx)),
+            )
+            // The state layer folds and unfolds alike, so both directions share
+            // it; the file column folds the directory on its selected row.
+            .on_action(cx.listener(|view, _: &FoldMerge, window, cx| {
+                if view.files_focus().is_focused(window) {
+                    view.fold_file_row(false, cx);
+                } else {
+                    view.toggle_fold(cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &UnfoldMerge, window, cx| {
+                if view.files_focus().is_focused(window) {
+                    view.fold_file_row(true, cx);
+                } else {
+                    view.toggle_fold(cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &FoldAll, window, cx| view.fold_all(window, cx)))
+            .on_action(cx.listener(|view, _: &UnfoldAll, window, cx| view.unfold_all(window, cx)))
             .on_action(cx.listener(|view, _: &ToggleDetails, _, cx| view.toggle_details(cx)))
-            .on_action(cx.listener(|view, _: &GoToParent, _, cx| view.go_to_parent(0, cx)))
+            .on_action(cx.listener(|view, _: &GoToParent, window, cx| view.up(window, cx)))
+            .on_action(cx.listener(|view, _: &HunkNext, _, cx| view.jump_hunk(true, cx)))
             .on_action(cx.listener(|view, _: &GoBack, _, cx| view.go_back(cx)))
             .on_action(cx.listener(|view, _: &GoForward, _, cx| view.go_forward(cx)))
             .on_action(cx.listener(|view, _: &SwapCompareEnds, _, cx| view.swap_ends(cx)))
@@ -934,6 +1264,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &CopyAuthor, _, cx| view.copy_author(cx)))
             .on_action(cx.listener(|view, _: &OpenReviewWindow, _, cx| view.open_review(cx)))
             .on_action(cx.listener(|view, _: &CycleLayout, _, cx| view.cycle_layout(cx)))
+            .on_action(cx.listener(|view, _: &Find, window, cx| view.open_find(window, cx)))
+            .on_action(cx.listener(|view, _: &FindNext, _, cx| view.find_jump(true, cx)))
+            .on_action(cx.listener(|view, _: &FindPrev, _, cx| view.find_jump(false, cx)))
             .on_action(
                 cx.listener(|view, _: &CycleFocus, window, cx| view.cycle_focus(1, window, cx)),
             )

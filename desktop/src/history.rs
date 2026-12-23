@@ -57,7 +57,12 @@ impl Gutter {
     }
 }
 
-pub(crate) fn render_history(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
+pub(crate) fn render_history(
+    view: &Workspace,
+    session: &Session,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
     let column_bounds = view.column_bounds_cell();
     let gutter = Gutter::new(session.lane_count());
     div()
@@ -85,7 +90,7 @@ pub(crate) fn render_history(view: &Workspace, session: &Session, cx: &Context<W
         .child(if session.history().is_empty() {
             empty_history(session).into_any_element()
         } else {
-            split_pane(view, session, gutter, cx)
+            split_pane(view, session, gutter, window, cx)
         })
 }
 
@@ -96,6 +101,7 @@ fn split_pane(
     view: &Workspace,
     session: &Session,
     gutter: Gutter,
+    window: &Window,
     cx: &Context<Workspace>,
 ) -> AnyElement {
     let width = view
@@ -126,7 +132,7 @@ fn split_pane(
                 .then(|| render_load_more(session.is_paging(), cx)),
         )
         .when(session.previewing() && !open, |this| {
-            this.child(preview_overlay(view, cx))
+            this.child(preview_overlay(view, window, cx))
         });
     div()
         .relative()
@@ -158,13 +164,13 @@ fn split_pane(
                         .flex_grow(1.0 - ratio)
                         .flex_shrink(0.0)
                         .flex_basis(px(0.0))
-                        .child(details::render_details(view, cx)),
+                        .child(details::render_details(view, window, cx)),
                 )
         })
         .into_any_element()
 }
 
-fn preview_overlay(view: &Workspace, cx: &Context<Workspace>) -> Div {
+fn preview_overlay(view: &Workspace, window: &Window, cx: &Context<Workspace>) -> Div {
     let height = view
         .split_bounds()
         .map_or(0.0, |bounds| f32::from(bounds.size.height) * PREVIEW_SHARE)
@@ -181,7 +187,7 @@ fn preview_overlay(view: &Workspace, cx: &Context<Workspace>) -> Div {
         .border_t_1()
         .border_color(theme::border())
         .shadow_md()
-        .child(details::render_details(view, cx))
+        .child(details::render_details(view, window, cx))
 }
 
 /// The thin strip above the list that names every active condition — a limited
@@ -229,7 +235,7 @@ fn render_conditions(session: &Session, cx: &Context<Workspace>) -> Option<Div> 
                 .child(condition_button(
                     "unfold-all",
                     "Unfold all",
-                    cx.listener(|view, _, _window, cx| view.unfold_all(cx)),
+                    cx.listener(|view, _, window, cx| view.unfold_all(window, cx)),
                 ))
                 .into_any_element(),
         );

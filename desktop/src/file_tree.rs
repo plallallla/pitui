@@ -6,10 +6,6 @@
 //! two orders, the filter and the folds — is plain data here and stays
 //! testable without a GPUI context.
 
-// Nothing renders the column yet, so every item is unused until the diff
-// viewer wires it up; drop this allow with that step.
-#![allow(dead_code)]
-
 use std::{cmp::Ordering, collections::HashSet};
 
 use pitui_core::GitPath;
@@ -236,6 +232,7 @@ impl FileTree {
         self.refresh()
     }
 
+    #[allow(dead_code)] // the name filter arrives with its field (2A)
     pub fn filter(&self) -> &str {
         &self.filter
     }
@@ -243,6 +240,7 @@ impl FileTree {
     /// Narrows the column to the paths containing `query`, ignoring case, and
     /// to the renames whose old path contains it. An empty query shows every
     /// file again and hands the user their folds back.
+    #[allow(dead_code)] // the name filter arrives with its field (2A)
     pub fn set_filter(&mut self, query: &str) -> bool {
         if self.filter == query {
             return false;

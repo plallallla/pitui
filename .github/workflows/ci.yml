@@ -63,10 +63,10 @@ jobs:
           {
             echo "## Failing tests"
             echo '```'
-            grep -E '^test .* \.\.\. FAILED|panicked at' test-output.txt | head -60
+            grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' | head -80
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY" || true
-          summary=$(grep -E '^test .* \.\.\. FAILED|panicked at' test-output.txt \
+          summary=$(grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' \
             | sed 's/\r//g; s/%/%25/g' | tr '\n' ' ' | cut -c1-3800)
           echo "::error title=Failing tests::$summary"
       - name: Run documentation tests

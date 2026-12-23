@@ -44,6 +44,17 @@ fn single_repository_changes(app: &App) -> Entity {
         .expect("repository-scoped Changes Dataset must exist")
 }
 
+/// The canonical path as git spells it: on Windows `canonicalize` keeps the
+/// `\\?\` verbatim prefix, which no git output carries.
+fn canonical_path(path: &std::path::Path) -> std::path::PathBuf {
+    let canonical = path.canonicalize().unwrap();
+    let text = canonical.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
+        _ => canonical,
+    }
+}
+
 #[test]
 fn repository_arguments_preserve_order_and_remove_duplicates() {
     let cwd = Path::new("/work");
@@ -2027,6 +2038,9 @@ fn hard_reset_requires_confirmation_before_mutating_head_and_the_worktree() {
     git(&["init", "-b", "main"]);
     git(&["config", "user.name", "Pitui Test"]);
     git(&["config", "user.email", "pitui@example.invalid"]);
+    // Git for Windows converts on checkout by default; the reset below must
+    // give back the bytes that were committed.
+    git(&["config", "core.autocrlf", "false"]);
     fs::write(repository.path().join("file.txt"), "base\n").unwrap();
     git(&["add", "file.txt"]);
     git(&["commit", "-m", "base"]);
@@ -2395,17 +2409,17 @@ fn git_operation_log_is_a_collection_backed_two_column_context() {
         .0
         .clone();
     assert!(entries.len() >= 3);
-    let canonical_repository = repository.path().canonicalize().unwrap();
-    assert!(entries.iter().all(|entry| {
-        app.runtime()
+    let canonical_repository = canonical_path(repository.path());
+    for entry in &entries {
+        let metadata = app
+            .runtime()
             .world()
             .get::<GitOperationLogEntryMetadata>(*entry)
-            .is_some_and(|metadata| {
-                metadata.status == GitOperationStatus::Success
-                    && !metadata.operation.is_empty()
-                    && metadata.repository.as_path() == canonical_repository
-            })
-    }));
+            .unwrap();
+        assert_eq!(metadata.status, GitOperationStatus::Success, "{metadata:?}");
+        assert!(!metadata.operation.is_empty(), "{metadata:?}");
+        assert_eq!(metadata.repository.as_path(), canonical_repository);
+    }
     let newest = entries[0];
     assert_eq!(
         app.runtime()

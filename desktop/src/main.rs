@@ -7,6 +7,9 @@
 mod app_state;
 mod changes;
 mod details;
+mod diff_state;
+mod diff_view;
+mod file_column;
 mod file_tree;
 mod git_io;
 mod history;
@@ -16,7 +19,9 @@ mod review;
 mod sidebar;
 mod state;
 mod tabs;
+mod text_input;
 mod theme;
+mod viewer;
 mod watcher;
 mod workspace;
 

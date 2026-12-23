@@ -5,12 +5,15 @@ use std::{
     env, ffi::OsStr, fs, io::Write, path::Path, path::PathBuf, process::Command, process::Stdio,
 };
 
-use pitui_core::{BranchKind, CommitHash, EdgeKind, GitPath, GraphRow, WorkingTreeChange, layout};
+use pitui_core::{
+    BranchKind, CommitHash, DiffLineKind, EdgeKind, GitPath, GraphRow, WorkingTreeChange, layout,
+    parse_file_patch,
+};
 use pitui_git::desktop::{
     ChangeKind, Details, DiffEnd, FileChange, HistoryRow, MAX_TIPS, PatchContext, PatchOptions,
     PatchText, Snapshot, compare, details, discovery::Head, discovery::ObjectFormat,
     discovery::discover, file_sizes, history, patch, patch_with_limit, refs, scoped_snapshot,
-    snapshot, status, tips,
+    snapshot, status, tips, untracked, untracked_patch,
 };
 use tempfile::TempDir;
 
@@ -2030,4 +2033,319 @@ fn patch_keeps_the_carriage_returns_of_a_file() {
     );
     assert!(!text.text.contains("-two\n"));
     assert_eq!((text.old_size, text.new_size), (Some(10), Some(10)));
+}
+
+/// The patch of an untracked file, as the diff view shows it when Git's own
+/// diff has nothing for the path.
+fn untracked_file_patch(root: &Path, path: &str) -> PatchText {
+    untracked(root, &GitPath::from(path)).unwrap()
+}
+
+#[test]
+fn untracked_shows_a_whole_file_as_additions() {
+    let repository = Repo::worktree();
+    repository.write("added.txt", "one\ntwo\nthree\n");
+    let path = GitPath::from("added.txt");
+
+    // Git's diff prints nothing for a path that is not in the index, which is
+    // why the patch is synthesized from the working tree.
+    let from_git = patch(
+        &repository.path,
+        &DiffEnd::Index,
+        &DiffEnd::Worktree,
+        &path,
+        &PatchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(from_git.text, "");
+
+    let text = untracked(&repository.path, &path).unwrap();
+    assert!(
+        text.text
+            .starts_with("diff --git a/added.txt b/added.txt\n")
+    );
+    assert!(text.text.contains("new file mode 100644\n"));
+    assert!(text.text.contains("index 0000000..0000000\n"));
+    assert!(text.text.contains("--- /dev/null\n+++ b/added.txt\n"));
+    assert!(text.text.contains("@@ -0,0 +1,3 @@\n+one\n+two\n+three\n"));
+    assert!(!text.binary);
+    assert!(!text.truncated);
+    assert_eq!((text.old_size, text.new_size), (None, Some(14)));
+
+    let parsed = parse_file_patch(&text.text).expect("a patch");
+    assert_eq!(parsed.header.old_path, None);
+    assert_eq!(parsed.header.new_path, "added.txt");
+    assert_eq!(parsed.header.new_mode, Some(0o100644));
+    assert_eq!(parsed.hunks.len(), 1);
+    let hunk = &parsed.hunks[0];
+    assert_eq!(
+        (
+            hunk.old_start,
+            hunk.old_count,
+            hunk.new_start,
+            hunk.new_count
+        ),
+        (0, 0, 1, 3)
+    );
+    assert!(
+        hunk.lines
+            .iter()
+            .all(|line| line.kind == DiffLineKind::Addition)
+    );
+    assert_eq!(hunk.lines.len(), 3);
+}
+
+#[test]
+fn untracked_marks_a_last_line_without_a_newline() {
+    let repository = Repo::worktree();
+    repository.write("tail.txt", "one\ntwo");
+
+    let text = untracked_file_patch(&repository.path, "tail.txt");
+
+    assert!(
+        text.text
+            .contains("@@ -0,0 +1,2 @@\n+one\n+two\n\\ No newline at end of file\n")
+    );
+    assert!(!text.truncated);
+    assert_eq!(text.new_size, Some(7));
+
+    let parsed = parse_file_patch(&text.text).expect("a patch");
+    assert!(parsed.no_newline.new);
+    assert!(!parsed.no_newline.old);
+    assert_eq!(parsed.hunks[0].lines.len(), 2);
+}
+
+#[test]
+fn untracked_reports_a_binary_file_without_hunks() {
+    let repository = Repo::worktree();
+    fs::write(repository.path.join("blob.bin"), [0u8, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+
+    let text = untracked_file_patch(&repository.path, "blob.bin");
+
+    assert!(text.binary);
+    assert!(
+        text.text
+            .contains("Binary files /dev/null and b/blob.bin differ\n")
+    );
+    assert!(!text.text.contains("--- /dev/null"));
+    assert!(body(&text).is_empty());
+    assert_eq!(text.new_size, Some(8));
+
+    let parsed = parse_file_patch(&text.text).expect("a patch");
+    assert!(parsed.header.binary);
+    assert!(parsed.hunks.is_empty());
+    assert_eq!(parsed.header.new_path, "blob.bin");
+}
+
+#[test]
+fn untracked_applies_gits_binary_rule_to_the_first_8000_bytes() {
+    let repository = Repo::worktree();
+    let mut late = vec![b'a'; 8000];
+    late.push(0);
+    late.push(b'\n');
+    fs::write(repository.path.join("late-nul.txt"), &late).unwrap();
+    let mut early = vec![b'a'; 7999];
+    early.push(0);
+    fs::write(repository.path.join("early-nul.txt"), &early).unwrap();
+
+    let late_text = untracked_file_patch(&repository.path, "late-nul.txt");
+    assert!(!late_text.binary);
+    assert!(late_text.text.contains("@@ -0,0 +1 @@"));
+
+    let early_text = untracked_file_patch(&repository.path, "early-nul.txt");
+    assert!(early_text.binary);
+    assert!(
+        early_text
+            .text
+            .contains("Binary files /dev/null and b/early-nul.txt differ")
+    );
+}
+
+#[test]
+fn untracked_stops_at_the_byte_limit_on_a_line_boundary() {
+    let repository = Repo::worktree();
+    let mut contents = String::new();
+    for index in 0..20 {
+        contents.push_str(&format!("line {index:02}\n"));
+    }
+    repository.write("file.txt", &contents);
+
+    let full = untracked(&repository.path, &GitPath::from("file.txt")).unwrap();
+    assert!(!full.truncated);
+    assert!(full.text.contains("@@ -0,0 +1,20 @@"));
+
+    let cut = untracked_patch(&repository.path, &GitPath::from("file.txt"), 150).unwrap();
+    assert!(cut.truncated);
+    assert!(cut.text.len() < full.text.len());
+    assert!(cut.text.ends_with('\n'), "{}", cut.text);
+    // The header is a prefix of the full patch, and the lines it kept are the
+    // first ones of it; only the hunk header differs, because it names the
+    // lines that were actually emitted.
+    let hunk = full.text.find("@@ -").unwrap();
+    assert!(cut.text.starts_with(&full.text[..hunk]));
+    let cut_body = body(&cut);
+    assert_eq!(cut_body, &body(&full)[..cut_body.len()]);
+
+    let parsed = parse_file_patch(&cut.text).expect("a cut patch");
+    assert_eq!(parsed.hunks.len(), 1);
+    let emitted = parsed.hunks[0]
+        .lines
+        .iter()
+        .filter(|line| line.kind == DiffLineKind::Addition)
+        .count();
+    // The hunk header still names exactly the lines that follow it.
+    assert_eq!(parsed.hunks[0].new_count, emitted as u32);
+    assert_eq!(emitted, 3);
+    assert!(cut.text.contains("@@ -0,0 +1,3 @@"));
+    assert!(!cut.text.contains("line 03"));
+}
+
+#[test]
+fn untracked_keeps_the_carriage_returns_of_a_file() {
+    let repository = Repo::worktree();
+    repository.write("crlf.txt", "one\r\ntwo\r\n");
+
+    let text = untracked_file_patch(&repository.path, "crlf.txt");
+
+    assert!(
+        text.text.contains("@@ -0,0 +1,2 @@\n+one\r\n+two\r\n"),
+        "{}",
+        text.text
+    );
+
+    let parsed = parse_file_patch(&text.text).expect("a patch");
+    let texts: Vec<&str> = parsed.hunks[0]
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
+    assert_eq!(texts, ["one\r", "two\r"]);
+}
+
+#[test]
+fn untracked_replaces_bytes_that_are_not_utf8() {
+    let repository = Repo::worktree();
+    fs::write(repository.path.join("latin1.txt"), b"caf\xe9 menu\n").unwrap();
+
+    let text = untracked_file_patch(&repository.path, "latin1.txt");
+
+    assert!(text.text.contains("+caf\u{FFFD} menu\n"), "{}", text.text);
+    assert_eq!(text.new_size, Some(10));
+
+    let parsed = parse_file_patch(&text.text).expect("a patch");
+    assert_eq!(parsed.hunks[0].lines[0].text, "caf\u{FFFD} menu");
+}
+
+#[cfg(unix)]
+#[test]
+fn untracked_reports_the_executable_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repository = Repo::worktree();
+    repository.write("run.sh", "#!/bin/sh\n");
+    let script = repository.path.join("run.sh");
+    let mut permissions = fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script, permissions).unwrap();
+
+    let text = untracked_file_patch(&repository.path, "run.sh");
+
+    assert!(text.text.contains("new file mode 100755\n"));
+    assert!(!text.truncated);
+
+    let parsed = parse_file_patch(&text.text).expect("a patch");
+    assert_eq!(parsed.header.new_mode, Some(0o100755));
+    assert_eq!(parsed.hunks[0].lines[0].text, "#!/bin/sh");
+}
+
+#[cfg(unix)]
+#[test]
+fn untracked_shows_a_symlink_as_the_path_it_names() {
+    let repository = Repo::worktree();
+    repository.write("target.txt", "TARGET\n");
+    std::os::unix::fs::symlink("target.txt", repository.path.join("link")).unwrap();
+
+    let text = untracked_file_patch(&repository.path, "link");
+
+    // The content is the path the link names, not the file behind it.
+    assert!(text.text.contains("new file mode 120000\n"));
+    assert!(
+        text.text
+            .contains("@@ -0,0 +1 @@\n+target.txt\n\\ No newline at end of file\n")
+    );
+    assert_eq!(text.new_size, Some(10));
+
+    let parsed = parse_file_patch(&text.text).expect("a patch");
+    assert_eq!(parsed.header.new_mode, Some(0o120000));
+    assert!(parsed.no_newline.new);
+    assert!(!parsed.no_newline.old);
+    assert_eq!(parsed.hunks[0].lines[0].text, "target.txt");
+}
+
+#[test]
+fn untracked_shows_an_empty_file_without_hunks() {
+    let repository = Repo::worktree();
+    repository.write("empty.txt", "");
+
+    let text = untracked_file_patch(&repository.path, "empty.txt");
+
+    assert_eq!(
+        text.text,
+        "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..0000000\n"
+    );
+    assert!(!text.binary);
+    assert!(!text.truncated);
+    assert_eq!(text.new_size, Some(0));
+
+    let parsed = parse_file_patch(&text.text).expect("a patch");
+    assert!(parsed.hunks.is_empty());
+    assert_eq!(parsed.header.new_path, "empty.txt");
+}
+
+#[test]
+fn untracked_fails_for_a_missing_file() {
+    let repository = Repo::worktree();
+
+    let failure = untracked(&repository.path, &GitPath::from("no-such.txt")).unwrap_err();
+
+    assert!(
+        failure.command.contains("no-such.txt"),
+        "{}",
+        failure.command
+    );
+    assert!(!failure.stderr.is_empty());
+}
+
+#[test]
+fn untracked_refuses_a_path_outside_the_worktree() {
+    let repository = Repo::worktree();
+
+    for path in ["../outside.txt", "sub/../../outside.txt", "/etc/passwd"] {
+        let failure = untracked(&repository.path, &GitPath::from(path)).unwrap_err();
+        assert!(
+            failure.stderr.contains("worktree"),
+            "{path}: {}",
+            failure.stderr
+        );
+    }
+}
+
+#[test]
+fn untracked_carries_a_path_with_spaces_and_cjk() {
+    let repository = Repo::worktree();
+    repository.write("新 目录/文件 名.txt", "内容\n");
+
+    let text = untracked_file_patch(&repository.path, "新 目录/文件 名.txt");
+
+    assert!(
+        text.text
+            .contains("diff --git a/新 目录/文件 名.txt b/新 目录/文件 名.txt\n")
+    );
+    assert!(text.text.contains("+++ b/新 目录/文件 名.txt\n"));
+    assert!(text.text.contains("@@ -0,0 +1 @@\n+内容\n"));
+    assert_eq!(text.new_size, Some(7));
+
+    let parsed = parse_file_patch(&text.text).expect("a patch");
+    assert_eq!(parsed.header.new_path, "新 目录/文件 名.txt");
+    assert_eq!(parsed.hunks[0].lines[0].text, "内容");
 }

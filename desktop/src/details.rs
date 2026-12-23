@@ -8,8 +8,9 @@ use gpui::{
 use pitui_core::CommitHash;
 use pitui_git::desktop::{ChangeKind, Details, FileChange};
 
-use crate::state::{self, Copied, Session};
+use crate::state::{self, Copied, DetailsPage, Session};
 use crate::theme;
+use crate::viewer;
 use crate::workspace::Workspace;
 
 /// File rows listed in the pane; the rest are only counted.
@@ -23,13 +24,18 @@ const HEADER_HEIGHT: f32 = 32.0;
 #[derive(Clone, Copy, PartialEq)]
 struct DragSplit;
 
-/// The pane: a header over the commit or the comparison on screen.
-pub(crate) fn render_details(view: &Workspace, cx: &Context<Workspace>) -> AnyElement {
+/// The pane: a header over the commit or the comparison on screen, or over
+/// the diff viewer once the Changes tab is picked.
+pub(crate) fn render_details(
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> AnyElement {
     let body = match view.session(cx) {
         Some(session) if session.compare_ends().is_some() => {
-            comparison_body(session, cx).into_any_element()
+            comparison_body(view, session, window, cx).into_any_element()
         }
-        Some(session) => commit_body(session, cx).into_any_element(),
+        Some(session) => commit_body(view, session, window, cx).into_any_element(),
         None => {
             hint_body("Select a commit to read its message and changed files.").into_any_element()
         }
@@ -103,7 +109,12 @@ fn share(bounds: Bounds<Pixels>, position: gpui::Point<Pixels>, horizontal: bool
     }
 }
 
-fn commit_body(session: &Session, cx: &Context<Workspace>) -> Div {
+fn commit_body(
+    view: &Workspace,
+    session: &Session,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
     let Some(row) = session.selected_row().cloned() else {
         return column(
             Vec::new(),
@@ -121,7 +132,7 @@ fn commit_body(session: &Session, cx: &Context<Workspace>) -> Div {
         .px_3()
         .border_b_1()
         .border_color(theme::border())
-        .child(theme::caption("COMMIT"))
+        .child(page_tabs(session, cx))
         .child(
             div()
                 .text_size(px(11.0))
@@ -150,16 +161,17 @@ fn commit_body(session: &Session, cx: &Context<Workspace>) -> Div {
             "Open in Window",
             cx.listener(|view, _, _, cx| view.open_review(cx)),
         ));
-    let content = match (session.details(), session.details_failure()) {
-        (Some(details), _) => {
+    let content: AnyElement = match (session.details(), session.details_failure()) {
+        (Some(details), _) if session.details_page() == DetailsPage::Commit => {
             let own = session
                 .selected_index()
                 .is_some_and(|index| session.is_own_commit(index));
             let refs = state::ref_labels(&row.decorations);
             commit_content(details, &refs, session.details_parent(), own, cx)
         }
-        (None, Some(failure)) => failure_body(failure, cx),
-        (None, None) => hint_body("Loading commit…"),
+        (Some(_), _) => viewer::render_viewer(view, session, window, cx).into_any_element(),
+        (None, Some(failure)) => failure_body(failure, cx).into_any_element(),
+        (None, None) => hint_body("Loading commit…").into_any_element(),
     };
     column(vec![header.into_any_element()], content)
 }
@@ -171,7 +183,7 @@ fn commit_content(
     parent: usize,
     own: bool,
     cx: &Context<Workspace>,
-) -> Stateful<Div> {
+) -> AnyElement {
     let links = parents_cell(
         &details.parents,
         parent,
@@ -185,10 +197,67 @@ fn commit_content(
         meta_section(&details.oid, refs, links).into_any_element(),
         files_section(&details.files, "commit").into_any_element(),
     ])
+    .into_any_element()
+}
+
+/// The Commit and Changes pages of the pane, as Fork's tabs above the
+/// details; the active one is tinted.
+fn page_tabs(session: &Session, cx: &Context<Workspace>) -> Div {
+    let page = session.details_page();
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(page_tab(
+            "details-commit",
+            "Commit",
+            page == DetailsPage::Commit,
+            cx.listener(|view, _, _, cx| view.show_details_page(DetailsPage::Commit, cx)),
+        ))
+        .child(page_tab(
+            "details-changes",
+            "Changes",
+            page == DetailsPage::Changes,
+            cx.listener(|view, _, _, cx| view.show_details_page(DetailsPage::Changes, cx)),
+        ))
+}
+
+fn page_tab(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(22.0))
+        .px_2()
+        .flex()
+        .items_center()
+        .rounded(px(4.0))
+        .when(active, |this| {
+            this.bg(theme::chip())
+                .text_color(theme::accent())
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!active, |this| this.hover(|style| style.bg(theme::hover())))
+        .text_size(px(11.0))
+        .line_height(px(13.0))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
 }
 
 /// The two ends of a comparison and the files between them.
-fn comparison_body(session: &Session, cx: &Context<Workspace>) -> Div {
+fn comparison_body(
+    view: &Workspace,
+    session: &Session,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
     let (base, target) = session
         .compare_end_oids()
         .map(|(base, target)| (base.short().to_string(), target.short().to_string()))
@@ -204,6 +273,7 @@ fn comparison_body(session: &Session, cx: &Context<Workspace>) -> Div {
         .px_3()
         .border_b_1()
         .border_color(theme::border())
+        .child(page_tabs(session, cx))
         .child(theme::caption("COMPARING"))
         .child(
             div()
@@ -232,17 +302,21 @@ fn comparison_body(session: &Session, cx: &Context<Workspace>) -> Div {
             "× Close",
             cx.listener(|view, _, _, cx| view.clear_compare(cx)),
         ));
-    let content = match (session.comparison(), session.comparison_failure()) {
-        (Some(comparison), _) => {
+    let content: AnyElement = match (session.comparison(), session.comparison_failure()) {
+        (Some(comparison), _) if session.details_page() == DetailsPage::Commit => {
             let count = comparison.files.len();
             scroll(vec![
                 comparison_summary(count).into_any_element(),
                 files_section(&comparison.files, "comparison").into_any_element(),
             ])
+            .into_any_element()
         }
-        (None, Some(failure)) => failure_body(failure, cx),
-        (None, None) if session.comparison_pending() => hint_body("Comparing…"),
-        (None, None) => hint_body("The files between the two commits are not loaded yet."),
+        (Some(_), _) => viewer::render_viewer(view, session, window, cx).into_any_element(),
+        (None, Some(failure)) => failure_body(failure, cx).into_any_element(),
+        (None, None) if session.comparison_pending() => hint_body("Comparing…").into_any_element(),
+        (None, None) => {
+            hint_body("The files between the two commits are not loaded yet.").into_any_element()
+        }
     };
     column(vec![header.into_any_element()], content)
 }
@@ -312,7 +386,7 @@ fn copied_label(copied: Option<Copied>) -> Option<Div> {
 }
 
 /// A text button of the header; `theme::button` is taller than the strip.
-fn small_button(
+pub(crate) fn small_button(
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,

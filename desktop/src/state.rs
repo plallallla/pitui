@@ -11,12 +11,18 @@ use std::{
 };
 
 use pitui_core::{
-    Branch, CommitHash, Frontier, GraphRow, Tag, WorkingTreeChange, visible_position, visible_rows,
+    Branch, CommitHash, Frontier, GitPath, GraphRow, Tag, WorkingTreeChange, visible_position,
+    visible_rows,
 };
 use pitui_git::GitFailure;
-use pitui_git::desktop::{Comparison, Details, HistoryPage, HistoryRow, Snapshot};
+use pitui_git::desktop::{
+    ChangeKind, Comparison, Details, DiffEnd, HistoryPage, HistoryRow, PatchText, Snapshot,
+};
 
+use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
+use crate::file_tree::{FileEntry, FileGroup, FileTree};
 use crate::ref_tree::RefTree;
+use crate::text_input::TextInput;
 
 /// Rows fetched per history request.
 pub const HISTORY_PAGE: usize = 200;
@@ -43,6 +49,25 @@ pub enum Pane {
     #[default]
     History,
     Changes,
+}
+
+/// Which page the details pane of a commit shows: the commit itself, or the
+/// files it changed with the patch of the selected one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetailsPage {
+    #[default]
+    Commit,
+    Changes,
+}
+
+/// What the find field did with a key, for the caller to react to: narrow the
+/// rows, jump to a match, close the bar, or nothing at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindEdit {
+    Ignored,
+    Changed,
+    Submitted { backward: bool },
+    Escape,
 }
 
 /// Where the details sit relative to the commit list.
@@ -204,6 +229,18 @@ pub struct Session {
     previewing: bool,
     /// The parent the file list is diffed against; merges may pick another.
     details_parent: usize,
+    /// Which page the details pane of a commit shows.
+    details_page: DetailsPage,
+    /// The file column of the changes page and of the local changes pane.
+    files: FileTree,
+    /// Selected row of the column, always a file row when set.
+    file_row: Option<usize>,
+    /// The patch on screen and the options that shape it.
+    diff: DiffView,
+    /// Whether the find bar over the patch is on screen.
+    find_open: bool,
+    /// The find field's text; the query the patch rows are matched by.
+    find: TextInput,
     layout: Layout,
     /// Selections left behind by `navigate_to`, newest last.
     back: Vec<CommitHash>,
@@ -250,6 +287,12 @@ impl Session {
             details_ratio: DEFAULT_DETAILS_RATIO,
             previewing: false,
             details_parent: 0,
+            details_page: DetailsPage::Commit,
+            files: FileTree::new(),
+            file_row: None,
+            diff: DiffView::new(),
+            find_open: false,
+            find: TextInput::default(),
             layout: Layout::Auto,
             back: Vec::new(),
             forward: Vec::new(),
@@ -307,6 +350,13 @@ impl Session {
         self.back.clear();
         self.forward.clear();
         self.details_parent = 0;
+        // The next repository starts readable again: the commit page and the
+        // find bar closed. The column goes with the data it listed; the
+        // arrangement the user picked (view, sort, filter, folds) and the diff
+        // options survive, like the layout does.
+        self.details_page = DetailsPage::Commit;
+        self.find_open = false;
+        self.find.clear();
         self.clear_details();
     }
 
@@ -331,10 +381,14 @@ impl Session {
                 // Only a refresh of the repository on screen carries the
                 // selection and the comparison over; a switch starts at the
                 // newest commit.
-                let (previous_oid, previous_ends) = if replaced {
-                    (None, None)
+                let (previous_oid, previous_ends, files_key) = if replaced {
+                    (None, None, None)
                 } else {
-                    (self.selected_oid().cloned(), self.end_oids())
+                    (
+                        self.selected_oid().cloned(),
+                        self.end_oids(),
+                        self.selected_file_key(),
+                    )
                 };
                 self.frontier = Frontier::new();
                 self.graph = self.frontier.extend(
@@ -366,6 +420,7 @@ impl Session {
                 self.clear_comparison();
                 self.refold();
                 self.keep_selection_visible();
+                self.refresh_files_with(files_key);
                 Outcome::Applied { replaced }
             }
             Err(failure) => {
@@ -880,10 +935,14 @@ impl Session {
         }
         self.comparison_request = None;
         match outcome {
-            Ok(comparison) => self.comparison = Some(comparison),
+            Ok(comparison) => {
+                self.comparison = Some(comparison);
+                self.refresh_files();
+            }
             Err(failure) => {
                 self.comparison = None;
                 self.comparison_failure = Some(sanitize_failure(&failure.stderr));
+                self.clear_column();
             }
         }
         true
@@ -893,6 +952,9 @@ impl Session {
         self.comparison = None;
         self.comparison_request = None;
         self.comparison_failure = None;
+        // The column listed the comparison's files, and the patch showed one
+        // of them; both go with it.
+        self.clear_column();
     }
 
     /// Moves the selection by on-screen rows, skipping folded ones.
@@ -959,11 +1021,13 @@ impl Session {
             Ok(details) => {
                 self.details = Some(details);
                 self.details_oid = Some(request.oid.clone());
+                self.refresh_files();
             }
             Err(failure) => {
                 self.details = None;
                 self.details_oid = None;
                 self.details_failure = Some(sanitize_failure(&failure.stderr));
+                self.clear_column();
             }
         }
         true
@@ -974,6 +1038,419 @@ impl Session {
         self.details_oid = None;
         self.details_failure = None;
         self.details_request = None;
+        // The column listed the commit's files and the patch showed one of
+        // them; both go with the details. A comparison on screen lists its own
+        // files again the moment its answer lands.
+        self.clear_column();
+    }
+
+    // Diff pane: the file column, the selection and the patch --------------------
+
+    pub fn details_page(&self) -> DetailsPage {
+        self.details_page
+    }
+
+    /// Switches the page; the changes page selects the first file when nothing
+    /// is selected, so a patch has something to show at once.
+    pub fn show_details_page(&mut self, page: DetailsPage) -> bool {
+        if self.details_page == page {
+            return false;
+        }
+        self.details_page = page;
+        if page == DetailsPage::Changes {
+            self.sync_file_selection(true);
+        }
+        true
+    }
+
+    pub fn files(&self) -> &FileTree {
+        &self.files
+    }
+
+    /// View, sort, filter and fold toggles go straight to the column; follow
+    /// them with [`Self::sync_file_selection`], which drops a selection the
+    /// change filtered or folded away.
+    pub fn files_mut(&mut self) -> &mut FileTree {
+        &mut self.files
+    }
+
+    /// Drops a selection that is no longer a file row (filtered or folded
+    /// away) and, when `prefer_first`, selects the first file row instead.
+    /// Returns whether the selection changed.
+    pub fn sync_file_selection(&mut self, prefer_first: bool) -> bool {
+        if self
+            .file_row
+            .is_some_and(|row| self.files.file_at(row).is_some())
+        {
+            return false;
+        }
+        let first = prefer_first.then(|| self.files.next_file(None)).flatten();
+        if first == self.file_row {
+            return false;
+        }
+        self.file_row = first;
+        true
+    }
+
+    pub fn file_row(&self) -> Option<usize> {
+        self.file_row
+    }
+
+    /// Selects `row` when it is a file row (`None` clears); a header, a
+    /// directory or a row past the end selects nothing. Returns whether the
+    /// selection changed.
+    pub fn select_file_row(&mut self, row: Option<usize>) -> bool {
+        let row = row.filter(|row| self.files.file_at(*row).is_some());
+        if row == self.file_row {
+            return false;
+        }
+        self.file_row = row;
+        true
+    }
+
+    /// Moves the selection by file rows, stepping over headers and directories.
+    /// With no selection the first (`delta > 0`) or the last file is selected.
+    /// Returns whether the selection changed.
+    pub fn move_file_selection(&mut self, delta: isize) -> bool {
+        let Some(current) = self.file_row else {
+            let first = if delta > 0 {
+                self.files.next_file(None)
+            } else {
+                self.files.prev_file(None)
+            };
+            return self.select_file_row(first);
+        };
+        let mut next = current;
+        for _ in 0..delta.unsigned_abs() {
+            let stepped = if delta > 0 {
+                self.files.next_file(Some(next))
+            } else {
+                self.files.prev_file(Some(next))
+            };
+            match stepped {
+                Some(row) => next = row,
+                None => break,
+            }
+        }
+        self.select_file_row(Some(next))
+    }
+
+    /// The selected entry with its section, so the header can say which group
+    /// (and, in the local changes pane, which ends) it belongs to.
+    pub fn selected_entry(&self) -> Option<(&FileGroup, &FileEntry)> {
+        let (group, _, entry) = self.files.file_at(self.file_row?)?;
+        Some((group, entry))
+    }
+
+    pub fn diff(&self) -> &DiffView {
+        &self.diff
+    }
+
+    /// Rebuilds the column from whatever is on screen — the working tree, a
+    /// comparison, or the files of a single commit — keeping the selected file
+    /// when it is still listed and taking the first one otherwise. Returns
+    /// whether the column or the selection changed.
+    pub fn refresh_files(&mut self) -> bool {
+        // The file the user had, named by what it is rather than by where it
+        // sat: the rebuild may reorder the rows under the same selection.
+        self.refresh_files_with(self.selected_file_key())
+    }
+
+    /// [`Self::refresh_files`] with the selection to keep spelled out, for the
+    /// refresh a new snapshot triggers: the clearing it runs before the rebuild
+    /// would otherwise lose the selection before the column is read again.
+    fn refresh_files_with(&mut self, selected: Option<(String, GitPath, Option<GitPath>)>) -> bool {
+        let listed = self.files.set_groups(self.file_groups());
+        let selection = match selected.as_ref().and_then(|key| self.row_of_key(key)) {
+            Some(row) => self.select_file_row(Some(row)),
+            None => self.sync_file_selection(true),
+        };
+        listed || selection
+    }
+
+    /// The ends the selected entry is diffed between: the two commits of a
+    /// comparison, a commit against the parent it is listed against (the empty
+    /// tree for a root commit), or the ends its local-changes section compares.
+    /// `None` when nothing on screen can show a patch.
+    pub fn diff_ends(&self) -> Option<(DiffEnd, DiffEnd)> {
+        match self.pane {
+            Pane::Changes => self.worktree_ends(),
+            Pane::History => {
+                if let Some(comparison) = &self.comparison {
+                    return Some((comparison.base.clone(), comparison.target.clone()));
+                }
+                self.commit_ends()
+            }
+        }
+    }
+
+    /// Ends for the commit the details belong to.
+    fn commit_ends(&self) -> Option<(DiffEnd, DiffEnd)> {
+        let oid = self.details_oid.as_ref()?;
+        let base = self
+            .details
+            .as_ref()?
+            .parents
+            .get(self.details_parent)
+            .map(|parent| DiffEnd::Commit(parent.clone()))
+            .unwrap_or(DiffEnd::EmptyTree);
+        Some((base, DiffEnd::Commit(oid.clone())))
+    }
+
+    /// Ends for the section the selected working-tree entry sits in. A
+    /// conflicted path has no single patch to show.
+    fn worktree_ends(&self) -> Option<(DiffEnd, DiffEnd)> {
+        let (group, _) = self.selected_entry()?;
+        match change_group_of(&group.label)? {
+            ChangeGroup::Staged => Some((
+                self.head_oid()
+                    .map(|oid| DiffEnd::Commit(oid.clone()))
+                    .unwrap_or(DiffEnd::EmptyTree),
+                DiffEnd::Index,
+            )),
+            ChangeGroup::Unstaged => Some((DiffEnd::Index, DiffEnd::Worktree)),
+            ChangeGroup::Untracked => Some((DiffEnd::EmptyTree, DiffEnd::Worktree)),
+            ChangeGroup::Conflicted => None,
+        }
+    }
+
+    /// The sections the column lists for whatever is on screen: the four
+    /// working-tree groups, or one section for the comparison or the commit.
+    fn file_groups(&self) -> Vec<FileGroup> {
+        match self.pane {
+            Pane::Changes => self.worktree_groups(),
+            Pane::History => {
+                if let Some(comparison) = &self.comparison {
+                    return vec![FileGroup {
+                        label: format!(
+                            "{}…{}",
+                            end_label(&comparison.base),
+                            end_label(&comparison.target)
+                        ),
+                        entries: comparison
+                            .files
+                            .iter()
+                            .map(|file| FileEntry {
+                                path: file.path.clone(),
+                                old_path: file.old_path.clone(),
+                                kind: file.kind,
+                            })
+                            .collect(),
+                    }];
+                }
+                let Some(details) = &self.details else {
+                    return Vec::new();
+                };
+                let label = match details.parents.get(self.details_parent) {
+                    Some(parent) => format!("vs {}", parent.short()),
+                    // Out of range cannot happen through the UI; the first
+                    // parent still beats labelling a parented commit a root.
+                    None if !details.parents.is_empty() => {
+                        format!("vs {}", details.parents[0].short())
+                    }
+                    None => "root commit".to_string(),
+                };
+                vec![FileGroup {
+                    label,
+                    entries: details
+                        .files
+                        .iter()
+                        .map(|file| FileEntry {
+                            path: file.path.clone(),
+                            old_path: file.old_path.clone(),
+                            kind: file.kind,
+                        })
+                        .collect(),
+                }]
+            }
+        }
+    }
+
+    /// The working-tree sections in display order, keeping the paths so the
+    /// column can hand entries back to Git.
+    fn worktree_groups(&self) -> Vec<FileGroup> {
+        let Some(snapshot) = self.loaded.as_ref() else {
+            return Vec::new();
+        };
+        [
+            ChangeGroup::Conflicted,
+            ChangeGroup::Staged,
+            ChangeGroup::Unstaged,
+            ChangeGroup::Untracked,
+        ]
+        .into_iter()
+        .filter_map(|group| {
+            let entries: Vec<FileEntry> = snapshot
+                .changes
+                .iter()
+                .filter(|change| belongs_to(change, group))
+                .map(|change| FileEntry {
+                    path: change.path.clone(),
+                    old_path: change.old_path.clone(),
+                    kind: change_kind(
+                        change.index_status,
+                        change.worktree_status,
+                        group == ChangeGroup::Staged,
+                    ),
+                })
+                .collect();
+            (!entries.is_empty()).then_some(FileGroup {
+                label: group.label().to_string(),
+                entries,
+            })
+        })
+        .collect()
+    }
+
+    /// What names the selected file: its section label, path and old path, the
+    /// same triple a rebuilt section lists it under.
+    fn selected_file_key(&self) -> Option<(String, GitPath, Option<GitPath>)> {
+        let (group, entry) = self.selected_entry()?;
+        Some((
+            group.label.clone(),
+            entry.path.clone(),
+            entry.old_path.clone(),
+        ))
+    }
+
+    /// The row a rebuilt column lists a file under, found by its key.
+    fn row_of_key(&self, key: &(String, GitPath, Option<GitPath>)) -> Option<usize> {
+        let (label, path, old_path) = (&key.0, &key.1, &key.2);
+        let group = self
+            .files
+            .groups()
+            .iter()
+            .position(|group| group.label == *label)?;
+        let entry = self.files.groups()[group]
+            .entries
+            .iter()
+            .position(|entry| &entry.path == path && &entry.old_path == old_path)?;
+        self.files.row_of(group, entry)
+    }
+
+    /// Hands the patch to run for the selected entry to the caller. `None`
+    /// while it is in flight or already on screen, and when nothing can be
+    /// shown — a moved selection, a conflicted path — in which case the patch
+    /// of whatever was shown before is cleared.
+    pub fn begin_patch(&mut self) -> Option<PatchRequest> {
+        let Some((base, target)) = self.diff_ends() else {
+            self.diff.clear();
+            return None;
+        };
+        let Some((_, entry)) = self.selected_entry() else {
+            self.diff.clear();
+            return None;
+        };
+        self.diff.show(base, target, entry.clone())
+    }
+
+    /// Re-asks for the patch after a failure.
+    pub fn retry_patch(&mut self) -> Option<PatchRequest> {
+        self.diff.retry()
+    }
+
+    /// Returns whether the response was applied; one to a superseded request
+    /// is dropped.
+    pub fn apply_patch(
+        &mut self,
+        request: &PatchRequest,
+        outcome: Result<PatchText, GitFailure>,
+    ) -> bool {
+        self.diff.apply(request, outcome)
+    }
+
+    /// New options for the patch: `Some(request)` when Git must be asked again
+    /// (context or whitespace changed), `None` when the rows rebuilt in place.
+    pub fn set_diff_options(&mut self, options: DiffOptions) -> Option<PatchRequest> {
+        self.diff.set_options(options)
+    }
+
+    /// Column budget for wrapping; the rows rebuild when it changes.
+    pub fn set_diff_wrap_width(&mut self, columns: Option<usize>) -> bool {
+        self.diff.set_wrap_width(columns)
+    }
+
+    /// Remembers where the patch of `target` was scrolled to, so coming back
+    /// to a file restores its place even though another file is on screen now.
+    pub fn remember_diff_scroll_for(&mut self, target: &DiffTarget, row: usize) {
+        self.diff.remember_scroll_for(target, row);
+    }
+
+    /// The row of the next (`forward`) or previous hunk from `from_row`.
+    pub fn jump_hunk(&mut self, from_row: usize, forward: bool) -> Option<usize> {
+        let jumped = if forward {
+            self.diff.next_hunk(from_row)
+        } else {
+            self.diff.prev_hunk(from_row)
+        };
+        jumped.map(|(_, row)| row)
+    }
+
+    pub fn find_open(&self) -> bool {
+        self.find_open
+    }
+
+    /// Opens or closes the find bar over the patch. Opening selects the whole
+    /// query, so the first keystroke replaces it; closing clears the matches
+    /// the rows hold while the field keeps its text for the next time.
+    pub fn set_find_open(&mut self, open: bool) -> bool {
+        if self.find_open == open {
+            return false;
+        }
+        self.find_open = open;
+        if open {
+            self.find.key(crate::text_input::Key::SelectAll);
+        } else {
+            self.diff.set_find("");
+        }
+        true
+    }
+
+    pub fn find_input(&self) -> &TextInput {
+        &self.find
+    }
+
+    /// Applies a key to the find field. A new query narrows the matches the
+    /// rows hold, Enter hands the jump to [`Self::find_jump`], Escape closes
+    /// the bar, and anything the field does not edit stays free.
+    pub fn find_key(&mut self, key: crate::text_input::Key) -> FindEdit {
+        let before = self.find.text().to_string();
+        match self.find.key(key) {
+            crate::text_input::Outcome::Submitted { backward } => FindEdit::Submitted { backward },
+            crate::text_input::Outcome::Escape => {
+                self.set_find_open(false);
+                FindEdit::Escape
+            }
+            crate::text_input::Outcome::Ignored | crate::text_input::Outcome::Copied(_) => {
+                FindEdit::Ignored
+            }
+            crate::text_input::Outcome::Changed => {
+                // A moved caret reports change too, but only a new query
+                // gives the rows something else to match.
+                if self.find.text() != before {
+                    self.diff.set_find(self.find.text());
+                }
+                FindEdit::Changed
+            }
+        }
+    }
+
+    /// The row of the next (`forward`) or previous match, wrapping around.
+    pub fn find_jump(&mut self, forward: bool) -> Option<usize> {
+        if forward {
+            self.diff.find_next()
+        } else {
+            self.diff.find_prev()
+        }
+    }
+
+    /// Empties the column and takes the patch with it. The arrangement the
+    /// user picked — view, sort, filter, folds — and the diff options survive,
+    /// so the next listing opens the way they left it.
+    fn clear_column(&mut self) {
+        self.files.set_groups(Vec::new());
+        self.file_row = None;
+        self.diff.clear();
     }
 
     pub fn notice(&self) -> Option<&str> {
@@ -994,6 +1471,9 @@ impl Session {
 
     pub fn show_pane(&mut self, pane: Pane) {
         self.pane = pane;
+        // The column lists another source now: the working tree instead of the
+        // commit's or the comparison's files.
+        self.refresh_files();
     }
 
     /// Whether the subject of row `index` says anything beyond itself.
@@ -1097,6 +1577,7 @@ impl Session {
         }
         self.details_parent = parent;
         self.clear_details();
+        self.refresh_files();
         true
     }
 
@@ -1382,48 +1863,6 @@ impl ChangeGroup {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChangeEntry {
-    pub status: String,
-    pub path: String,
-    pub old_path: Option<String>,
-}
-
-impl ChangeEntry {
-    fn new(change: &WorkingTreeChange) -> Self {
-        Self {
-            status: change.status_code(),
-            path: change.path.as_str().to_string(),
-            old_path: change
-                .old_path
-                .as_ref()
-                .map(|path| path.as_str().to_string()),
-        }
-    }
-}
-
-/// Groups porcelain entries into the four sections the changes pane shows, in
-/// display order and without empty sections. A path modified in both the index
-/// and the worktree appears under both.
-pub fn group_changes(changes: &[WorkingTreeChange]) -> Vec<(ChangeGroup, Vec<ChangeEntry>)> {
-    [
-        ChangeGroup::Conflicted,
-        ChangeGroup::Staged,
-        ChangeGroup::Unstaged,
-        ChangeGroup::Untracked,
-    ]
-    .into_iter()
-    .filter_map(|group| {
-        let entries = changes
-            .iter()
-            .filter(|change| belongs_to(change, group))
-            .map(ChangeEntry::new)
-            .collect::<Vec<_>>();
-        (!entries.is_empty()).then_some((group, entries))
-    })
-    .collect()
-}
-
 fn belongs_to(change: &WorkingTreeChange, group: ChangeGroup) -> bool {
     match group {
         ChangeGroup::Conflicted => change.is_conflicted(),
@@ -1432,6 +1871,65 @@ fn belongs_to(change: &WorkingTreeChange, group: ChangeGroup) -> bool {
             !change.is_conflicted() && !change.is_untracked() && change.has_worktree_changes()
         }
         ChangeGroup::Untracked => change.is_untracked(),
+    }
+}
+
+/// The group a column section was built for, back from the label it shows.
+fn change_group_of(label: &str) -> Option<ChangeGroup> {
+    [
+        ChangeGroup::Conflicted,
+        ChangeGroup::Staged,
+        ChangeGroup::Unstaged,
+        ChangeGroup::Untracked,
+    ]
+    .into_iter()
+    .find(|group| group.label() == label)
+}
+
+/// Status letter of a working-tree entry as the column shows it: `staged`
+/// picks the index letter, else the worktree letter. Both sides left
+/// unmerged means unmerged whatever letter either side alone carries, and an
+/// untracked file is an addition to be.
+pub fn change_kind(index_status: char, worktree_status: char, staged: bool) -> ChangeKind {
+    if is_conflicted_pair(index_status, worktree_status) {
+        return ChangeKind::Unmerged;
+    }
+    match if staged {
+        index_status
+    } else {
+        worktree_status
+    } {
+        'A' | '?' => ChangeKind::Added,
+        'C' => ChangeKind::Copied,
+        'D' => ChangeKind::Deleted,
+        'M' => ChangeKind::Modified,
+        'R' => ChangeKind::Renamed,
+        'T' => ChangeKind::TypeChanged,
+        'U' => ChangeKind::Unmerged,
+        _ => ChangeKind::Unknown,
+    }
+}
+
+/// Whether the porcelain pair leaves the path conflicted, decided by
+/// [`WorkingTreeChange::is_conflicted`] so both read one rule.
+fn is_conflicted_pair(index_status: char, worktree_status: char) -> bool {
+    WorkingTreeChange {
+        index_status,
+        worktree_status,
+        path: GitPath::default(),
+        old_path: None,
+    }
+    .is_conflicted()
+}
+
+/// How a comparison end is named in the column's section label.
+fn end_label(end: &DiffEnd) -> String {
+    match end {
+        DiffEnd::Commit(oid) => oid.short().to_string(),
+        DiffEnd::EmptyTree => "empty".to_string(),
+        DiffEnd::Index => "index".to_string(),
+        DiffEnd::Worktree => "worktree".to_string(),
+        DiffEnd::Stash(index) => format!("stash@{index}"),
     }
 }
 
@@ -1528,8 +2026,11 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diff_state::{DiffLayout, DiffTarget};
+    use crate::file_tree::{FileRow, FileView};
+    use crate::text_input::Key;
     use pitui_core::{BranchKind, BranchName, GitPath};
-    use pitui_git::desktop::{ChangeKind, DiffEnd, FileChange};
+    use pitui_git::desktop::{ChangeKind, DiffEnd, FileChange, PatchContext};
     use std::time::Duration;
 
     fn row(oid: &str, parents: &[&str]) -> HistoryRow {
@@ -1861,45 +2362,6 @@ mod tests {
         session.apply_snapshot(generation, Ok(detached));
         assert!(session.is_detached());
         assert!(!session.is_unborn());
-    }
-
-    #[test]
-    fn changes_are_grouped_in_display_order() {
-        let changes = vec![
-            change('M', ' ', "src/staged.rs"),
-            change('M', 'M', "src/both.rs"),
-            change('?', '?', "notes.txt"),
-            change('U', 'U', "src/clash.rs"),
-            change(' ', 'M', "src/unstaged.rs"),
-        ];
-        let groups = group_changes(&changes);
-        let kinds: Vec<ChangeGroup> = groups.iter().map(|(group, _)| *group).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                ChangeGroup::Conflicted,
-                ChangeGroup::Staged,
-                ChangeGroup::Unstaged,
-                ChangeGroup::Untracked
-            ]
-        );
-        let paths = |group: ChangeGroup| -> Vec<String> {
-            groups
-                .iter()
-                .find(|(kind, _)| *kind == group)
-                .map(|(_, entries)| entries.iter().map(|entry| entry.path.clone()).collect())
-                .unwrap_or_default()
-        };
-        assert_eq!(
-            paths(ChangeGroup::Staged),
-            vec!["src/staged.rs", "src/both.rs"]
-        );
-        assert_eq!(
-            paths(ChangeGroup::Unstaged),
-            vec!["src/both.rs", "src/unstaged.rs"]
-        );
-        assert_eq!(paths(ChangeGroup::Conflicted), vec!["src/clash.rs"]);
-        assert!(group_changes(&[]).is_empty());
     }
 
     #[test]
@@ -2847,5 +3309,1010 @@ mod tests {
         session.mark_copied(Copied::Author);
         assert!(session.select(Some(1)));
         assert_eq!(session.copied(), None, "a selection move clears it");
+    }
+
+    // Diff pane: the file column, the selection and the patch --------------------
+
+    /// A patch as Git prints it: newline separated, with a trailing newline.
+    fn ok_patch(lines: &[&str]) -> Result<PatchText, GitFailure> {
+        let mut text = lines.join("\n");
+        text.push('\n');
+        Ok(PatchText {
+            text,
+            binary: false,
+            truncated: false,
+            old_size: None,
+            new_size: None,
+        })
+    }
+
+    fn patch_failure() -> Result<PatchText, GitFailure> {
+        Err(GitFailure::new("git diff", "fatal: bad revision"))
+    }
+
+    /// One hunk: three lines around a change of `src/a.rs`.
+    fn modification() -> Result<PatchText, GitFailure> {
+        ok_patch(&[
+            "diff --git a/src/a.rs b/src/a.rs",
+            "index 1234567..89abcde 100644",
+            "--- a/src/a.rs",
+            "+++ b/src/a.rs",
+            "@@ -1,3 +1,3 @@ fn main()",
+            " fn main() {",
+            "-    let x = 1;",
+            "+    let x = 2;",
+            " }",
+        ])
+    }
+
+    /// Two hunks, so hunk jumps have somewhere to go.
+    fn two_hunks() -> Result<PatchText, GitFailure> {
+        ok_patch(&[
+            "diff --git a/src/a.rs b/src/a.rs",
+            "--- a/src/a.rs",
+            "+++ b/src/a.rs",
+            "@@ -1,2 +1,2 @@",
+            " a",
+            "-b",
+            "+B",
+            "@@ -10 +10 @@",
+            "-d",
+            "+D",
+        ])
+    }
+
+    /// The details of commit `oid` with `parents`, listing `files` against the
+    /// first parent.
+    fn commit_details(oid: &str, parents: &[&str], files: &[(&str, ChangeKind)]) -> Details {
+        let mut details = details_with("Add the analysis engine");
+        details.oid = CommitHash(oid.to_string());
+        details.parents = parents
+            .iter()
+            .map(|parent| CommitHash((*parent).to_string()))
+            .collect();
+        details.files = files
+            .iter()
+            .map(|(path, kind)| FileChange {
+                kind: *kind,
+                path: GitPath::from(*path),
+                old_path: None,
+            })
+            .collect();
+        details
+    }
+
+    /// `chain()` with the newest commit selected and its files on screen.
+    fn detailed_commit() -> Session {
+        let (mut session, _) = loaded(chain());
+        let request = session.begin_details(CommitHash("c".into()));
+        assert!(session.apply_details(
+            &request,
+            Ok(commit_details(
+                "c",
+                &["b"],
+                &[
+                    ("src/a.rs", ChangeKind::Modified),
+                    ("src/b.rs", ChangeKind::Added),
+                    ("lib.rs", ChangeKind::Deleted),
+                ],
+            ))
+        ));
+        session
+    }
+
+    /// A comparison of `base` against `target` that changed `paths`.
+    fn comparison_between(base: &str, target: &str, paths: &[&str]) -> Comparison {
+        Comparison {
+            base: DiffEnd::Commit(CommitHash(base.to_string())),
+            target: DiffEnd::Commit(CommitHash(target.to_string())),
+            files: paths
+                .iter()
+                .map(|path| FileChange {
+                    kind: ChangeKind::Modified,
+                    path: GitPath::from(*path),
+                    old_path: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// One entry of each group; `src/both.rs` is staged and unstaged.
+    fn working_changes() -> Vec<WorkingTreeChange> {
+        vec![
+            change('U', 'U', "src/clash.rs"),
+            change('M', 'M', "src/both.rs"),
+            change('M', ' ', "src/staged.rs"),
+            change(' ', 'M', "src/unstaged.rs"),
+            change('?', '?', "notes.txt"),
+        ]
+    }
+
+    fn working(history: Vec<HistoryRow>, changes: Vec<WorkingTreeChange>) -> Snapshot {
+        let mut snapshot = snapshot(history);
+        snapshot.changes = changes;
+        snapshot
+    }
+
+    /// `chain()` with a full working tree, on the local changes pane.
+    fn loaded_working() -> Session {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        session.apply_snapshot(generation, Ok(working(chain(), working_changes())));
+        session.show_pane(Pane::Changes);
+        session
+    }
+
+    /// The row listing `path` inside the section labelled `label`.
+    fn row_of(session: &Session, label: &str, path: &str) -> Option<usize> {
+        let groups = session.files().groups();
+        let group = groups.iter().position(|group| group.label == label)?;
+        let entry = groups[group]
+            .entries
+            .iter()
+            .position(|entry| entry.path.as_str() == path)?;
+        session.files().row_of(group, entry)
+    }
+
+    fn section_label(session: &Session) -> String {
+        session
+            .files()
+            .groups()
+            .first()
+            .map(|group| group.label.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn change_kind_reads_the_letter_the_side_picks() {
+        assert_eq!(change_kind('A', ' ', true), ChangeKind::Added);
+        assert_eq!(change_kind('M', ' ', true), ChangeKind::Modified);
+        assert_eq!(change_kind('D', ' ', true), ChangeKind::Deleted);
+        assert_eq!(change_kind('R', ' ', true), ChangeKind::Renamed);
+        assert_eq!(change_kind('C', ' ', true), ChangeKind::Copied);
+        assert_eq!(change_kind('T', ' ', true), ChangeKind::TypeChanged);
+        assert_eq!(change_kind(' ', 'M', false), ChangeKind::Modified);
+        assert_eq!(change_kind(' ', 'D', false), ChangeKind::Deleted);
+        // The side picked decides: one entry, one letter per side.
+        assert_eq!(change_kind('M', 'D', true), ChangeKind::Modified);
+        assert_eq!(change_kind('M', 'D', false), ChangeKind::Deleted);
+    }
+
+    #[test]
+    fn change_kind_shows_untracked_and_conflicted_entries() {
+        assert_eq!(change_kind('?', '?', true), ChangeKind::Added);
+        assert_eq!(change_kind('?', '?', false), ChangeKind::Added);
+        assert_eq!(
+            change_kind(' ', '!', false),
+            ChangeKind::Unknown,
+            "a letter this client does not know, picked from the worktree"
+        );
+        assert_eq!(
+            change_kind('!', ' ', true),
+            ChangeKind::Unknown,
+            "or picked from the index"
+        );
+        for (index, worktree) in [
+            ('D', 'D'),
+            ('A', 'U'),
+            ('U', 'D'),
+            ('U', 'A'),
+            ('D', 'U'),
+            ('A', 'A'),
+            ('U', 'U'),
+        ] {
+            assert_eq!(change_kind(index, worktree, true), ChangeKind::Unmerged);
+            assert_eq!(change_kind(index, worktree, false), ChangeKind::Unmerged);
+        }
+        assert_eq!(
+            change_kind('U', ' ', true),
+            ChangeKind::Unmerged,
+            "a bare unmerged letter too"
+        );
+    }
+
+    #[test]
+    fn a_commit_column_lists_its_files_against_the_parent() {
+        let mut session = detailed_commit();
+        assert_eq!(session.details_page(), DetailsPage::Commit);
+        assert!(!session.refresh_files(), "the column is already current");
+        let groups = session.files().groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "vs b");
+        assert_eq!(groups[0].entries.len(), 3);
+        // The first file row is selected, whatever rows its section takes.
+        let (group, entry) = session.selected_entry().expect("a file selected");
+        assert_eq!(group.label, "vs b");
+        assert_eq!(entry.path.as_str(), "src/a.rs");
+        assert_eq!(entry.kind, ChangeKind::Modified);
+        assert_eq!(session.file_row(), Some(2), "header, src/, then the file");
+    }
+
+    #[test]
+    fn a_root_commit_column_says_root_and_diffs_the_empty_tree() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.select(Some(2)));
+        let request = session.begin_details(CommitHash("a".into()));
+        assert!(session.apply_details(
+            &request,
+            Ok(commit_details("a", &[], &[("only.rs", ChangeKind::Added)]))
+        ));
+        assert_eq!(section_label(&session), "root commit");
+        assert_eq!(
+            session.diff_ends(),
+            Some((DiffEnd::EmptyTree, DiffEnd::Commit(CommitHash("a".into()))))
+        );
+    }
+
+    #[test]
+    fn the_patch_of_the_selected_file_is_asked_for_between_the_commit_ends() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch to run");
+        assert_eq!(request.sequence, 1);
+        assert_eq!(
+            request.target,
+            DiffTarget {
+                base: DiffEnd::Commit(CommitHash("b".into())),
+                target: DiffEnd::Commit(CommitHash("c".into())),
+                entry: FileEntry {
+                    path: GitPath::from("src/a.rs"),
+                    old_path: None,
+                    kind: ChangeKind::Modified,
+                },
+            }
+        );
+        assert_eq!(request.context, PatchContext::Lines(3));
+        assert!(!request.ignore_space);
+        assert!(session.diff().pending());
+        assert!(
+            session.begin_patch().is_none(),
+            "one patch in flight at a time"
+        );
+
+        assert!(session.apply_patch(&request, modification()));
+        assert!(!session.diff().rows().is_empty(), "the answer is on screen");
+        assert!(
+            session.begin_patch().is_none(),
+            "the patch is already on screen"
+        );
+    }
+
+    #[test]
+    fn another_file_asks_for_its_own_patch_and_a_superseded_answer_is_dropped() {
+        let mut session = detailed_commit();
+        let first = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&first, modification()));
+
+        assert!(session.move_file_selection(1));
+        let second = session.begin_patch().expect("another patch");
+        assert_ne!(second.target.entry, first.target.entry);
+        assert_ne!(second.sequence, first.sequence);
+        assert!(
+            !session.apply_patch(&first, modification()),
+            "the answer to the superseded request"
+        );
+        assert!(session.apply_patch(&second, modification()));
+        assert_eq!(
+            session
+                .diff()
+                .target()
+                .map(|target| target.entry.path.as_str()),
+            Some("src/b.rs")
+        );
+    }
+
+    #[test]
+    fn a_failed_patch_is_reported_and_retried() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, patch_failure()));
+        assert_eq!(session.diff().failure(), Some("fatal: bad revision"));
+        let retry = session.retry_patch().expect("asked again");
+        assert_ne!(retry.sequence, request.sequence);
+        assert_eq!(retry.target, request.target);
+        assert!(session.diff().pending());
+        assert!(session.apply_patch(&retry, modification()));
+        assert!(!session.diff().rows().is_empty());
+    }
+
+    #[test]
+    fn a_comparison_column_lists_the_files_between_the_two_ends() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+        let request = session.begin_comparison().expect("two ends");
+        assert!(
+            session.apply_comparison(
+                &request,
+                Ok(comparison_between("c", "b", &["src/a.rs", "lib.rs"]))
+            ),
+            "the column follows the comparison without another call"
+        );
+        let groups = session.files().groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "c…b");
+        assert_eq!(groups[0].entries.len(), 2);
+        assert!(session.file_row().is_some(), "the first file is selected");
+        assert_eq!(
+            session.diff_ends(),
+            Some((
+                DiffEnd::Commit(CommitHash("c".into())),
+                DiffEnd::Commit(CommitHash("b".into()))
+            ))
+        );
+        let patch = session.begin_patch().expect("a patch");
+        assert_eq!(patch.target.base, DiffEnd::Commit(CommitHash("c".into())));
+        assert_eq!(patch.target.target, DiffEnd::Commit(CommitHash("b".into())));
+    }
+
+    #[test]
+    fn swapping_the_ends_swaps_the_label_and_the_diff_ends() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+        let request = session.begin_comparison().expect("two ends");
+        assert!(
+            session.apply_comparison(&request, Ok(comparison_between("c", "b", &["src/a.rs"])))
+        );
+        assert_eq!(section_label(&session), "c…b");
+
+        assert!(session.swap_ends());
+        assert!(
+            session.files().groups().is_empty(),
+            "the comparison went, so its column did"
+        );
+        assert_eq!(session.file_row(), None);
+        assert!(session.diff().target().is_none(), "the patch went with it");
+        assert!(session.begin_patch().is_none(), "nothing to diff yet");
+
+        let request = session.begin_comparison().expect("two ends again");
+        assert!(
+            session.apply_comparison(&request, Ok(comparison_between("b", "c", &["src/a.rs"])))
+        );
+        assert_eq!(section_label(&session), "b…c");
+        assert_eq!(
+            session.diff_ends(),
+            Some((
+                DiffEnd::Commit(CommitHash("b".into())),
+                DiffEnd::Commit(CommitHash("c".into()))
+            ))
+        );
+        let patch = session.begin_patch().expect("a patch");
+        assert_eq!(patch.target.base, DiffEnd::Commit(CommitHash("b".into())));
+        assert_eq!(patch.target.target, DiffEnd::Commit(CommitHash("c".into())));
+    }
+
+    #[test]
+    fn the_local_changes_column_keeps_the_four_sections_and_their_order() {
+        let session = loaded_working();
+        let labels: Vec<&str> = session
+            .files()
+            .groups()
+            .iter()
+            .map(|group| group.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Conflicted", "Staged", "Unstaged", "Untracked"]);
+        let paths = |label: &str| -> Vec<String> {
+            session
+                .files()
+                .groups()
+                .iter()
+                .find(|group| group.label == label)
+                .map(|group| {
+                    group
+                        .entries
+                        .iter()
+                        .map(|entry| entry.path.as_str().to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(paths("Conflicted"), ["src/clash.rs"]);
+        assert_eq!(paths("Staged"), ["src/both.rs", "src/staged.rs"]);
+        assert_eq!(paths("Unstaged"), ["src/both.rs", "src/unstaged.rs"]);
+        assert_eq!(paths("Untracked"), ["notes.txt"]);
+        // A path staged and unstaged is listed twice.
+        let both = session
+            .files()
+            .groups()
+            .iter()
+            .flat_map(|group| group.entries.iter())
+            .filter(|entry| entry.path.as_str() == "src/both.rs")
+            .count();
+        assert_eq!(both, 2);
+    }
+
+    #[test]
+    fn the_diff_ends_of_local_changes_follow_the_section() {
+        let mut session = loaded_working();
+        assert!(session.select_file_row(row_of(&session, "Staged", "src/staged.rs")));
+        assert_eq!(
+            session.diff_ends(),
+            Some((DiffEnd::Commit(CommitHash("c".into())), DiffEnd::Index))
+        );
+        // The same path under Unstaged compares the index against the worktree.
+        assert!(session.select_file_row(row_of(&session, "Unstaged", "src/both.rs")));
+        assert_eq!(
+            session.diff_ends(),
+            Some((DiffEnd::Index, DiffEnd::Worktree))
+        );
+        assert!(session.select_file_row(row_of(&session, "Untracked", "notes.txt")));
+        assert_eq!(
+            session.diff_ends(),
+            Some((DiffEnd::EmptyTree, DiffEnd::Worktree))
+        );
+        assert!(session.select_file_row(row_of(&session, "Conflicted", "src/clash.rs")));
+        assert_eq!(session.diff_ends(), None, "a conflict has no patch");
+    }
+
+    #[test]
+    fn an_untracked_file_asks_for_its_patch_against_the_empty_tree() {
+        let mut session = loaded_working();
+        assert!(session.select_file_row(row_of(&session, "Untracked", "notes.txt")));
+        let request = session.begin_patch().expect("a patch");
+        assert_eq!(request.target.base, DiffEnd::EmptyTree);
+        assert_eq!(request.target.target, DiffEnd::Worktree);
+        assert_eq!(request.target.entry.path.as_str(), "notes.txt");
+        assert_eq!(request.target.entry.kind, ChangeKind::Added);
+    }
+
+    #[test]
+    fn staged_entries_diff_the_empty_tree_while_the_branch_is_unborn() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        session.apply_snapshot(generation, Ok(working(Vec::new(), working_changes())));
+        session.show_pane(Pane::Changes);
+        assert!(session.head_oid().is_none());
+        assert!(session.select_file_row(row_of(&session, "Staged", "src/staged.rs")));
+        assert_eq!(
+            session.diff_ends(),
+            Some((DiffEnd::EmptyTree, DiffEnd::Index))
+        );
+        let request = session.begin_patch().expect("a patch");
+        assert_eq!(request.target.base, DiffEnd::EmptyTree);
+    }
+
+    #[test]
+    fn a_conflicted_path_shows_no_patch_and_clears_the_previous_one() {
+        let mut session = loaded_working();
+        assert!(session.select_file_row(row_of(&session, "Staged", "src/staged.rs")));
+        let request = session.begin_patch().expect("a staged patch");
+        assert!(session.apply_patch(&request, modification()));
+        assert!(!session.diff().rows().is_empty());
+
+        assert!(session.select_file_row(row_of(&session, "Conflicted", "src/clash.rs")));
+        assert!(session.begin_patch().is_none(), "a conflict has no patch");
+        assert!(session.diff().target().is_none(), "the patch went with it");
+        assert!(session.diff().rows().is_empty());
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_selection_of_a_file_still_listed() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.select(Some(2)));
+        let request = session.begin_details(CommitHash("a".into()));
+        assert!(session.apply_details(
+            &request,
+            Ok(commit_details(
+                "a",
+                &[],
+                &[
+                    ("src/a.rs", ChangeKind::Modified),
+                    ("src/b.rs", ChangeKind::Added)
+                ],
+            ))
+        ));
+        assert!(session.select_file_row(row_of(&session, "root commit", "src/b.rs")));
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/b.rs")
+        );
+
+        // A file that sorts before it lands in the listing; the selection
+        // follows the file, not the row it sat in.
+        let request = session.begin_details(CommitHash("a".into()));
+        assert!(session.apply_details(
+            &request,
+            Ok(commit_details(
+                "a",
+                &[],
+                &[
+                    ("src/a.rs", ChangeKind::Modified),
+                    ("src/b.rs", ChangeKind::Added),
+                    ("src/0.rs", ChangeKind::Added),
+                ],
+            ))
+        ));
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/b.rs")
+        );
+    }
+
+    #[test]
+    fn a_refresh_selects_the_first_file_when_the_selection_vanished() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.select(Some(2)));
+        let request = session.begin_details(CommitHash("a".into()));
+        assert!(session.apply_details(
+            &request,
+            Ok(commit_details(
+                "a",
+                &[],
+                &[
+                    ("src/a.rs", ChangeKind::Modified),
+                    ("src/b.rs", ChangeKind::Added)
+                ],
+            ))
+        ));
+        assert!(session.select_file_row(row_of(&session, "root commit", "src/b.rs")));
+
+        let request = session.begin_details(CommitHash("a".into()));
+        assert!(session.apply_details(
+            &request,
+            Ok(commit_details(
+                "a",
+                &[],
+                &[("src/a.rs", ChangeKind::Modified)]
+            ))
+        ));
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/a.rs"),
+            "the first of the survivors takes over"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_refresh_keeps_a_working_tree_selection_that_is_still_listed() {
+        let mut session = loaded_working();
+        assert!(session.select_file_row(row_of(&session, "Staged", "src/both.rs")));
+
+        // Still staged, with another file besides: the selection follows it.
+        let load = session.begin_load(PathBuf::from("/repo"));
+        let mut changes = working_changes();
+        changes.push(change('A', ' ', "zz.rs"));
+        session.apply_snapshot(load.generation, Ok(working(chain(), changes)));
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(group, entry)| (group.label.as_str(), entry.path.as_str())),
+            Some(("Staged", "src/both.rs"))
+        );
+
+        // Unstaged, it leaves the staged section: the first file takes over.
+        let load = session.begin_load(PathBuf::from("/repo"));
+        let changes: Vec<WorkingTreeChange> = working_changes()
+            .into_iter()
+            .map(|entry| {
+                if entry.path.as_str() == "src/both.rs" {
+                    change(' ', 'M', "src/both.rs")
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        session.apply_snapshot(load.generation, Ok(working(chain(), changes)));
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(group, entry)| (group.label.as_str(), entry.path.as_str())),
+            Some(("Conflicted", "src/clash.rs"))
+        );
+    }
+
+    #[test]
+    fn sync_file_selection_drops_what_the_filter_or_the_view_hides() {
+        let mut session = detailed_commit();
+        // The combined view is one flat list: row 0 is a file.
+        assert!(session.files_mut().set_view(FileView::Combined));
+        assert!(session.select_file_row(Some(0)));
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("lib.rs")
+        );
+
+        // Back in the tree view, row 0 is the section header.
+        assert!(session.files_mut().set_view(FileView::Tree));
+        assert!(
+            session.sync_file_selection(false),
+            "the selection is no longer a file row"
+        );
+        assert_eq!(session.file_row(), None);
+
+        assert!(session.files_mut().set_filter("b.rs"));
+        assert!(!session.sync_file_selection(false), "nothing selected");
+        assert!(session.sync_file_selection(true), "the first survivor");
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/b.rs")
+        );
+        assert!(!session.sync_file_selection(true), "it is still selected");
+
+        // A filter keeps every directory open, so fold with it lifted.
+        assert!(session.files_mut().set_filter(""));
+        let directory = session
+            .files()
+            .rows()
+            .iter()
+            .position(|row| matches!(row, FileRow::Directory { .. }))
+            .expect("a directory row");
+        let branch = (0..session.files().rows().len())
+            .find(|row| {
+                session
+                    .files()
+                    .file_at(*row)
+                    .is_some_and(|(_, _, entry)| entry.path.as_str() == "src/b.rs")
+            })
+            .expect("the file the fold hides");
+        assert!(session.select_file_row(Some(branch)));
+        assert!(session.files_mut().toggle(directory));
+        assert!(session.sync_file_selection(false));
+        assert_eq!(session.file_row(), None);
+    }
+
+    #[test]
+    fn moving_the_file_selection_walks_the_file_rows() {
+        let mut session = detailed_commit();
+        // Tree rows: header, src/, src/a.rs (2), src/b.rs (3), lib.rs (4).
+        assert_eq!(session.file_row(), Some(2), "the first file starts");
+        assert!(session.move_file_selection(1));
+        assert_eq!(session.file_row(), Some(3));
+        assert!(session.move_file_selection(1));
+        assert_eq!(session.file_row(), Some(4), "into the top-level file");
+        assert!(!session.move_file_selection(1), "already at the last file");
+        assert!(session.move_file_selection(-1));
+        assert_eq!(session.file_row(), Some(3));
+        assert!(session.move_file_selection(-5), "clamped on the way");
+        assert_eq!(session.file_row(), Some(2));
+        assert!(!session.move_file_selection(-1), "already at the first");
+
+        // A cleared selection picks the last file moving up, the first down.
+        assert!(session.select_file_row(None));
+        assert!(session.move_file_selection(-1));
+        assert_eq!(session.file_row(), Some(4));
+        assert!(session.select_file_row(None));
+        assert!(session.move_file_selection(1));
+        assert_eq!(session.file_row(), Some(2));
+    }
+
+    #[test]
+    fn new_diff_options_only_ask_git_for_what_it_sees() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        let unified = session.diff().rows().len();
+        assert_eq!(unified, 5, "a header row and four lines");
+
+        // The layout only rebuilds the rows on screen.
+        let options = session.diff().options();
+        assert!(
+            session
+                .set_diff_options(DiffOptions {
+                    layout: DiffLayout::SideBySide,
+                    ..options
+                })
+                .is_none()
+        );
+        let paired = session.diff().rows();
+        assert_ne!(paired.len(), unified, "the change shares a row");
+        assert!(
+            paired[1..].iter().all(|row| row.right.is_some()),
+            "every line but the header has two sides"
+        );
+        let paired_len = paired.len();
+
+        let options = session.diff().options();
+        assert!(
+            session.set_diff_options(options).is_none(),
+            "the same options change nothing"
+        );
+        assert_eq!(session.diff().rows().len(), paired_len);
+
+        // Context reaches Git, so the rows on screen describe other settings.
+        let options = session.diff().options();
+        let request = session
+            .set_diff_options(DiffOptions {
+                context: PatchContext::WholeFile,
+                ..options
+            })
+            .expect("Git is asked again");
+        assert_eq!(request.context, PatchContext::WholeFile);
+        assert!(session.diff().pending());
+        assert!(session.diff().rows().is_empty());
+    }
+
+    #[test]
+    fn the_column_budget_rebuilds_the_rows_only_when_it_changes() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        let whole = session.diff().rows().len();
+        assert!(
+            !session.set_diff_wrap_width(Some(120)),
+            "the lines already fit"
+        );
+        assert_eq!(session.diff().rows().len(), whole);
+        assert!(session.set_diff_wrap_width(Some(8)));
+        assert!(session.diff().rows().len() > whole);
+        assert!(
+            !session.set_diff_wrap_width(Some(8)),
+            "the same budget twice"
+        );
+        assert!(session.set_diff_wrap_width(None));
+        assert_eq!(session.diff().rows().len(), whole);
+    }
+
+    #[test]
+    fn hunk_jumps_step_between_hunks_from_a_row() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, two_hunks()));
+        // Rows: header (0), a, b, B, header (4), d, D.
+        assert_eq!(
+            session.jump_hunk(0, true),
+            Some(4),
+            "the next hunk's header"
+        );
+        assert_eq!(session.jump_hunk(2, true), Some(4), "from inside the hunk");
+        assert_eq!(session.jump_hunk(4, true), None, "the last hunk");
+        assert_eq!(session.jump_hunk(6, false), Some(0));
+        assert_eq!(session.jump_hunk(0, false), None, "the first hunk");
+    }
+
+    #[test]
+    fn the_changes_page_selects_a_file_when_none_is() {
+        let mut session = detailed_commit();
+        assert_eq!(session.details_page(), DetailsPage::Commit);
+        assert!(session.select_file_row(None));
+        assert!(session.show_details_page(DetailsPage::Changes));
+        assert_eq!(session.details_page(), DetailsPage::Changes);
+        assert!(
+            session.file_row().is_some(),
+            "the changes page wants a file"
+        );
+        assert!(
+            !session.show_details_page(DetailsPage::Changes),
+            "already there"
+        );
+        assert!(session.show_details_page(DetailsPage::Commit));
+        assert_eq!(session.details_page(), DetailsPage::Commit);
+        assert!(
+            session.file_row().is_some(),
+            "the selection stays for the next visit"
+        );
+        assert!(!session.show_details_page(DetailsPage::Commit), "unchanged");
+    }
+
+    #[test]
+    fn moving_the_commit_selection_empties_the_column_and_the_patch() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        assert!(!session.diff().rows().is_empty());
+
+        assert!(session.select(Some(1)));
+        assert!(
+            session.files().groups().is_empty(),
+            "the files belonged to c"
+        );
+        assert_eq!(session.file_row(), None);
+        assert!(session.diff().target().is_none());
+        assert!(session.diff().rows().is_empty());
+    }
+
+    #[test]
+    fn showing_the_changes_pane_lists_the_working_tree_instead() {
+        let (mut session, _) = loaded(chain());
+        let load = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(load.generation, Ok(working(chain(), working_changes())));
+        let request = session.begin_details(CommitHash("c".into()));
+        assert!(session.apply_details(
+            &request,
+            Ok(commit_details(
+                "c",
+                &["b"],
+                &[("src/a.rs", ChangeKind::Modified)]
+            ))
+        ));
+        assert_eq!(section_label(&session), "vs b");
+
+        session.show_pane(Pane::Changes);
+        let labels: Vec<&str> = session
+            .files()
+            .groups()
+            .iter()
+            .map(|group| group.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Conflicted", "Staged", "Unstaged", "Untracked"]);
+
+        // Back to the history pane, the commit's files are listed again.
+        session.show_pane(Pane::History);
+        assert_eq!(section_label(&session), "vs b");
+        assert!(session.file_row().is_some());
+    }
+
+    #[test]
+    fn a_switch_to_another_repository_resets_the_page_the_column_and_the_find() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        assert!(session.show_details_page(DetailsPage::Changes));
+        assert!(session.set_find_open(true));
+        assert_eq!(
+            session.find_key(Key::Char('x')),
+            FindEdit::Changed,
+            "a query to be forgotten"
+        );
+
+        let load = session.begin_load(PathBuf::from("/elsewhere"));
+        assert_eq!(session.details_page(), DetailsPage::Commit);
+        assert!(!session.find_open());
+        assert_eq!(session.find_input().text(), "");
+        assert_eq!(session.file_row(), None);
+        assert!(session.diff().target().is_none());
+
+        let mut other = working(vec![row("x", &[])], vec![change('M', ' ', "kept.rs")]);
+        other.root = PathBuf::from("/elsewhere");
+        assert_eq!(
+            session.apply_snapshot(load.generation, Ok(other)),
+            Outcome::Applied { replaced: true }
+        );
+        session.show_pane(Pane::Changes);
+        let labels: Vec<&str> = session
+            .files()
+            .groups()
+            .iter()
+            .map(|group| group.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Staged"], "the next repository lists its own");
+    }
+
+    #[test]
+    fn opening_the_find_bar_selects_the_whole_query() {
+        let mut session = detailed_commit();
+        assert!(!session.find_open());
+        assert!(session.set_find_open(true));
+        assert!(session.find_open());
+        assert!(!session.set_find_open(true), "already open");
+
+        for character in ['l', 'e', 't'] {
+            assert_eq!(session.find_key(Key::Char(character)), FindEdit::Changed);
+        }
+        assert_eq!(session.find_input().text(), "let");
+        assert_eq!(session.find_key(Key::Escape), FindEdit::Escape);
+        assert!(!session.find_open(), "escape closes the bar");
+        assert!(!session.set_find_open(false), "already closed");
+
+        assert!(session.set_find_open(true));
+        assert_eq!(
+            session.find_input().selection(),
+            Some((0, 3)),
+            "the whole query is selected"
+        );
+        assert_eq!(session.find_input().selected_text(), Some("let"));
+    }
+
+    #[test]
+    fn typing_in_the_find_bar_narrows_the_matches() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        assert!(session.set_find_open(true));
+
+        for character in ['x', ' ', 'y'] {
+            assert_eq!(session.find_key(Key::Char(character)), FindEdit::Changed);
+        }
+        assert_eq!(session.diff().find().query, "x y");
+        assert_eq!(session.diff().find().matches.len(), 0, "nothing matches");
+        for _ in 0..2 {
+            session.find_key(Key::Backspace);
+        }
+        assert_eq!(session.diff().find().query, "x");
+        assert_eq!(
+            session.diff().find().matches.len(),
+            2,
+            "the deleted and the added line"
+        );
+
+        // A moved caret reports change but does not re-query.
+        assert_eq!(session.find_key(Key::Left), FindEdit::Changed);
+        assert_eq!(session.diff().find().matches.len(), 2);
+    }
+
+    #[test]
+    fn submitting_the_find_hands_the_jump_to_find_jump() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        assert!(session.set_find_open(true));
+        for character in ['l', 'e', 't'] {
+            session.find_key(Key::Char(character));
+        }
+        assert_eq!(session.diff().find().matches.len(), 2);
+
+        assert_eq!(
+            session.find_key(Key::Submit { backward: false }),
+            FindEdit::Submitted { backward: false }
+        );
+        // The current match stands at the first one; enter walks forward.
+        assert_eq!(session.find_jump(true), Some(3));
+        assert_eq!(session.find_jump(true), Some(2), "wraps around");
+        assert_eq!(session.find_jump(false), Some(3));
+        assert_eq!(
+            session.find_key(Key::Submit { backward: true }),
+            FindEdit::Submitted { backward: true }
+        );
+        assert_eq!(session.find_jump(false), Some(2));
+    }
+
+    #[test]
+    fn closing_the_find_bar_clears_the_matches_and_keeps_the_text() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        assert!(session.set_find_open(true));
+        for character in ['l', 'e', 't'] {
+            session.find_key(Key::Char(character));
+        }
+        assert_eq!(session.diff().find().matches.len(), 2);
+
+        assert_eq!(session.find_key(Key::Escape), FindEdit::Escape);
+        assert!(!session.find_open());
+        assert!(
+            session.diff().find().matches.is_empty(),
+            "the rows match nothing"
+        );
+        assert_eq!(session.diff().find().query, "");
+        assert_eq!(
+            session.find_input().text(),
+            "let",
+            "the field keeps its text"
+        );
+        assert_eq!(session.find_jump(true), None, "no matches, no jump");
+        assert_eq!(session.diff().rows().len(), 5, "the patch rows stay");
+    }
+
+    #[test]
+    fn keys_the_find_field_does_not_edit_stay_free() {
+        let mut session = detailed_commit();
+        assert!(session.set_find_open(true));
+        assert_eq!(session.find_key(Key::Unknown), FindEdit::Ignored);
+        assert_eq!(session.find_input().text(), "");
+        assert_eq!(session.find_key(Key::Char('l')), FindEdit::Changed);
+        // A copy hands the selection over without touching the query.
+        assert_eq!(session.find_key(Key::Copy), FindEdit::Ignored);
+        assert_eq!(session.find_input().text(), "l");
+        assert_eq!(session.diff().find().query, "l");
+    }
+
+    #[test]
+    fn the_scroll_position_round_trips_through_the_diff() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        let target = session.diff().target().cloned().expect("a file on screen");
+        assert_eq!(session.diff().scroll_for(&target), None);
+        session.remember_diff_scroll_for(&target, 3);
+        assert_eq!(session.diff().scroll_for(&target), Some(3));
+
+        // Another file of the same comparison has a place of its own.
+        assert!(session.move_file_selection(1));
+        let request = session.begin_patch().expect("another patch");
+        assert!(session.apply_patch(&request, modification()));
+        let other = session.diff().target().cloned().expect("a file on screen");
+        assert_eq!(session.diff().scroll_for(&other), None);
+        assert_eq!(
+            session.diff().scroll_for(&target),
+            Some(3),
+            "the first file keeps its place"
+        );
     }
 }

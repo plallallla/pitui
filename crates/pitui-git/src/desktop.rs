@@ -13,6 +13,7 @@ pub mod patch;
 
 pub use patch::{
     MAX_PATCH_BYTES, PatchContext, PatchOptions, PatchText, file_sizes, patch, patch_with_limit,
+    untracked, untracked_patch,
 };
 
 use std::{

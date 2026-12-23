@@ -9,9 +9,15 @@ use std::path::PathBuf;
 use pitui_core::CommitHash;
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
-    Comparison, Details, DiffEnd, HistoryPage, Snapshot, discovery::Repository,
+    Comparison, Details, DiffEnd, HistoryPage, MAX_PATCH_BYTES, PatchOptions, PatchText, Snapshot,
+    discovery::Repository,
 };
 
+/// The patch queries of `pitui_git::desktop::patch`, under a name of their
+/// own so the wrapper below can keep the obvious one.
+use pitui_git::desktop::patch as patches;
+
+use crate::diff_state::PatchRequest;
 use crate::state::{LoadRequest, PageRequest};
 
 /// Resolves the repository and worktree identity of `cwd`; see
@@ -63,4 +69,23 @@ pub async fn compare(
     target: DiffEnd,
 ) -> Result<Comparison, GitFailure> {
     pitui_git::desktop::compare(&root, &base, &target)
+}
+
+/// The patch of one file between two ends, cut at [`MAX_PATCH_BYTES`]. An
+/// untracked file is the one case Git's diff prints nothing for, so its
+/// content is read from the working tree instead.
+pub async fn patch(root: PathBuf, request: PatchRequest) -> Result<PatchText, GitFailure> {
+    let target = request.target;
+    let path = &target.entry.path;
+    if matches!(
+        (&target.base, &target.target),
+        (DiffEnd::EmptyTree, DiffEnd::Worktree)
+    ) {
+        return patches::untracked_patch(&root, path, MAX_PATCH_BYTES);
+    }
+    let options = PatchOptions {
+        context: request.context,
+        ignore_space: request.ignore_space,
+    };
+    patches::patch(&root, &target.base, &target.target, path, &options)
 }

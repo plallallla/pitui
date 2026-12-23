@@ -1,6 +1,6 @@
 //! Actions and their key bindings.
 
-use gpui::{App, KeyBinding, actions};
+use gpui::{App, KeyBinding, NoAction, actions};
 
 actions!(
     pitui,
@@ -33,7 +33,11 @@ actions!(
         OpenReviewWindow,
         CycleLayout,
         CycleFocus,
-        CycleFocusBack
+        CycleFocusBack,
+        Find,
+        FindNext,
+        FindPrev,
+        HunkNext
     ]
 );
 
@@ -122,8 +126,15 @@ pub fn install(cx: &mut App) {
         "ctrl-shift-o",
         "ctrl-shift-l",
     );
+    // Fork finds in the diff with ⌘F and steps through matches with ⌘G; the
+    // next hunk is ⌘↓. ⌘↑ stays "go to parent" and doubles as the previous
+    // hunk while the patch has the focus.
+    #[cfg(target_os = "macos")]
+    let (find, find_next, find_prev, hunk_next) = ("cmd-f", "cmd-g", "cmd-shift-g", "cmd-down");
+    #[cfg(not(target_os = "macos"))]
+    let (find, find_next, find_prev, hunk_next) = ("ctrl-f", "f3", "shift-f3", "ctrl-down");
 
-    cx.bind_keys([
+    let mut bindings = vec![
         KeyBinding::new(open, OpenRepository, None),
         KeyBinding::new(new_tab, NewTab, None),
         KeyBinding::new(new_window, NewWindow, None),
@@ -153,5 +164,41 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(layout, CycleLayout, None),
         KeyBinding::new("tab", CycleFocus, None),
         KeyBinding::new("shift-tab", CycleFocusBack, None),
-    ]);
+        KeyBinding::new(find, Find, None),
+        KeyBinding::new(find_next, FindNext, None),
+        KeyBinding::new(find_prev, FindPrev, None),
+        KeyBinding::new(hunk_next, HunkNext, None),
+    ];
+    // A text field edits through a key-down listener, but gpui runs the
+    // bindings before any listener and a handled action keeps the key from
+    // reaching it. Bound to no action inside a field, these keys fall through
+    // to the field instead: same depth as the global ones, added later.
+    #[cfg(target_os = "macos")]
+    let field_keys: [&str; 8] = [
+        "escape",
+        "left",
+        "right",
+        "up",
+        "down",
+        "cmd-c",
+        "cmd-left",
+        "cmd-right",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let field_keys: [&str; 8] = [
+        "escape",
+        "left",
+        "right",
+        "up",
+        "down",
+        "ctrl-c",
+        "alt-left",
+        "alt-right",
+    ];
+    bindings.extend(
+        field_keys
+            .into_iter()
+            .map(|keys| KeyBinding::new(keys, NoAction {}, Some("TextInput"))),
+    );
+    cx.bind_keys(bindings);
 }
