@@ -95,4 +95,25 @@ jobs:
       - name: Check desktop targets
         run: cargo check --manifest-path desktop/Cargo.toml --all-targets --locked
       - name: Run desktop tests
-        run: cargo test --manifest-path desktop/Cargo.toml --all-targets --locked
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --manifest-path desktop/Cargo.toml --all-targets --locked 2>&1 | tee test-output.txt
+      - name: Run desktop tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo test --manifest-path desktop/Cargo.toml --all-targets --locked 2>&1 | Tee-Object -FilePath test-output.txt; exit $LASTEXITCODE
+      - name: Report failing tests
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Failing tests"
+            echo '```'
+            grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' | head -80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          summary=$(grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' \
+            | sed 's/\r//g; s/%/%25/g' | tr '\n' ' ' | cut -c1-3800)
+          echo "::error title=Failing tests::$summary"

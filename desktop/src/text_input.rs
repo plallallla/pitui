@@ -953,6 +953,21 @@ mod tests {
         key_from_keystroke(&Keystroke::parse(source).unwrap())
     }
 
+    /// The keystroke for a letter under the platform's edit modifier.
+    #[cfg(target_os = "macos")]
+    fn mapped_edit(key: &'static str) -> Key {
+        Keystroke::parse_with_os(&format!("cmd-{key}"), gpui::OperatingSystem::Mac)
+            .map(|keystroke| key_from_keystroke(&keystroke))
+            .expect("a valid keystroke")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn mapped_edit(key: &'static str) -> Key {
+        Keystroke::parse_with_os(&format!("ctrl-{key}"), gpui::OperatingSystem::Windows)
+            .map(|keystroke| key_from_keystroke(&keystroke))
+            .expect("a valid keystroke")
+    }
+
     #[test]
     fn plain_and_shifted_chars_map_to_char() {
         assert_eq!(typed("a"), Key::Char('a'));
@@ -991,6 +1006,9 @@ mod tests {
         assert_eq!(mapped("delete"), Key::Delete);
     }
 
+    // The edit modifiers differ per platform: cmd and option on macOS, ctrl
+    // elsewhere. Both families are covered so each CI runner checks its own.
+    #[cfg(target_os = "macos")]
     #[test]
     fn cmd_arrows_are_home_and_end() {
         assert_eq!(mapped("cmd-left"), Key::Home);
@@ -999,6 +1017,20 @@ mod tests {
         assert_eq!(mapped("cmd-shift-right"), Key::SelectEnd);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ctrl_arrows_are_word_moves_and_home_end() {
+        assert_eq!(mapped("ctrl-left"), Key::WordLeft);
+        assert_eq!(mapped("ctrl-right"), Key::WordRight);
+        assert_eq!(mapped("ctrl-shift-left"), Key::SelectWordLeft);
+        assert_eq!(mapped("ctrl-shift-right"), Key::SelectWordRight);
+        assert_eq!(mapped("ctrl-backspace"), Key::WordBackspace);
+        assert_eq!(mapped("ctrl-delete"), Key::WordDelete);
+        assert_eq!(mapped("ctrl-home"), Key::Home);
+        assert_eq!(mapped("ctrl-shift-end"), Key::SelectEnd);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn option_is_the_macos_word_modifier() {
         assert_eq!(mapped("alt-left"), Key::WordLeft);
@@ -1007,6 +1039,16 @@ mod tests {
         assert_eq!(mapped("alt-backspace"), Key::WordBackspace);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn alt_and_cmd_are_not_edit_modifiers_elsewhere() {
+        assert_eq!(mapped("alt-left"), Key::Unknown);
+        assert_eq!(mapped("alt-backspace"), Key::Unknown);
+        assert_eq!(mapped("cmd-a"), Key::Unknown);
+        assert_eq!(mapped("cmd-c"), Key::Unknown);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn cmd_letter_commands_map() {
         assert_eq!(mapped("cmd-a"), Key::SelectAll);
@@ -1014,13 +1056,22 @@ mod tests {
         assert_eq!(mapped("cmd-x"), Key::Cut);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn cmd_f_tab_and_cmd_v_are_unknown() {
-        assert_eq!(mapped("cmd-f"), Key::Unknown);
-        assert_eq!(mapped("tab"), Key::Unknown);
-        assert_eq!(mapped("cmd-v"), Key::Unknown);
+    fn ctrl_letter_commands_map() {
+        assert_eq!(mapped("ctrl-a"), Key::SelectAll);
+        assert_eq!(mapped("ctrl-c"), Key::Copy);
+        assert_eq!(mapped("ctrl-x"), Key::Cut);
     }
 
+    #[test]
+    fn tab_and_the_find_modifier_letter_are_unknown() {
+        assert_eq!(mapped("tab"), Key::Unknown);
+        assert_eq!(mapped_edit("f"), Key::Unknown);
+        assert_eq!(mapped_edit("v"), Key::Unknown);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn option_composed_characters_are_not_typed_text() {
         let keystroke = Keystroke {
@@ -1034,6 +1085,7 @@ mod tests {
         assert_eq!(key_from_keystroke(&keystroke), Key::Unknown);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn ctrl_and_function_are_not_edit_modifiers_on_macos() {
         let ctrl = Keystroke {
@@ -1048,11 +1100,21 @@ mod tests {
         assert_eq!(mapped("fn-left"), Key::Unknown);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn cmd_copies_even_when_the_platform_supplies_key_char() {
+    fn function_keys_are_not_edit_keys_elsewhere() {
+        assert_eq!(mapped("fn-left"), Key::Unknown);
+        assert_eq!(mapped("f3"), Key::Unknown);
+    }
+
+    #[test]
+    fn copy_works_even_when_the_platform_supplies_key_char() {
         let keystroke = Keystroke {
             modifiers: gpui::Modifiers {
+                #[cfg(target_os = "macos")]
                 platform: true,
+                #[cfg(not(target_os = "macos"))]
+                control: true,
                 ..Default::default()
             },
             key: "c".to_owned(),

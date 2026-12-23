@@ -11,6 +11,17 @@ use pitui_data::{
 use pitui_ecs::{DatasetRuntime, GitCommandData, ProjectionDiagnostics};
 use pitui_git::GitCommand;
 
+// Windows `canonicalize` yields `\\?\` verbatim paths that git never prints, so
+// the repository identity git reports would not match the test's key.
+fn canonical_path(path: &Path) -> std::path::PathBuf {
+    let canonical = path.canonicalize().unwrap();
+    let text = canonical.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
+        _ => canonical,
+    }
+}
+
 fn git(cwd: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(args)
@@ -103,7 +114,7 @@ fn commit_field<'a>(rows: &'a RowsProjection, label: &str) -> &'a str {
 #[test]
 fn commit_and_file_diff_modes_project_complete_immutable_data() {
     let temporary = tempfile::tempdir().unwrap();
-    let cwd = temporary.path().canonicalize().unwrap();
+    let cwd = canonical_path(temporary.path());
     git(&cwd, &["init", "-b", "main"]);
     git(&cwd, &["config", "user.name", "Pitui Test"]);
     git(&cwd, &["config", "user.email", "pitui@example.invalid"]);
@@ -489,7 +500,7 @@ fn commit_and_file_diff_modes_project_complete_immutable_data() {
 #[test]
 fn changes_proxy_builds_a_path_tree_inside_each_boundary() {
     let temporary = tempfile::tempdir().unwrap();
-    let cwd = temporary.path().canonicalize().unwrap();
+    let cwd = canonical_path(temporary.path());
     git(&cwd, &["init", "-b", "main"]);
     git(&cwd, &["config", "user.name", "Pitui Test"]);
     git(&cwd, &["config", "user.email", "pitui@example.invalid"]);
