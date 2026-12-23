@@ -45,7 +45,30 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
       - name: Run all tests
-        run: cargo test --workspace --all-targets
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --all-targets 2>&1 | tee test-output.txt
+      - name: Run all tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo test --workspace --all-targets 2>&1 | Tee-Object -FilePath test-output.txt; exit $LASTEXITCODE
+      # The anonymous API cannot read job logs, so the failing tests are also
+      # put into a step summary and an annotation.
+      - name: Report failing tests
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Failing tests"
+            echo '```'
+            grep -E '^test .* \.\.\. FAILED|panicked at' test-output.txt | head -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          summary=$(grep -E '^test .* \.\.\. FAILED|panicked at' test-output.txt \
+            | sed 's/\r//g; s/%/%25/g' | tr '\n' ' ' | cut -c1-3800)
+          echo "::error title=Failing tests::$summary"
       - name: Run documentation tests
         run: cargo test --workspace --doc
 
