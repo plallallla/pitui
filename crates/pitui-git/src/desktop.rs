@@ -1,4 +1,5 @@
-//! Read-only Git boundary for the GPUI desktop client.
+//! Git boundary for the GPUI desktop client, read-only unless the client calls
+//! [`writes`].
 //!
 //! Unlike the ECS executor in the crate root this is a plain call API: [`refs`]
 //! and [`status`] read the sidebar and toolbar state, [`history`] walks one
@@ -6,14 +7,21 @@
 //! of them for a first load, [`scoped_snapshot`] does the same for a chain the
 //! caller chose the starting points of, and [`details`] lazily loads a single
 //! commit. All of them only ever run read-only Git plumbing. [`discovery`]
-//! resolves repository and worktree identity before anything is loaded.
+//! resolves repository and worktree identity before anything is loaded, and
+//! [`writes`] is the one module that changes anything, through
+//! [`writes::write`] alone.
 
 pub mod discovery;
 pub mod patch;
+pub mod writes;
 
 pub use patch::{
     MAX_PATCH_BYTES, PatchContext, PatchOptions, PatchText, file_sizes, patch, patch_with_limit,
     untracked, untracked_patch,
+};
+pub use writes::{
+    IGNORE_TEMPLATES, IgnoreRule, IgnoreTemplate, StatusOptions, UntrackedMode, WriteReport,
+    WriteRequest, check_paths, escape_ignore_literal, ignore_rule, status_with, write,
 };
 
 use std::{
@@ -315,21 +323,10 @@ pub fn refs(root: &Path) -> Result<Refs, GitFailure> {
 }
 
 /// Lists the working-tree changes of the worktree at `root`, untracked files
-/// included.
+/// included: the default of [`status_with`], which also hides untracked files
+/// or lists ignored ones on request.
 pub fn status(root: &Path) -> Result<Vec<WorkingTreeChange>, GitFailure> {
-    // `--no-optional-locks` keeps Git from refreshing the index while reading
-    // it, so a refresh never writes to the repository it watches.
-    let output = run(
-        root,
-        [
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-        ],
-    )?;
-    Ok(parser::parse_worktree_changes(&output.stdout))
+    status_with(root, &StatusOptions::default())
 }
 
 /// The starting points of the history chain of `refs`: the commit every branch
