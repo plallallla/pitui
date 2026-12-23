@@ -13,11 +13,11 @@ use std::{
 };
 
 use pitui_core::{CommitHash, GitPath, WorkingTreeChange};
-use pitui_git::desktop::status;
 use pitui_git::desktop::writes::{
     IgnoreRule, StatusOptions, UntrackedMode, WriteReport, WriteRequest, check_paths, status_with,
     write,
 };
+use pitui_git::desktop::{snapshot, snapshot_with, status};
 use tempfile::TempDir;
 
 const AUTHOR: &str = "Pitui Test";
@@ -556,6 +556,37 @@ fn status_with_hides_untracked_files_and_lists_ignored_ones() {
                     ("??", "nested/other.txt"),
                     ("!!", "debug.log"),
                 ])
+            );
+        },
+    );
+}
+
+#[test]
+fn snapshot_with_reads_the_changes_under_the_same_options() {
+    with_isolated_config(
+        "snapshot_with_reads_the_changes_under_the_same_options",
+        || {
+            let repository = Repo::worktree();
+            repository.write("tracked.txt", "one\n");
+            repository.commit("initial");
+            repository.write("tracked.txt", "one\ntwo\n");
+            repository.write("nested/new.txt", "new\n");
+
+            let hidden = StatusOptions {
+                untracked: UntrackedMode::None,
+                ignored: false,
+            };
+            let hidden_snapshot = snapshot_with(&repository.path, true, 10, &hidden).unwrap();
+            assert_eq!(
+                codes(&hidden_snapshot.changes),
+                expected(&[(" M", "tracked.txt")])
+            );
+            assert_eq!(hidden_snapshot.history.len(), 1);
+
+            let whole = snapshot(&repository.path, true, 10).unwrap();
+            assert_eq!(
+                codes(&whole.changes),
+                expected(&[(" M", "tracked.txt"), ("??", "nested/new.txt")])
             );
         },
     );

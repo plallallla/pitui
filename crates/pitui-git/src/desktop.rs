@@ -240,9 +240,21 @@ pub struct Details {
 /// walk over every ref that [`history`] falls back to when there is no single
 /// starting point.
 pub fn snapshot(cwd: &Path, first_parent: bool, limit: usize) -> Result<Snapshot, GitFailure> {
+    snapshot_with(cwd, first_parent, limit, &StatusOptions::default())
+}
+
+/// Same as [`snapshot`], with the working-tree changes read under `status`:
+/// the client's choice of hidden untracked files or listed ignored ones
+/// reaches every load and refresh.
+pub fn snapshot_with(
+    cwd: &Path,
+    first_parent: bool,
+    limit: usize,
+    status: &StatusOptions,
+) -> Result<Snapshot, GitFailure> {
     let root = worktree_root(cwd)?;
     let refs = refs(&root)?;
-    let changes = status(&root)?;
+    let changes = status_with(&root, status)?;
     let starting_points = tips(&refs);
     let page = history(&root, &starting_points, first_parent, 0, limit)?;
 
