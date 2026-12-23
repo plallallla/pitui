@@ -30,10 +30,13 @@ pub struct TextInput {
 }
 
 /// One editing step, handed to the field by the host through [`TextInput::key`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Key {
-    /// Typed text; paste goes through [`TextInput::insert`] instead.
+    /// Typed text.
     Char(char),
+    /// Text the host read from the clipboard for the paste shortcut; line
+    /// breaks become spaces in a single-line field.
+    Paste(String),
     Left,
     Right,
     WordLeft,
@@ -126,6 +129,10 @@ impl TextInput {
                 self.insert(&ch.to_string());
                 Outcome::Changed
             }
+            Key::Paste(text) => {
+                self.insert(&paste_text(&text));
+                Outcome::Changed
+            }
             Key::Left => self.move_left(),
             Key::Right => self.move_right(),
             Key::WordLeft => self.move_word_left(),
@@ -152,8 +159,7 @@ impl TextInput {
     }
 
     /// Inserts at the caret, replacing any selection; the caret lands after the
-    /// inserted text. A paste feeds this, stripping line breaks first for a
-    /// single-line field.
+    /// inserted text.
     pub fn insert(&mut self, text: &str) {
         self.take_selection();
         self.text.insert_str(self.cursor, text);
@@ -359,6 +365,23 @@ impl TextInput {
 /// punctuation and spaces alike, separates them.
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
+}
+
+/// Whether `keystroke` is the platform's paste shortcut: ⌘V on macOS, Ctrl+V
+/// elsewhere. The host then reads the clipboard and hands the text over as
+/// [`Key::Paste`]; the clipboard is never read by the field itself.
+pub fn is_paste(keystroke: &Keystroke) -> bool {
+    #[cfg(target_os = "macos")]
+    let modifier = keystroke.modifiers.platform;
+    #[cfg(not(target_os = "macos"))]
+    let modifier = keystroke.modifiers.control;
+    modifier && !keystroke.modifiers.shift && keystroke.key == "v"
+}
+
+/// Clipboard text for a single-line field: every line break, CRLF included,
+/// becomes one space.
+fn paste_text(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
 /// Maps a keystroke to an editing [`Key`]. ⌘ and ⌥ semantics follow macOS; on
@@ -930,9 +953,9 @@ mod tests {
                         cursor: *start,
                         anchor: (anchor != start).then_some(*anchor),
                     };
-                    field.key(*key);
+                    field.key(key.clone());
                     assert_on_boundaries(&field);
-                    field.key(*key);
+                    field.key(key.clone());
                     assert_on_boundaries(&field);
                     field.insert("🎉中x");
                     assert_on_boundaries(&field);
@@ -985,6 +1008,35 @@ mod tests {
     #[test]
     fn escape_maps_to_escape() {
         assert_eq!(mapped("escape"), Key::Escape);
+    }
+
+    #[test]
+    fn a_paste_replaces_the_selection_and_flattens_line_breaks() {
+        let mut field = TextInput::default();
+        field.set_text("one two");
+        field.key(Key::Home);
+        field.key(Key::SelectRight);
+        assert_eq!(
+            field.key(Key::Paste("three\r\nfour\nfive".into())),
+            Outcome::Changed
+        );
+        assert_eq!(field.text(), "three four fivene two");
+        assert_eq!(field.cursor(), "three four five".len());
+        assert_eq!(field.selection(), None);
+        // A bare ⌘V maps to nothing here: the host reads the clipboard.
+        assert_eq!(mapped_edit("v"), Key::Unknown);
+    }
+
+    #[test]
+    fn the_paste_shortcut_is_the_edit_modifier_with_v() {
+        #[cfg(target_os = "macos")]
+        let (paste, other) = ("cmd-v", "ctrl-v");
+        #[cfg(not(target_os = "macos"))]
+        let (paste, other) = ("ctrl-v", "cmd-v");
+        assert!(is_paste(&Keystroke::parse(paste).unwrap()));
+        assert!(!is_paste(&Keystroke::parse(other).unwrap()));
+        assert!(!is_paste(&Keystroke::parse("v").unwrap()));
+        assert!(!is_paste(&Keystroke::parse("shift-v").unwrap()));
     }
 
     #[test]

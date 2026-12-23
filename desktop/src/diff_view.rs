@@ -15,8 +15,11 @@ use pitui_core::DiffCellKind;
 use pitui_git::desktop::{MAX_PATCH_BYTES, PatchContext};
 
 use crate::details::status_color;
-use crate::diff_state::{DiffCell, DiffLayout, DiffOptions, DiffRow, DiffView, FindState};
+use crate::diff_state::{
+    DiffCell, DiffLayout, DiffOptions, DiffRow, DiffView, FindState, NoNewline,
+};
 use crate::file_tree::FileEntry;
+use crate::syntax::{Scope, Span};
 use crate::theme;
 
 /// Height of one row of the patch, and the line height its text draws at.
@@ -49,6 +52,8 @@ const WRAP_DIGITS: u32 = 4;
 /// Below this many columns a wrapped row holds nothing readable, so the rows
 /// scroll instead.
 const MIN_WRAP_COLUMNS: usize = 8;
+/// The faint word a side without a trailing newline ends with.
+const NO_NEWLINE: &str = "no newline at end of file";
 
 /// Scroll state the host keeps between frames: the handle of the list plus the
 /// measurement of its content, so horizontal extent survives a repaint and a
@@ -109,6 +114,7 @@ pub enum DiffAction {
     ToggleWrap,
     ToggleWhitespace,
     ToggleInline,
+    ToggleSyntax,
     FindNext,
     FindPrev,
     HunkPrev,
@@ -300,6 +306,63 @@ struct Paint {
     show_whitespace: bool,
     number_width: f32,
     find: Rc<FindState>,
+    /// Which cells the no-newline hint ends.
+    newline: NewlineMarks,
+}
+
+/// The cells the no-newline hint ends: one per side of the patch that lacks a
+/// trailing newline, as `(row, side)` with side `0` for the left/old cell and
+/// `1` for the right/new one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct NewlineMarks {
+    old: Option<(usize, usize)>,
+    new: Option<(usize, usize)>,
+}
+
+impl NewlineMarks {
+    /// Whether the cell at `(row, side)` carries the hint.
+    fn covers(self, row: usize, side: usize) -> bool {
+        self.old == Some((row, side)) || self.new == Some((row, side))
+    }
+}
+
+/// Which cells the no-newline hint ends: the last line of each side that
+/// lacks the trailing newline — the last deletion and the last addition in
+/// unified layout, the last row whose side carries a line in side-by-side —
+/// and the first piece of that line when it wraps.
+fn newline_mark(rows: &[DiffRow], sides: NoNewline, layout: DiffLayout) -> NewlineMarks {
+    let unified = |kind: DiffCellKind| {
+        rows.iter()
+            .rposition(|row| {
+                row.header.is_none() && !row.left.continuation && row.left.kind == kind
+            })
+            .map(|row| (row, 0))
+    };
+    let split = |side: usize| {
+        rows.iter()
+            .rposition(|row| {
+                row.header.is_none()
+                    && match (side, row.right.as_ref()) {
+                        (0, _) => !row.left.continuation && row.left.kind != DiffCellKind::Empty,
+                        (1, Some(right)) => {
+                            !right.continuation && right.kind != DiffCellKind::Empty
+                        }
+                        _ => false,
+                    }
+            })
+            .map(|row| (row, side))
+    };
+    let (old, new) = match layout {
+        DiffLayout::Unified => (
+            sides.old.then(|| unified(DiffCellKind::Deleted)).flatten(),
+            sides.new.then(|| unified(DiffCellKind::Added)).flatten(),
+        ),
+        DiffLayout::SideBySide => (
+            sides.old.then(|| split(0)).flatten(),
+            sides.new.then(|| split(1)).flatten(),
+        ),
+    };
+    NewlineMarks { old, new }
 }
 
 /// The strip above the patch: the file and what happened to it, the notices of
@@ -326,6 +389,32 @@ fn header_strip<V: 'static>(diff: &DiffView, on_action: OnAction<V>, cx: &Contex
                 .child(path_text(&target.entry))
                 .into_any_element(),
         );
+        // What the patch says about the file beyond which lines moved.
+        if let Some((old, new)) = diff.mode_change() {
+            head.push(
+                theme::badge(mode_text((old, new)), theme::text_muted(), theme::chip())
+                    .into_any_element(),
+            );
+        }
+        if diff.is_symlink() {
+            head.push(
+                theme::badge("Symlink", theme::accent(), theme::accent_soft()).into_any_element(),
+            );
+        }
+        if diff.is_gitlink() {
+            head.push(
+                theme::badge("Submodule", theme::accent(), theme::accent_soft()).into_any_element(),
+            );
+        }
+        if let Some(renamed) = renamed_text(diff.similarity()) {
+            head.push(theme::badge(renamed, theme::text_muted(), theme::chip()).into_any_element());
+        }
+        if diff.header_only() {
+            head.push(theme::hint("No content changes").into_any_element());
+        }
+        if diff.rows().is_empty() && (diff.no_newline().old || diff.no_newline().new) {
+            head.push(theme::hint(NO_NEWLINE).into_any_element());
+        }
     }
     if let Some(sizes) = sizes_text(diff.sizes()) {
         head.push(theme::hint(sizes).into_any_element());
@@ -447,6 +536,17 @@ fn header_strip<V: 'static>(diff: &DiffView, on_action: OnAction<V>, cx: &Contex
         .into_any_element(),
     );
     tail.push(
+        option_button(
+            "diff-syntax",
+            "Syntax",
+            options.syntax,
+            DiffAction::ToggleSyntax,
+            on_action.clone(),
+            cx,
+        )
+        .into_any_element(),
+    );
+    tail.push(
         theme::tab_button(
             "hunk-prev",
             "\u{25b2}",
@@ -543,6 +643,7 @@ fn list_area<V: 'static>(
         show_whitespace: options.show_whitespace,
         number_width: metrics.number_width,
         find: Rc::new(diff.find().clone()),
+        newline: newline_mark(diff.rows(), diff.no_newline(), options.layout),
     };
     let hunk_rows: Rc<Vec<usize>> = Rc::new(
         (0..diff.hunks().len())
@@ -753,7 +854,7 @@ fn line_row(cell: &DiffCell, paint: &Paint, index: usize) -> Div {
             paint.number_width,
         ))
         .child(marker_cell(cell))
-        .child(text_cell(cell, paint, index))
+        .child(text_cell(cell, paint, index, 0))
 }
 
 /// A side-by-side row: the old side and the new one, with a hairline between.
@@ -765,14 +866,14 @@ fn split_row(left: &DiffCell, right: &DiffCell, paint: &Paint, index: usize) -> 
         .flex_row()
         .items_center()
         .overflow_hidden()
-        .child(half(left, paint, index))
+        .child(half(left, paint, index, 0))
         .child(div().flex_none().w(px(1.0)).h_full().bg(theme::border()))
-        .child(half(right, paint, index))
+        .child(half(right, paint, index, 1))
 }
 
 /// One side of a split row, sized to exactly half the row so the two sides
-/// always line up.
-fn half(cell: &DiffCell, paint: &Paint, index: usize) -> Div {
+/// always line up. `side` is `0` for the old one and `1` for the new one.
+fn half(cell: &DiffCell, paint: &Paint, index: usize, side: usize) -> Div {
     div()
         .h_full()
         .flex_grow(1.0)
@@ -797,7 +898,7 @@ fn half(cell: &DiffCell, paint: &Paint, index: usize) -> Div {
             paint.number_width,
         ))
         .child(marker_cell(cell))
-        .child(text_cell(cell, paint, index))
+        .child(text_cell(cell, paint, index, side))
 }
 
 /// A line-number cell: the right-aligned digits of one side, or blank.
@@ -833,9 +934,12 @@ fn marker_cell(cell: &DiffCell) -> Div {
         .child(marker)
 }
 
-/// The text of a cell, cut into runs at the edges of the inline highlights and
-/// the find matches, so a span can carry its own colors.
-fn text_cell(cell: &DiffCell, paint: &Paint, index: usize) -> Div {
+/// The text of a cell, cut into runs at the edges of the inline highlights,
+/// the syntax spans and the find matches, so a span can carry its own colors.
+/// A side that ends without a newline is closed by the muted hint its `Paint`
+/// points at. `side` is `0` for a row's left/old cell and `1` for its
+/// right/new one; a unified row's cell is its left side.
+fn text_cell(cell: &DiffCell, paint: &Paint, index: usize, side: usize) -> Div {
     let text = if paint.show_whitespace {
         visible_whitespace(&cell.text).into_owned()
     } else {
@@ -854,6 +958,7 @@ fn text_cell(cell: &DiffCell, paint: &Paint, index: usize) -> Div {
             text_runs(
                 &text,
                 &cell.inline,
+                &cell.spans,
                 &cell_matches(&paint.find, index, &cell.text),
             )
             .into_iter()
@@ -867,12 +972,30 @@ fn text_cell(cell: &DiffCell, paint: &Paint, index: usize) -> Div {
                 })
             }),
         )
+        .when(
+            !cell.continuation && paint.newline.covers(index, side),
+            |text| text.child(newline_hint()),
+        )
 }
 
-/// Color of a run of text: changed words read as the accent, everything else
-/// keeps the text color, a find match included.
+/// The muted word a side without a trailing newline ends with.
+fn newline_hint() -> Div {
+    div()
+        .flex_none()
+        .ml(px(8.0))
+        .text_size(px(FONT_SIZE - 1.0))
+        .text_color(theme::text_faint())
+        .child(NO_NEWLINE)
+}
+
+/// Color of a run of text: a syntax scope colours it where one covers the
+/// run, changed words read as the accent where none does, and everything else
+/// keeps the text color, a find match included. The backgrounds of the inline
+/// highlight and the find match are the run's own, and stay.
 fn run_color(run: &Run) -> Hsla {
-    if run.inline && !run.find {
+    if let Some(scope) = run.scope {
+        theme::syntax(scope)
+    } else if run.inline && !run.find {
         theme::accent()
     } else {
         theme::text()
@@ -890,8 +1013,9 @@ fn cell_color(kind: DiffCellKind) -> Hsla {
 }
 
 /// One span of a line as it is drawn: the byte range, whether the inline
-/// highlight covers it and whether a find match does — the find color wins
-/// where both do. Neighbours that highlight alike are merged.
+/// highlight covers it, whether a find match does — the find color wins where
+/// both do — and the syntax scope the run draws in, when one covers it.
+/// Neighbours that draw alike are merged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Run {
     start: usize,
@@ -899,6 +1023,9 @@ struct Run {
     inline: bool,
     find: bool,
     current: bool,
+    /// Scope the syntax colouring gives the run; runs never cross a span
+    /// edge, so the first byte decides.
+    scope: Option<Scope>,
 }
 
 impl Run {
@@ -915,9 +1042,15 @@ impl Run {
     }
 }
 
-/// Cuts `text` into runs at the edges of every highlight range, clamped to
-/// character boundaries, so a wide character is never split in two.
-fn text_runs(text: &str, inline: &[(usize, usize)], find: &[(usize, usize, bool)]) -> Vec<Run> {
+/// Cuts `text` into runs at the edges of every highlight range and every
+/// syntax span, clamped to character boundaries, so a wide character is never
+/// split in two.
+fn text_runs(
+    text: &str,
+    inline: &[(usize, usize)],
+    spans: &[Span],
+    find: &[(usize, usize, bool)],
+) -> Vec<Run> {
     let inline: Vec<(usize, usize)> = inline
         .iter()
         .filter_map(|&(start, end)| span_range(text, start, end))
@@ -928,8 +1061,15 @@ fn text_runs(text: &str, inline: &[(usize, usize)], find: &[(usize, usize, bool)
             span_range(text, start, end).map(|(start, end)| (start, end, current))
         })
         .collect();
+    let spans: Vec<(usize, usize, Scope)> = spans
+        .iter()
+        .filter_map(|span| {
+            span_range(text, span.start, span.end).map(|(start, end)| (start, end, span.scope))
+        })
+        .collect();
     let mut edges = vec![0, text.len()];
     edges.extend(inline.iter().flat_map(|&(start, end)| [start, end]));
+    edges.extend(spans.iter().flat_map(|&(start, end, _)| [start, end]));
     edges.extend(find.iter().flat_map(|&(start, end, _)| [start, end]));
     edges.sort_unstable();
     edges.dedup();
@@ -949,6 +1089,10 @@ fn text_runs(text: &str, inline: &[(usize, usize)], find: &[(usize, usize, bool)
                     .any(|&(from, to)| from <= middle && middle < to),
                 find: hit.is_some(),
                 current: hit.is_some_and(|&(_, _, current)| current),
+                scope: spans
+                    .iter()
+                    .find(|&&(from, to, _)| from <= start && start < to)
+                    .map(|&(_, _, scope)| scope),
             }
         })
         .fold(Vec::new(), |mut runs, run| {
@@ -957,6 +1101,7 @@ fn text_runs(text: &str, inline: &[(usize, usize)], find: &[(usize, usize, bool)
                     && last.inline == run.inline
                     && last.find == run.find
                     && last.current == run.current
+                    && last.scope == run.scope
             });
             if alike {
                 let last = runs.last_mut().expect("checked above");
@@ -1117,6 +1262,18 @@ fn path_text(entry: &FileEntry) -> String {
     }
 }
 
+/// A mode change the way Git prints it: octal, without the `0o`.
+fn mode_text((old, new): (u32, u32)) -> String {
+    format!("{old:o} → {new:o}")
+}
+
+/// `Renamed 92%` for a rename below full similarity; `None` at 100%, where the
+/// path text already names the file it came from.
+fn renamed_text(similarity: Option<u8>) -> Option<String> {
+    let similarity = similarity?;
+    (similarity < 100).then(|| format!("Renamed {similarity}%"))
+}
+
 /// The sizes of the two ends as the header reads them, or nothing when the
 /// patch carries none: `120 B → 96 B` for a change, `120 B` when one end only.
 fn sizes_text(sizes: (Option<u64>, Option<u64>)) -> Option<String> {
@@ -1190,7 +1347,23 @@ mod tests {
             kind: DiffCellKind::Context,
             text: text.to_string(),
             inline: inline.to_vec(),
+            spans: Vec::new(),
             continuation: false,
+        }
+    }
+
+    /// A syntax span, which the assertions of the colours read better with.
+    fn span(start: usize, end: usize, scope: Scope) -> Span {
+        Span { start, end, scope }
+    }
+
+    /// One row of the patch, for the tests of where hints and marks land.
+    fn row(left: DiffCell, right: Option<DiffCell>) -> DiffRow {
+        DiffRow {
+            hunk: 0,
+            header: None,
+            left,
+            right,
         }
     }
 
@@ -1297,7 +1470,7 @@ mod tests {
 
     #[test]
     fn a_plain_line_is_one_run() {
-        let runs = text_runs("let x = 1;", &[], &[]);
+        let runs = text_runs("let x = 1;", &[], &[], &[]);
         assert_eq!(
             runs,
             [Run {
@@ -1305,14 +1478,15 @@ mod tests {
                 end: 10,
                 inline: false,
                 find: false,
-                current: false
+                current: false,
+                scope: None
             }]
         );
     }
 
     #[test]
     fn runs_are_cut_at_the_edges_of_the_highlights() {
-        let runs = text_runs("let x = 1;", &[(4, 5)], &[]);
+        let runs = text_runs("let x = 1;", &[(4, 5)], &[], &[]);
         assert_eq!(
             runs.iter()
                 .map(|run| (run.start, run.end, run.inline))
@@ -1323,7 +1497,7 @@ mod tests {
 
     #[test]
     fn the_find_color_wins_where_it_overlaps_the_inline_one() {
-        let runs = text_runs("abcd", &[(0, 4)], &[(1, 3, true)]);
+        let runs = text_runs("abcd", &[(0, 4)], &[], &[(1, 3, true)]);
         assert_eq!(
             runs.iter()
                 .map(|run| (run.start, run.end, run.inline, run.find, run.current))
@@ -1339,7 +1513,7 @@ mod tests {
     #[test]
     fn runs_never_split_a_wide_character() {
         // The range ends one byte into 中, which is three bytes long.
-        let runs = text_runs("中文x", &[(0, 4)], &[]);
+        let runs = text_runs("中文x", &[(0, 4)], &[], &[]);
         assert_eq!(
             runs.iter()
                 .map(|run| (run.start, run.end, run.inline))
@@ -1347,7 +1521,7 @@ mod tests {
             [(0, 3, true), (3, 7, false)]
         );
         // A range that starts inside a character has nothing left to cover.
-        let runs = text_runs("中文x", &[(1, 4)], &[]);
+        let runs = text_runs("中文x", &[(1, 4)], &[], &[]);
         assert_eq!(
             runs.iter()
                 .map(|run| (run.start, run.end, run.inline))
@@ -1358,12 +1532,178 @@ mod tests {
 
     #[test]
     fn neighbours_that_highlight_alike_merge_back() {
-        let runs = text_runs("abcd", &[(0, 1), (1, 2)], &[]);
+        let runs = text_runs("abcd", &[(0, 1), (1, 2)], &[], &[]);
         assert_eq!(
             runs.iter()
                 .map(|run| (run.start, run.end, run.inline))
                 .collect::<Vec<_>>(),
             [(0, 2, true), (2, 4, false)]
+        );
+    }
+
+    #[test]
+    fn runs_are_cut_at_the_edges_of_the_syntax_spans() {
+        let spans = [span(0, 3, Scope::Keyword), span(8, 9, Scope::Number)];
+        let runs = text_runs("let x = 1;", &[], &spans, &[]);
+        assert_eq!(
+            runs.iter()
+                .map(|run| (run.start, run.end, run.scope))
+                .collect::<Vec<_>>(),
+            [
+                (0, 3, Some(Scope::Keyword)),
+                (3, 8, None),
+                (8, 9, Some(Scope::Number)),
+                (9, 10, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_inside_a_keyword_span_takes_the_keyword_color() {
+        let spans = [span(0, 3, Scope::Keyword)];
+        let runs = text_runs("let x = 1;", &[], &spans, &[]);
+        assert_eq!(run_color(&runs[0]), theme::syntax(Scope::Keyword));
+        assert_eq!(
+            run_color(&runs[1]),
+            theme::text(),
+            "a run outside any span keeps the text color"
+        );
+    }
+
+    #[test]
+    fn an_inline_run_keeps_its_accent_where_no_span_covers_it() {
+        let runs = text_runs("abcd", &[(0, 4)], &[], &[]);
+        assert_eq!(run_color(&runs[0]), theme::accent());
+        // Where a span covers the run, only the text color comes from it.
+        let spans = [span(0, 4, Scope::Function)];
+        let runs = text_runs("abcd", &[(0, 4)], &spans, &[]);
+        assert_eq!(run_color(&runs[0]), theme::syntax(Scope::Function));
+        assert_eq!(runs[0].background(), Some(theme::accent().opacity(0.22)));
+    }
+
+    #[test]
+    fn a_mode_change_reads_the_way_git_prints_it() {
+        assert_eq!(mode_text((0o100644, 0o100755)), "100644 → 100755");
+    }
+
+    #[test]
+    fn a_rename_below_full_similarity_says_how_similar() {
+        assert_eq!(renamed_text(Some(92)), Some("Renamed 92%".to_string()));
+        assert_eq!(
+            renamed_text(Some(100)),
+            None,
+            "the path text already names the file it came from"
+        );
+        assert_eq!(renamed_text(None), None);
+    }
+
+    #[test]
+    fn the_no_newline_hint_ends_the_last_line_of_its_side() {
+        let mut deleted = cell("old", &[]);
+        deleted.kind = DiffCellKind::Deleted;
+        let mut added = cell("new", &[]);
+        added.kind = DiffCellKind::Added;
+        let rows = [row(deleted.clone(), None), row(added.clone(), None)];
+        assert_eq!(
+            newline_mark(
+                &rows,
+                NoNewline {
+                    old: true,
+                    new: true
+                },
+                DiffLayout::Unified
+            ),
+            NewlineMarks {
+                old: Some((0, 0)),
+                new: Some((1, 0))
+            }
+        );
+
+        // A hunk header is never the last line, and a side without the marker
+        // gets no hint.
+        let mut header = row(cell("@@ -1 +1 @@", &[]), None);
+        header.header = Some("@@ -1 +1 @@".to_string());
+        let rows = [header, row(deleted, None)];
+        assert_eq!(
+            newline_mark(
+                &rows,
+                NoNewline {
+                    old: true,
+                    new: false
+                },
+                DiffLayout::Unified
+            ),
+            NewlineMarks {
+                old: Some((1, 0)),
+                new: None
+            }
+        );
+    }
+
+    #[test]
+    fn the_no_newline_hint_ends_the_side_that_carries_a_line() {
+        let mut left = cell("old", &[]);
+        left.kind = DiffCellKind::Modified;
+        let mut empty = cell("", &[]);
+        empty.kind = DiffCellKind::Empty;
+        let mut right = cell("new", &[]);
+        right.kind = DiffCellKind::Modified;
+        let rows = [
+            row(left.clone(), Some(empty.clone())),
+            row(empty, Some(right)),
+        ];
+        assert_eq!(
+            newline_mark(
+                &rows,
+                NoNewline {
+                    old: true,
+                    new: true
+                },
+                DiffLayout::SideBySide
+            ),
+            NewlineMarks {
+                old: Some((0, 0)),
+                new: Some((1, 1))
+            }
+        );
+        // Without a marker on a side, that side is left alone.
+        assert_eq!(
+            newline_mark(
+                &rows,
+                NoNewline {
+                    old: false,
+                    new: true
+                },
+                DiffLayout::SideBySide
+            ),
+            NewlineMarks {
+                old: None,
+                new: Some((1, 1))
+            }
+        );
+    }
+
+    #[test]
+    fn the_no_newline_hint_lands_on_the_first_piece_of_a_wrapped_line() {
+        let mut deleted = cell("old", &[]);
+        deleted.kind = DiffCellKind::Deleted;
+        let mut continuation = deleted.clone();
+        continuation.continuation = true;
+        let rows = [row(deleted, None), row(continuation, None)];
+        assert_eq!(
+            newline_mark(
+                &rows,
+                NoNewline {
+                    old: true,
+                    new: false
+                },
+                DiffLayout::Unified
+            ),
+            NewlineMarks {
+                old: Some((0, 0)),
+                new: None
+            },
+            "a continuation is not the cell the line starts in"
         );
     }
 

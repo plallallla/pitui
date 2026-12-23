@@ -19,6 +19,7 @@ use pitui_git::desktop::{DiffEnd, PatchContext, PatchText};
 
 use crate::file_tree::FileEntry;
 use crate::state::sanitize_failure;
+use crate::syntax;
 
 /// How the patch of the selected file is laid out.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -42,6 +43,9 @@ pub struct DiffOptions {
     pub show_whitespace: bool,
     /// Highlight the changed words inside a modified line.
     pub inline_highlight: bool,
+    /// Colour the rows by the file's language; the renderer draws the colours,
+    /// no row depends on them.
+    pub syntax: bool,
 }
 
 impl Default for DiffOptions {
@@ -53,6 +57,7 @@ impl Default for DiffOptions {
             wrap: true,
             show_whitespace: false,
             inline_highlight: true,
+            syntax: true,
         }
     }
 }
@@ -99,15 +104,30 @@ pub struct PatchRequest {
 
 /// One cell of a row: a line of one side (or of a unified row), with its line
 /// numbers `[old, new]` (unified rows carry both; split rows carry one each),
-/// the changed byte ranges of `text` for inline highlighting, and whether the
-/// row is a continuation of the line above after wrapping.
+/// the changed byte ranges of `text` for inline highlighting, the syntax
+/// colouring of `text`, and whether the row is a continuation of the line
+/// above after wrapping.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiffCell {
     pub numbers: [Option<u32>; 2],
     pub kind: DiffCellKind,
     pub text: String,
     pub inline: Vec<(usize, usize)>,
+    /// One span per coloured run of `text`, as byte offsets into it. Empty
+    /// when the syntax option is off, the file's language is unknown, the
+    /// patch is binary, or the text is oversized — the sum of the row texts
+    /// over 256 KiB or more than 5000 rows.
+    pub spans: Vec<syntax::Span>,
     pub continuation: bool,
+}
+
+/// Which sides of the patch on screen end without a trailing newline.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NoNewline {
+    /// The old side's last line.
+    pub old: bool,
+    /// The new side's last line.
+    pub new: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -181,7 +201,8 @@ impl DiffView {
             || options.ignore_space != self.options.ignore_space;
         let rebuilds = options.layout != self.options.layout
             || options.wrap != self.options.wrap
-            || options.inline_highlight != self.options.inline_highlight;
+            || options.inline_highlight != self.options.inline_highlight
+            || options.syntax != self.options.syntax;
         self.options = options;
         if !reasks {
             if rebuilds {
@@ -202,6 +223,55 @@ impl DiffView {
     #[cfg(test)]
     pub fn patch(&self) -> Option<&FilePatch> {
         self.patch.as_ref()
+    }
+
+    /// The modes of the two ends when the change is one of mode: old before
+    /// new, only when both exist and differ.
+    pub fn mode_change(&self) -> Option<(u32, u32)> {
+        let patch = self.patch.as_ref()?;
+        let (old, new) = (patch.header.old_mode?, patch.header.new_mode?);
+        (old != new).then_some((old, new))
+    }
+
+    /// Whether either end's mode says the file is a symlink.
+    pub fn is_symlink(&self) -> bool {
+        self.either_mode_is(0o120000)
+    }
+
+    /// Whether either end's mode says the file is a submodule.
+    pub fn is_gitlink(&self) -> bool {
+        self.either_mode_is(0o160000)
+    }
+
+    fn either_mode_is(&self, mode: u32) -> bool {
+        self.patch.as_ref().is_some_and(|patch| {
+            patch.header.old_mode == Some(mode) || patch.header.new_mode == Some(mode)
+        })
+    }
+
+    /// Rename or copy similarity, when the header carries one.
+    pub fn similarity(&self) -> Option<u8> {
+        self.patch
+            .as_ref()
+            .and_then(|patch| patch.header.similarity)
+    }
+
+    /// Which sides of the patch on screen end without a trailing newline.
+    pub fn no_newline(&self) -> NoNewline {
+        self.patch
+            .as_ref()
+            .map_or(NoNewline::default(), |patch| NoNewline {
+                old: patch.no_newline.old,
+                new: patch.no_newline.new,
+            })
+    }
+
+    /// Whether the patch says what happened to the file but shows no content:
+    /// a pure mode change or rename.
+    pub fn header_only(&self) -> bool {
+        self.patch
+            .as_ref()
+            .is_some_and(|patch| patch.hunks.is_empty())
     }
 
     pub fn binary(&self) -> bool {
@@ -479,6 +549,7 @@ impl DiffView {
                     kind: DiffCellKind::Context,
                     text: hunk.header.clone(),
                     inline: Vec::new(),
+                    spans: Vec::new(),
                     continuation: false,
                 },
                 right: None,
@@ -488,7 +559,52 @@ impl DiffView {
                 DiffLayout::SideBySide => split_rows(hunk, index, highlight, &mut rows),
             }
         }
+        self.color_rows(&mut rows);
         rows
+    }
+
+    /// Colours the text of the rows by the file's language. The rows of one
+    /// side are fed to the tokenizer as one sequence, so a block comment or a
+    /// triple quote opened on an earlier row still colours the later ones; the
+    /// two sides of a split row are different files' worth of state, so they
+    /// are coloured on their own. A hunk header is not a file line and stays
+    /// plain.
+    fn color_rows(&self, rows: &mut [DiffRow]) {
+        if !self.options.syntax {
+            return;
+        }
+        let Some(language) = self
+            .target
+            .as_ref()
+            .and_then(|target| syntax::language(target.entry.path.as_str()))
+        else {
+            return;
+        };
+        let bytes: usize = rows
+            .iter()
+            .map(|row| row.left.text.len() + row.right.as_ref().map_or(0, |cell| cell.text.len()))
+            .sum();
+        if rows.len() > SYNTAX_ROW_LIMIT || bytes > SYNTAX_TEXT_LIMIT {
+            return;
+        }
+        match self.options.layout {
+            DiffLayout::Unified => {
+                let coloured = language.highlight(&line_texts(rows));
+                for (row, spans) in line_rows(rows).zip(coloured) {
+                    row.left.spans = spans;
+                }
+            }
+            DiffLayout::SideBySide => {
+                let old = language.highlight(&line_texts(rows));
+                let new = language.highlight(&side_texts(rows));
+                for (row, spans) in line_rows(rows).zip(old) {
+                    row.left.spans = spans;
+                }
+                for (cell, spans) in side_cells(rows).zip(new) {
+                    cell.spans = spans;
+                }
+            }
+        }
     }
 
     /// Splits the rows that do not fit the column budget.
@@ -565,6 +681,42 @@ impl DiffView {
     }
 }
 
+/// Sum of row text bytes above which the rows are not coloured: the tokenizer
+/// walks every byte of every rebuild, and a patch this large has no colours
+/// worth the wait.
+const SYNTAX_TEXT_LIMIT: usize = 256 * 1024;
+/// Rows above which the rows are not coloured.
+const SYNTAX_ROW_LIMIT: usize = 5000;
+
+/// The text of the left cell of every line row, hunk headers left out: the
+/// lines of one side in row order.
+fn line_texts(rows: &[DiffRow]) -> Vec<&str> {
+    rows.iter()
+        .filter(|row| row.header.is_none())
+        .map(|row| row.left.text.as_str())
+        .collect()
+}
+
+/// The text of the right cell of every line row that has one.
+fn side_texts(rows: &[DiffRow]) -> Vec<&str> {
+    rows.iter()
+        .filter(|row| row.header.is_none())
+        .filter_map(|row| row.right.as_ref().map(|cell| cell.text.as_str()))
+        .collect()
+}
+
+/// Every line row, hunk headers left out.
+fn line_rows(rows: &mut [DiffRow]) -> impl Iterator<Item = &mut DiffRow> {
+    rows.iter_mut().filter(|row| row.header.is_none())
+}
+
+/// The right cell of every line row that has one, hunk headers left out.
+fn side_cells(rows: &mut [DiffRow]) -> impl Iterator<Item = &mut DiffCell> {
+    rows.iter_mut()
+        .filter(|row| row.header.is_none())
+        .filter_map(|row| row.right.as_mut())
+}
+
 /// Appends one row per line of `hunk`: context carries both line numbers, a
 /// deletion the old one and an addition the new one.
 fn unified_rows(hunk: &DiffHunk, index: usize, highlight: bool, rows: &mut Vec<DiffRow>) {
@@ -583,6 +735,7 @@ fn unified_rows(hunk: &DiffHunk, index: usize, highlight: bool, rows: &mut Vec<D
                 },
                 text,
                 inline,
+                spans: Vec::new(),
                 continuation: false,
             },
             right: None,
@@ -634,6 +787,7 @@ fn split_cell(
         kind,
         text: text.map_or_else(String::new, prepare),
         inline: Vec::new(),
+        spans: Vec::new(),
         continuation: false,
     }
 }
@@ -696,12 +850,28 @@ fn wrap_cell(cell: &DiffCell, width: usize) -> Vec<DiffCell> {
             kind: cell.kind,
             text: cell.text[start..end].to_string(),
             // A span that crosses the cut is clipped to the piece it lands in.
+            // `then`, not `then_some`: the subtraction is only safe once the
+            // range is known to reach into the piece.
             inline: cell
                 .inline
                 .iter()
                 .filter_map(|&(from, to)| {
                     let (from, to) = (from.max(start), to.min(end));
-                    (from < to).then_some((from - start, to - start))
+                    (from < to).then(|| (from - start, to - start))
+                })
+                .collect(),
+            // The syntax spans clip the same way, so a coloured run keeps its
+            // colour on both sides of the cut.
+            spans: cell
+                .spans
+                .iter()
+                .filter_map(|span| {
+                    let (from, to) = (span.start.max(start), span.end.min(end));
+                    (from < to).then(|| syntax::Span {
+                        start: from - start,
+                        end: to - start,
+                        scope: span.scope,
+                    })
                 })
                 .collect(),
             continuation: piece > 0,
@@ -716,6 +886,7 @@ fn pad(kind: DiffCellKind) -> DiffCell {
         kind,
         text: String::new(),
         inline: Vec::new(),
+        spans: Vec::new(),
         continuation: true,
     }
 }
@@ -927,6 +1098,11 @@ mod tests {
             .collect()
     }
 
+    /// A syntax span, which the assertions of the colours read better with.
+    fn span(start: usize, end: usize, scope: syntax::Scope) -> syntax::Span {
+        syntax::Span { start, end, scope }
+    }
+
     fn side_by_side(view: &mut DiffView) {
         let options = view.options();
         view.set_options(DiffOptions {
@@ -944,6 +1120,7 @@ mod tests {
         assert!(view.options().wrap);
         assert!(!view.options().show_whitespace);
         assert!(view.options().inline_highlight);
+        assert!(view.options().syntax);
         assert_eq!(view.wrap_width(), None);
         assert!(view.rows().is_empty());
         assert!(view.target().is_none());
@@ -1188,6 +1365,296 @@ mod tests {
         );
         assert_ne!(view.rows(), highlighted);
         assert_eq!(unhighlighted[2].left.kind, DiffCellKind::Deleted);
+    }
+
+    #[test]
+    fn a_rust_file_colours_its_rows_by_the_language() {
+        let text = patch(&[
+            "diff --git a/src/main.rs b/src/main.rs",
+            "index 1234567..89abcde 100644",
+            "--- a/src/main.rs",
+            "+++ b/src/main.rs",
+            "@@ -1,3 +1,3 @@ fn main()",
+            " fn main() {",
+            "-    let x = 1;",
+            "+    let s = \"hi\"; // note",
+            " }",
+        ]);
+        let mut view = DiffView::new();
+        shown(&mut view, "src/main.rs", &text);
+        let rows = view.rows();
+        assert!(view.options().syntax);
+        assert!(rows[0].left.spans.is_empty(), "the hunk header stays plain");
+        // `fn` opens the context line as a keyword.
+        assert_eq!(
+            rows[1].left.spans.first(),
+            Some(&span(0, 2, syntax::Scope::Keyword))
+        );
+        assert_eq!(
+            rows[2].left.spans,
+            [
+                span(4, 7, syntax::Scope::Keyword),
+                span(12, 13, syntax::Scope::Number)
+            ]
+        );
+        assert_eq!(
+            rows[3].left.spans,
+            [
+                span(4, 7, syntax::Scope::Keyword),
+                span(12, 16, syntax::Scope::String),
+                span(18, 25, syntax::Scope::Comment)
+            ]
+        );
+    }
+
+    #[test]
+    fn side_by_side_colours_each_side_as_its_own_file() {
+        let text = patch(&[
+            "diff --git a/x.rs b/x.rs",
+            "--- a/x.rs",
+            "+++ b/x.rs",
+            "@@ -1,2 +1,2 @@",
+            "-/* open",
+            "+let done = 1;",
+            " still comment",
+        ]);
+        let mut view = DiffView::new();
+        shown(&mut view, "x.rs", &text);
+        side_by_side(&mut view);
+        let rows = view.rows();
+        assert_eq!(rows.len(), 3);
+        // The left side is still inside the comment its first line opened.
+        assert_eq!(rows[2].left.spans, [span(0, 13, syntax::Scope::Comment)]);
+        // The right side never was, and its change reads as Rust.
+        assert!(rows[2].right.as_ref().unwrap().spans.is_empty());
+        assert_eq!(
+            rows[1].right.as_ref().unwrap().spans.first(),
+            Some(&span(0, 3, syntax::Scope::Keyword))
+        );
+    }
+
+    #[test]
+    fn an_unknown_language_leaves_the_rows_plain() {
+        let mut view = DiffView::new();
+        shown(&mut view, "notes.unknown", &modification());
+        assert!(view.rows().iter().all(|row| row.left.spans.is_empty()));
+    }
+
+    #[test]
+    fn turning_syntax_off_rebuilds_the_rows_without_asking_git() {
+        let mut view = DiffView::new();
+        shown(&mut view, "src/main.rs", &modification());
+        assert!(!view.rows()[1].left.spans.is_empty());
+
+        let options = view.options();
+        assert!(
+            view.set_options(DiffOptions {
+                syntax: false,
+                ..options
+            })
+            .is_none(),
+            "Git is not asked again"
+        );
+        assert!(!view.options().syntax);
+        assert!(view.rows().iter().all(|row| row.left.spans.is_empty()));
+        assert_eq!(texts(&view)[1], "fn main() {", "the lines themselves stay");
+    }
+
+    #[test]
+    fn an_oversized_patch_is_not_coloured() {
+        let mut view = DiffView::new();
+
+        // One row past the limit: 5001 additions and their header.
+        let mut text = patch(&[
+            "diff --git a/big.rs b/big.rs",
+            "--- a/big.rs",
+            "+++ b/big.rs",
+            "@@ -0,0 +5001 @@",
+        ]);
+        text.extend((0..5001).map(|index| format!("+let x{index} = {index};\n")));
+        shown(&mut view, "big.rs", &text);
+        assert!(view.rows().len() > 5000);
+        assert!(view.rows().iter().all(|row| row.left.spans.is_empty()));
+
+        // Under the row limit but over the byte limit: 300 lines of 1000.
+        let long = format!("+{}\n", "a".repeat(1000));
+        let text = patch(&[
+            "diff --git a/wide.rs b/wide.rs",
+            "--- a/wide.rs",
+            "+++ b/wide.rs",
+            "@@ -0,0 +300 @@",
+        ]) + &long.repeat(300);
+        shown(&mut view, "wide.rs", &text);
+        assert!(view.rows().len() < 5000);
+        assert!(view.rows().iter().all(|row| row.left.spans.is_empty()));
+    }
+
+    #[test]
+    fn wrapping_clips_the_syntax_spans_like_the_inline_ones() {
+        let text = patch(&[
+            "diff --git a/str.rs b/str.rs",
+            "--- a/str.rs",
+            "+++ b/str.rs",
+            "@@ -1 +1 @@",
+            "+\"aaaaaaaaaaaa\"",
+        ]);
+        let mut view = DiffView::new();
+        shown(&mut view, "str.rs", &text);
+        assert_eq!(
+            view.rows()[1].left.spans,
+            [span(0, 14, syntax::Scope::String)],
+            "the whole literal is a string"
+        );
+        view.set_wrap_width(Some(5));
+        let spans: Vec<Vec<(usize, usize, syntax::Scope)>> = view
+            .rows()
+            .iter()
+            .skip(1)
+            .map(|row| {
+                row.left
+                    .spans
+                    .iter()
+                    .map(|span| (span.start, span.end, span.scope))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                vec![(0, 5, syntax::Scope::String)],
+                vec![(0, 5, syntax::Scope::String)],
+                vec![(0, 4, syntax::Scope::String)],
+            ],
+            "the string keeps its colour on every piece it reaches"
+        );
+    }
+
+    #[test]
+    fn a_mode_change_reports_its_modes_and_no_content() {
+        let text = patch(&[
+            "diff --git a/run.sh b/run.sh",
+            "old mode 100644",
+            "new mode 100755",
+        ]);
+        let mut view = DiffView::new();
+        shown(&mut view, "run.sh", &text);
+        assert_eq!(view.mode_change(), Some((0o100644, 0o100755)));
+        assert!(view.header_only(), "a mode change prints no hunks");
+        assert!(view.rows().is_empty());
+        assert!(!view.is_symlink());
+        assert!(!view.is_gitlink());
+        assert_eq!(view.similarity(), None);
+        assert_eq!(view.no_newline(), NoNewline::default());
+    }
+
+    #[test]
+    fn a_new_symlink_is_reported_as_one() {
+        let text = patch(&[
+            "diff --git a/link b/link",
+            "new file mode 120000",
+            "index 0000000..5716ca5",
+            "--- /dev/null",
+            "+++ b/link",
+            "@@ -0,0 +1 @@",
+            "+../elsewhere/real.txt",
+        ]);
+        let mut view = DiffView::new();
+        shown(&mut view, "link", &text);
+        assert!(view.is_symlink());
+        assert!(!view.is_gitlink());
+        assert!(!view.header_only());
+        assert_eq!(view.mode_change(), None, "a new file has no old mode");
+        assert_eq!(view.similarity(), None);
+    }
+
+    #[test]
+    fn a_submodule_is_reported_as_one() {
+        let text = patch(&[
+            "diff --git a/vendor/lib b/vendor/lib",
+            "new file mode 160000",
+            "index 0000000..abcdef1",
+            "--- /dev/null",
+            "+++ b/vendor/lib",
+            "@@ -0,0 +1 @@",
+            "+Subproject commit abcdef1011121314151617181920212223242526",
+        ]);
+        let mut view = DiffView::new();
+        shown(&mut view, "vendor/lib", &text);
+        assert!(view.is_gitlink());
+        assert!(!view.is_symlink());
+        assert!(!view.header_only());
+    }
+
+    #[test]
+    fn a_rename_reports_its_similarity() {
+        let text = patch(&[
+            "diff --git a/from.txt b/to.txt",
+            "similarity index 92%",
+            "rename from from.txt",
+            "rename to to.txt",
+        ]);
+        let mut view = DiffView::new();
+        shown(&mut view, "to.txt", &text);
+        assert_eq!(view.similarity(), Some(92));
+        assert!(view.header_only());
+        assert_eq!(view.mode_change(), None);
+    }
+
+    #[test]
+    fn a_no_newline_marker_names_the_side_that_lacks_the_newline() {
+        let mut view = DiffView::new();
+        let after_deletion = patch(&[
+            "diff --git a/old.txt b/old.txt",
+            "--- a/old.txt",
+            "+++ b/old.txt",
+            "@@ -1 +1 @@",
+            "-old",
+            "\\ No newline at end of file",
+            "+new",
+        ]);
+        shown(&mut view, "old.txt", &after_deletion);
+        assert_eq!(
+            view.no_newline(),
+            NoNewline {
+                old: true,
+                new: false
+            }
+        );
+
+        let after_addition = patch(&[
+            "diff --git a/new.txt b/new.txt",
+            "--- a/new.txt",
+            "+++ b/new.txt",
+            "@@ -1 +1 @@",
+            "-old",
+            "+new",
+            "\\ No newline at end of file",
+        ]);
+        shown(&mut view, "new.txt", &after_addition);
+        assert_eq!(
+            view.no_newline(),
+            NoNewline {
+                old: false,
+                new: true
+            }
+        );
+
+        let after_context = patch(&[
+            "diff --git a/same.txt b/same.txt",
+            "--- a/same.txt",
+            "+++ b/same.txt",
+            "@@ -1 +1 @@",
+            " same",
+            "\\ No newline at end of file",
+        ]);
+        shown(&mut view, "same.txt", &after_context);
+        assert_eq!(
+            view.no_newline(),
+            NoNewline {
+                old: true,
+                new: true
+            }
+        );
     }
 
     #[test]

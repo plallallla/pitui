@@ -18,6 +18,7 @@ mod ref_tree;
 mod review;
 mod sidebar;
 mod state;
+mod syntax;
 mod tabs;
 mod text_input;
 mod theme;

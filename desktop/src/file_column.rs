@@ -7,11 +7,12 @@
 
 use std::ops::Range;
 
-use gpui::{Context, Div, Stateful, div, prelude::*, px, uniform_list};
+use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, uniform_list};
 
 use crate::details;
 use crate::file_tree::{FileEntry, FileGroup, FileRow, FileSort, FileTree, FileView};
 use crate::state::Session;
+use crate::text_input;
 use crate::theme;
 use crate::workspace::Workspace;
 
@@ -26,6 +27,7 @@ const DISCLOSURE_WIDTH: f32 = 14.0;
 pub(crate) fn render_file_column(
     view: &Workspace,
     session: &Session,
+    window: &Window,
     cx: &Context<Workspace>,
 ) -> Div {
     let files_focus = view.files_focus();
@@ -41,11 +43,14 @@ pub(crate) fn render_file_column(
         .border_color(theme::border())
         .track_focus(&files_focus)
         .child(strip(session, cx))
+        .when(session.file_filter_open(), |this| {
+            this.child(filter_field(view, session, window, cx))
+        })
         .child(rows(view, cx))
 }
 
 /// The strip above the rows: how many files are listed, then the buttons
-/// that cycle the arrangement and flip the order.
+/// that cycle the arrangement, flip the order and open the filter field.
 fn strip(session: &Session, cx: &Context<Workspace>) -> Div {
     let files = session.files();
     let visible = files
@@ -74,6 +79,11 @@ fn strip(session: &Session, cx: &Context<Workspace>) -> Div {
         )
         .child(div().flex_1().min_w(px(0.0)))
         .child(details::small_button(
+            "file-filter",
+            "Filter",
+            cx.listener(|view, _, window, cx| view.open_file_filter(window, cx)),
+        ))
+        .child(details::small_button(
             "file-view",
             view_label(files.view()),
             cx.listener(|view, _, _, cx| view.cycle_file_view(cx)),
@@ -82,6 +92,46 @@ fn strip(session: &Session, cx: &Context<Workspace>) -> Div {
             "file-sort",
             sort_label(files.sort()),
             cx.listener(|view, _, _, cx| view.toggle_file_sort(cx)),
+        ))
+}
+
+/// The filter field under the strip while it is open, with a close button.
+/// The keys typed narrow the column to the paths holding the query; Escape
+/// or the × close it and list everything again.
+fn filter_field(
+    view: &Workspace,
+    session: &Session,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
+    let focus = view.file_filter_focus();
+    let field = text_input::render_input(
+        session.file_filter_input(),
+        "Filter files",
+        &focus,
+        window,
+        cx,
+        |view: &mut Workspace,
+         keystroke: &gpui::Keystroke,
+         window: &mut Window,
+         cx: &mut Context<Workspace>| view.file_filter_key(keystroke, window, cx),
+    );
+    div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .border_b_1()
+        .border_color(theme::border())
+        .child(field)
+        .child(theme::tab_button(
+            "file-filter-close",
+            "\u{00d7}",
+            cx.listener(|view, _, window, cx| view.close_file_filter(window, cx)),
         ))
 }
 

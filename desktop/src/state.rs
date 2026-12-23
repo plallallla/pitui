@@ -241,6 +241,10 @@ pub struct Session {
     find_open: bool,
     /// The find field's text; the query the patch rows are matched by.
     find: TextInput,
+    /// Whether the file column's filter field is on screen.
+    file_filter_open: bool,
+    /// The filter field's text; the query the column's paths are matched by.
+    file_filter: TextInput,
     layout: Layout,
     /// Selections left behind by `navigate_to`, newest last.
     back: Vec<CommitHash>,
@@ -293,6 +297,8 @@ impl Session {
             diff: DiffView::new(),
             find_open: false,
             find: TextInput::default(),
+            file_filter_open: false,
+            file_filter: TextInput::default(),
             layout: Layout::Auto,
             back: Vec::new(),
             forward: Vec::new(),
@@ -350,13 +356,18 @@ impl Session {
         self.back.clear();
         self.forward.clear();
         self.details_parent = 0;
-        // The next repository starts readable again: the commit page and the
-        // find bar closed. The column goes with the data it listed; the
-        // arrangement the user picked (view, sort, filter, folds) and the diff
-        // options survive, like the layout does.
+        // The next repository starts readable again: the commit page, the
+        // find bar and the filter field closed. The column goes with the data
+        // it listed; the arrangement the user picked (view, sort, folds) and
+        // the diff options survive, like the layout does.
         self.details_page = DetailsPage::Commit;
         self.find_open = false;
         self.find.clear();
+        self.file_filter_open = false;
+        self.file_filter.clear();
+        // The column's own filter survives `set_groups`, so the switch lifts
+        // it here; the next repository lists everything it changed.
+        self.files.set_filter("");
         self.clear_details();
     }
 
@@ -1441,6 +1452,79 @@ impl Session {
             self.diff.find_next()
         } else {
             self.diff.find_prev()
+        }
+    }
+
+    pub fn file_filter_open(&self) -> bool {
+        self.file_filter_open
+    }
+
+    /// Opens or closes the file column's filter field. Opening selects the
+    /// whole query, so the first keystroke replaces it; closing applies an
+    /// empty filter, which lists every file again and hands the folds back,
+    /// and keeps the selection on a file that is still listed.
+    pub fn set_file_filter_open(&mut self, open: bool) -> bool {
+        if self.file_filter_open == open {
+            return false;
+        }
+        self.file_filter_open = open;
+        if open {
+            self.file_filter.key(crate::text_input::Key::SelectAll);
+        } else {
+            self.set_file_filter("");
+        }
+        true
+    }
+
+    pub fn file_filter_input(&self) -> &TextInput {
+        &self.file_filter
+    }
+
+    /// Narrows the column to the paths holding `query` and keeps the selected
+    /// file when the new listing still shows it, taking the first match
+    /// otherwise. Returns whether the column or the selection changed.
+    pub fn set_file_filter(&mut self, query: &str) -> bool {
+        let selected = self.selected_file_key();
+        let listed = self.files.set_filter(query);
+        // The row the selection sat in may have been taken by another file of
+        // the rebuilt column, so the file is followed by what it is.
+        let selection = match selected.as_ref().and_then(|key| self.row_of_key(key)) {
+            Some(row) => self.select_file_row(Some(row)),
+            None => self.sync_file_selection(true),
+        };
+        listed || selection
+    }
+
+    /// Applies a key to the filter field. New text narrows the column and
+    /// moves the selection to the first match, Enter steps to the next or
+    /// previous file of what is listed, Escape closes the field, and anything
+    /// the field does not edit stays free.
+    pub fn file_filter_key(&mut self, key: crate::text_input::Key) -> FindEdit {
+        let before = self.file_filter.text().to_string();
+        match self.file_filter.key(key) {
+            crate::text_input::Outcome::Submitted { backward } => {
+                if self.move_file_selection(if backward { -1 } else { 1 }) {
+                    FindEdit::Changed
+                } else {
+                    FindEdit::Ignored
+                }
+            }
+            crate::text_input::Outcome::Escape => {
+                self.set_file_filter_open(false);
+                FindEdit::Escape
+            }
+            crate::text_input::Outcome::Ignored | crate::text_input::Outcome::Copied(_) => {
+                FindEdit::Ignored
+            }
+            crate::text_input::Outcome::Changed => {
+                // A moved caret reports change too, but only new text gives
+                // the column something else to match.
+                if self.file_filter.text() != before {
+                    let query = self.file_filter.text().to_string();
+                    self.set_file_filter(&query);
+                }
+                FindEdit::Changed
+            }
         }
     }
 
@@ -4291,6 +4375,315 @@ mod tests {
         assert_eq!(session.find_key(Key::Copy), FindEdit::Ignored);
         assert_eq!(session.find_input().text(), "l");
         assert_eq!(session.diff().find().query, "l");
+        // A paste inserts like typed text.
+        assert_eq!(session.find_key(Key::Paste("et".into())), FindEdit::Changed);
+        assert_eq!(session.find_input().text(), "let");
+        assert_eq!(session.diff().find().query, "let");
+    }
+
+    #[test]
+    fn opening_the_file_filter_selects_the_whole_query() {
+        let mut session = detailed_commit();
+        assert!(!session.file_filter_open());
+        assert!(session.set_file_filter_open(true));
+        assert!(session.file_filter_open());
+        assert!(!session.set_file_filter_open(true), "already open");
+
+        for character in ['s', 'r', 'c'] {
+            assert_eq!(
+                session.file_filter_key(Key::Char(character)),
+                FindEdit::Changed
+            );
+        }
+        assert_eq!(session.files().filter(), "src");
+        assert_eq!(session.file_filter_key(Key::Escape), FindEdit::Escape);
+        assert!(!session.file_filter_open(), "escape closes the field");
+        assert!(!session.set_file_filter_open(false), "already closed");
+
+        assert!(session.set_file_filter_open(true));
+        assert_eq!(
+            session.file_filter_input().selection(),
+            Some((0, 3)),
+            "the whole query is selected"
+        );
+        assert_eq!(session.file_filter_input().selected_text(), Some("src"));
+    }
+
+    #[test]
+    fn typing_in_the_file_filter_narrows_the_column_and_follows_the_first_match() {
+        let mut session = detailed_commit();
+        assert!(session.set_file_filter_open(true));
+        for character in ['s', 'r', 'c', '/', 'b'] {
+            assert_eq!(
+                session.file_filter_key(Key::Char(character)),
+                FindEdit::Changed
+            );
+        }
+        assert_eq!(session.files().filter(), "src/b");
+        // Header, the directory it keeps, and the one file that matches.
+        assert_eq!(session.files().rows().len(), 3);
+        assert_eq!(session.files().hidden(), 2);
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/b.rs")
+        );
+
+        assert!(
+            !session.set_file_filter("src/b"),
+            "the same query changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_file_filter_without_matches_clears_the_selection_and_the_patch() {
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        assert!(session.set_file_filter_open(true));
+        for character in ['z', 'z'] {
+            assert_eq!(
+                session.file_filter_key(Key::Char(character)),
+                FindEdit::Changed
+            );
+        }
+        assert_eq!(session.files().rows().len(), 1, "only the header is left");
+        assert_eq!(session.files().hidden(), 3);
+        assert_eq!(session.file_row(), None);
+        assert!(
+            session.begin_patch().is_none(),
+            "nothing selected, no patch"
+        );
+        assert!(session.diff().target().is_none(), "the patch went with it");
+        assert!(session.diff().rows().is_empty());
+    }
+
+    #[test]
+    fn escape_closes_the_file_filter_and_restores_the_column() {
+        let mut session = detailed_commit();
+        assert!(session.set_file_filter_open(true));
+        for character in ['s', 'r', 'c', '/', 'b'] {
+            session.file_filter_key(Key::Char(character));
+        }
+        assert_eq!(session.files().rows().len(), 3);
+
+        assert_eq!(session.file_filter_key(Key::Escape), FindEdit::Escape);
+        assert!(!session.file_filter_open());
+        assert_eq!(
+            session.files().filter(),
+            "",
+            "the column lists everything again"
+        );
+        assert_eq!(session.files().rows().len(), 5);
+        assert_eq!(session.files().hidden(), 0);
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/b.rs"),
+            "a file still listed keeps the selection"
+        );
+        assert_eq!(
+            session.file_filter_input().text(),
+            "src/b",
+            "the field keeps its text for the next time"
+        );
+    }
+
+    #[test]
+    fn a_paste_in_the_file_filter_narrows_like_typed_text() {
+        let mut session = detailed_commit();
+        assert!(session.set_file_filter_open(true));
+        assert_eq!(
+            session.file_filter_key(Key::Paste("src/b".into())),
+            FindEdit::Changed
+        );
+        assert_eq!(session.files().filter(), "src/b");
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/b.rs")
+        );
+    }
+
+    #[test]
+    fn submitting_the_file_filter_steps_through_the_listed_files() {
+        let mut session = detailed_commit();
+        assert!(session.set_file_filter_open(true));
+        for character in ['s', 'r', 'c', '/'] {
+            assert_eq!(
+                session.file_filter_key(Key::Char(character)),
+                FindEdit::Changed
+            );
+        }
+        // The filter keeps both files of src/ and selects the first.
+        assert_eq!(session.files().rows().len(), 4);
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/a.rs")
+        );
+
+        assert_eq!(session.file_filter_key(Key::Unknown), FindEdit::Ignored);
+        assert_eq!(
+            session.file_filter_key(Key::Submit { backward: false }),
+            FindEdit::Changed,
+            "enter steps to the next listed file"
+        );
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/b.rs")
+        );
+        assert!(session.begin_patch().is_some(), "the patch follows");
+        assert_eq!(
+            session
+                .diff()
+                .target()
+                .map(|target| target.entry.path.as_str()),
+            Some("src/b.rs")
+        );
+        assert_eq!(
+            session.file_filter_key(Key::Submit { backward: false }),
+            FindEdit::Ignored,
+            "already at the last listed file"
+        );
+        assert_eq!(
+            session.file_filter_key(Key::Submit { backward: true }),
+            FindEdit::Changed
+        );
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            session.file_filter_key(Key::Submit { backward: true }),
+            FindEdit::Ignored,
+            "already at the first listed file"
+        );
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_file_filter_and_its_selection() {
+        let mut session = detailed_commit();
+        assert!(session.set_file_filter("src/b"));
+        assert_eq!(session.files().rows().len(), 3);
+
+        // The same commit listed again, with another file besides: the filter
+        // still narrows the column and the selection follows the file.
+        let request = session.begin_details(CommitHash("c".into()));
+        assert!(session.apply_details(
+            &request,
+            Ok(commit_details(
+                "c",
+                &["b"],
+                &[
+                    ("src/a.rs", ChangeKind::Modified),
+                    ("src/b.rs", ChangeKind::Added),
+                    ("lib.rs", ChangeKind::Deleted),
+                    ("src/c.rs", ChangeKind::Added),
+                ],
+            ))
+        ));
+        assert_eq!(session.files().filter(), "src/b");
+        assert_eq!(session.files().rows().len(), 3, "still narrowed");
+        assert_eq!(session.files().hidden(), 3);
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/b.rs")
+        );
+    }
+
+    #[test]
+    fn a_switch_to_another_repository_resets_the_file_filter() {
+        let mut session = detailed_commit();
+        assert!(session.set_file_filter_open(true));
+        assert!(session.set_file_filter("src/b"));
+        assert_eq!(session.files().hidden(), 2);
+
+        let load = session.begin_load(PathBuf::from("/elsewhere"));
+        assert!(!session.file_filter_open());
+        assert_eq!(session.files().filter(), "");
+        assert_eq!(
+            session.files().filter(),
+            "",
+            "the column's own filter lifts too"
+        );
+        assert_eq!(session.files().hidden(), 0);
+
+        let mut other = working(vec![row("x", &[])], vec![change('M', ' ', "kept.rs")]);
+        other.root = PathBuf::from("/elsewhere");
+        assert_eq!(
+            session.apply_snapshot(load.generation, Ok(other)),
+            Outcome::Applied { replaced: true }
+        );
+        session.show_pane(Pane::Changes);
+        assert_eq!(
+            session.files().hidden(),
+            0,
+            "the next repository lists everything it changed"
+        );
+        assert_eq!(session.files().rows().len(), 2, "header and the one file");
+    }
+
+    #[test]
+    fn the_file_filter_survives_folding_and_the_fold_survives_the_filter() {
+        let mut session = detailed_commit();
+        assert!(session.set_file_filter_open(true));
+        for character in ['s', 'r', 'c'] {
+            session.file_filter_key(Key::Char(character));
+        }
+        // Filtered rows: header, src/, src/a.rs, src/b.rs.
+        assert_eq!(session.files().rows().len(), 4);
+        let directory = session
+            .files()
+            .rows()
+            .iter()
+            .position(|row| matches!(row, FileRow::Directory { .. }))
+            .expect("the directory the filter kept");
+        assert!(session.files_mut().toggle(directory));
+        assert_eq!(
+            session.files().rows().len(),
+            4,
+            "a live filter keeps every directory it needs open"
+        );
+        assert_eq!(session.files().filter(), "src");
+
+        // Closing hands the folds back: src/ is folded again and the files
+        // below it go hidden.
+        assert_eq!(session.file_filter_key(Key::Escape), FindEdit::Escape);
+        assert_eq!(session.files().filter(), "");
+        assert!(
+            session.files().rows().iter().any(|row| matches!(
+                row,
+                FileRow::Directory {
+                    expanded: false,
+                    ..
+                }
+            )),
+            "the fold the filter never touched applies again"
+        );
+        assert_eq!(
+            session.files().rows().len(),
+            3,
+            "header, folded src/, lib.rs"
+        );
+        assert_eq!(session.files().hidden(), 0, "the filter itself is gone");
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("lib.rs"),
+            "the first file of the full column takes over"
+        );
     }
 
     #[test]

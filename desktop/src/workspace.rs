@@ -28,7 +28,7 @@ use crate::ref_tree::Sort;
 use crate::sidebar::render_sidebar;
 use crate::state::{DetailsPage, Pane, Session};
 use crate::tabs::{TabId, WindowId};
-use crate::text_input::{Key, key_from_keystroke};
+use crate::text_input::{Key, is_paste, key_from_keystroke};
 use crate::theme;
 
 pub struct Workspace {
@@ -40,6 +40,7 @@ pub struct Workspace {
     files_focus: FocusHandle,
     diff_focus: FocusHandle,
     find_focus: FocusHandle,
+    file_filter_focus: FocusHandle,
     /// Bounds of the history column, measured at paint time: the layout
     /// decision needs its width before the details are arranged.
     column_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -77,6 +78,7 @@ impl Workspace {
             files_focus: cx.focus_handle(),
             diff_focus: cx.focus_handle(),
             find_focus: cx.focus_handle(),
+            file_filter_focus: cx.focus_handle(),
             column_bounds: Rc::new(Cell::new(None)),
             split_bounds: Rc::new(Cell::new(None)),
             diff_bounds: Rc::new(Cell::new(None)),
@@ -115,6 +117,10 @@ impl Workspace {
 
     pub(crate) fn find_focus(&self) -> FocusHandle {
         self.find_focus.clone()
+    }
+
+    pub(crate) fn file_filter_focus(&self) -> FocusHandle {
+        self.file_filter_focus.clone()
     }
 
     /// Cell the patch column writes its bounds into at paint time.
@@ -987,6 +993,10 @@ impl Workspace {
                     cx,
                 );
             }
+            DiffAction::ToggleSyntax => {
+                let syntax = !options.syntax;
+                self.set_diff_options(DiffOptions { syntax, ..options }, cx);
+            }
             DiffAction::FindNext => self.find_jump(true, cx),
             DiffAction::FindPrev => self.find_jump(false, cx),
             DiffAction::HunkNext => self.jump_hunk(true, cx),
@@ -1020,10 +1030,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = key_from_keystroke(keystroke);
-        if matches!(key, Key::Unknown) {
+        let Some(key) = self.field_key(keystroke, cx) else {
             return;
-        }
+        };
         let edit = {
             let window = self.window;
             self.with_app(cx, |app, cx| app.find_key(window, key, cx))
@@ -1040,6 +1049,64 @@ impl Workspace {
     pub(crate) fn find_jump(&mut self, forward: bool, cx: &mut Context<Self>) {
         let window = self.window;
         self.with_app(cx, |app, cx| app.find_jump(window, forward, cx));
+    }
+
+    /// The Filter button opens the file column's filter field and focuses it,
+    /// so the keys typed reach it.
+    pub(crate) fn open_file_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        {
+            let id = self.window;
+            self.with_app(cx, |app, cx| app.set_file_filter_open(id, true, cx));
+        }
+        self.file_filter_focus.focus(window, cx);
+    }
+
+    /// A key typed while the filter field has the focus. The field consumes
+    /// every key it knows; shortcuts such as Tab pass through.
+    pub(crate) fn file_filter_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.field_key(keystroke, cx) else {
+            return;
+        };
+        let edit = {
+            let id = self.window;
+            self.with_app(cx, |app, cx| app.file_filter_key(id, key, cx))
+        };
+        cx.notify();
+        if matches!(edit, crate::state::FindEdit::Escape) {
+            self.close_file_filter(window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    /// The editing key a text field of this window receives for `keystroke`;
+    /// `None` for a key the field does not claim, so the keystroke stays free.
+    /// The paste shortcut reads the clipboard here and arrives as text.
+    fn field_key(&self, keystroke: &Keystroke, cx: &Context<Self>) -> Option<Key> {
+        if is_paste(keystroke) {
+            return cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .filter(|text| !text.is_empty())
+                .map(Key::Paste);
+        }
+        match key_from_keystroke(keystroke) {
+            Key::Unknown => None,
+            key => Some(key),
+        }
+    }
+
+    /// Closes the filter field and hands the focus back to the file column.
+    pub(crate) fn close_file_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        {
+            let id = self.window;
+            self.with_app(cx, |app, cx| app.close_file_filter(id, cx));
+        }
+        self.files_focus.focus(window, cx);
     }
 
     pub(crate) fn retry_patch(&mut self, cx: &mut Context<Self>) {

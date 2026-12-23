@@ -27,7 +27,7 @@ pub(crate) fn render_viewer(
         .h_full()
         .flex()
         .flex_row()
-        .child(render_file_column(view, session, cx))
+        .child(render_file_column(view, session, window, cx))
         .child(patch_column(view, session, window, cx))
 }
 

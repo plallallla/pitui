@@ -1,6 +1,7 @@
 //! Cold gray and white light palette with blue selection, plus the shared
 //! metrics that keep panes aligned.
 
+use crate::syntax::Scope;
 use gpui::{
     App, ClickEvent, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, Window, div,
     prelude::*, px, rgb,
@@ -86,6 +87,23 @@ pub fn success() -> Hsla {
 
 pub fn notice_soft() -> Hsla {
     rgb(0xeaf1fb).into()
+}
+
+/// Color of one syntax scope of the diff viewer's tokenizer, tuned to read on
+/// the surface the rows draw on: a muted grey-green for comments, violet
+/// keywords, green strings, amber numbers, yellow types, blue functions and
+/// coral constants; punctuation keeps the text color.
+pub fn syntax(scope: Scope) -> Hsla {
+    match scope {
+        Scope::Comment => rgb(0x5e7166).into(),
+        Scope::Keyword => rgb(0x8250df).into(),
+        Scope::String => rgb(0x2e7d4f).into(),
+        Scope::Number => rgb(0xa8621a).into(),
+        Scope::Type => rgb(0x8a7d20).into(),
+        Scope::Function => rgb(0x2f6ac0).into(),
+        Scope::Constant => rgb(0xbf4d34).into(),
+        Scope::Punctuation => text(),
+    }
 }
 
 /// One color per graph track, cycled by track id so a line keeps its color

@@ -232,7 +232,9 @@ impl FileTree {
         self.refresh()
     }
 
-    #[allow(dead_code)] // the name filter arrives with its field (2A)
+    /// The query in force. The filter field keeps its text after it closes,
+    /// so only tests read the tree's copy back.
+    #[cfg(test)]
     pub fn filter(&self) -> &str {
         &self.filter
     }
@@ -240,7 +242,6 @@ impl FileTree {
     /// Narrows the column to the paths containing `query`, ignoring case, and
     /// to the renames whose old path contains it. An empty query shows every
     /// file again and hands the user their folds back.
-    #[allow(dead_code)] // the name filter arrives with its field (2A)
     pub fn set_filter(&mut self, query: &str) -> bool {
         if self.filter == query {
             return false;
@@ -610,10 +611,10 @@ mod tests {
 
     #[test]
     fn a_new_column_is_a_tree_sorted_by_path_without_a_filter() {
-        let tree = FileTree::new();
+        let mut tree = FileTree::new();
         assert_eq!(tree.view(), FileView::Tree);
         assert_eq!(tree.sort(), FileSort::Path);
-        assert_eq!(tree.filter(), "");
+        assert!(!tree.set_filter(""), "the empty filter is the default");
         assert!(tree.rows().is_empty());
         assert!(tree.is_empty());
         assert_eq!(tree.hidden(), 0);

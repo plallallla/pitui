@@ -10,7 +10,7 @@ use gpui::{
     AppContext as _, ClipboardItem, Context, PathPromptOptions, ScrollStrategy,
     UniformListScrollHandle, WindowId as NativeWindowId,
 };
-use pitui_core::CommitHash;
+use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
 use pitui_git::desktop::{DiffEnd, HistoryPage, Snapshot, discovery::Repository};
 
@@ -951,22 +951,34 @@ impl AppState {
         cx.notify();
     }
 
-    /// Escape closes the find field first, then clears the comparison, then a
-    /// held preview, then the notice, so one key steps back through whatever
-    /// is on top.
+    /// Escape closes the file filter first, then the find field, then clears
+    /// the comparison, then a held preview, then the notice, so one key steps
+    /// back through whatever is on top.
     pub(crate) fn escape(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
             return;
         };
+        let selected = self.selected_file_of(tab);
         let Some(session) = self.session_mut(tab) else {
             return;
         };
-        if session.set_find_open(false) || session.clear_compare() || session.set_previewing(false)
+        let mut moved = false;
+        if session.set_file_filter_open(false)
+            || session.set_find_open(false)
+            || session.clear_compare()
+            || session.set_previewing(false)
         {
+            moved = session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.clone())
+                != selected;
             cx.notify();
         } else if session.notice().is_some() {
             session.set_notice(None);
             cx.notify();
+        }
+        if moved {
+            self.sync_patch(tab, cx);
         }
     }
 
@@ -1329,6 +1341,64 @@ impl AppState {
         };
         self.diff_scrolls(tab).scroll_to_row(row);
         cx.notify();
+    }
+
+    /// Opens or closes the file column's filter field; closing lifts the
+    /// filter, so the selection and the patch follow what is listed again.
+    pub(crate) fn set_file_filter_open(
+        &mut self,
+        window: WindowId,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_file_filter_open(open));
+        if changed {
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Closes the file column's filter field, lifting the filter with it.
+    pub(crate) fn close_file_filter(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.set_file_filter_open(window, false, cx);
+    }
+
+    /// A key typed into the file column's filter field; new text narrows the
+    /// column, Enter steps through the files it still lists, and the patch
+    /// follows the selection.
+    pub(crate) fn file_filter_key(
+        &mut self,
+        window: WindowId,
+        key: Key,
+        cx: &mut Context<Self>,
+    ) -> FindEdit {
+        let Some(tab) = self.active_tab(window) else {
+            return FindEdit::Ignored;
+        };
+        let edit = self
+            .session_mut(tab)
+            .map(|session| session.file_filter_key(key))
+            .unwrap_or(FindEdit::Ignored);
+        if edit != FindEdit::Ignored {
+            self.sync_patch(tab, cx);
+        }
+        cx.notify();
+        edit
+    }
+
+    /// The selected file's path, so a lifted filter can be told apart from a
+    /// selection that silently moved to another row of the rebuilt column.
+    fn selected_file_of(&self, tab: TabId) -> Option<GitPath> {
+        self.windows.tab(tab).and_then(|tab| {
+            tab.session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.clone())
+        })
     }
 
     /// Asks for the patch again after Git refused it.
