@@ -1,18 +1,13 @@
 //! Integration tests for the read-only Git boundary of the GPUI client: the
 //! snapshot, refs, paged history, commit details and repository identity.
 
-use std::{
-    ffi::OsStr,
-    fs,
-    io::Write,
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::{env, ffi::OsStr, fs, io::Write, path::PathBuf, process::Command, process::Stdio};
 
 use pitui_core::{BranchKind, CommitHash, EdgeKind, GitPath, GraphRow, WorkingTreeChange, layout};
 use pitui_git::desktop::{
-    Details, HistoryRow, MAX_TIPS, Snapshot, details, discovery::Head, discovery::ObjectFormat,
-    discovery::discover, history, refs, scoped_snapshot, snapshot, status, tips,
+    ChangeKind, Details, DiffEnd, FileChange, HistoryRow, MAX_TIPS, Snapshot, compare, details,
+    discovery::Head, discovery::ObjectFormat, discovery::discover, history, refs, scoped_snapshot,
+    snapshot, status, tips,
 };
 use tempfile::TempDir;
 
@@ -29,6 +24,10 @@ const INHERITED_REPO_ENV: [&str; 6] = [
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
 ];
+
+/// Marks the child process a test with an isolated configuration runs in, so
+/// it does not start another one.
+const ISOLATED_CONFIG: &str = "PITUI_TEST_ISOLATED_CONFIG";
 
 /// A throwaway repository in `<temp>/repo`, with an empty Git config of its own
 /// so nothing from the host (signing, hooks, line endings) leaks into the tests.
@@ -68,6 +67,12 @@ impl Repo {
     }
 
     fn run(&self, args: &[&str], input: Option<&str>) -> String {
+        self.run_as(AUTHOR, EMAIL, args, input)
+    }
+
+    /// Runs Git with `name` and `email` as the author and the committer
+    /// instead of [`AUTHOR`] and [`EMAIL`].
+    fn run_as(&self, name: &str, email: &str, args: &[&str], input: Option<&str>) -> String {
         let mut command = Command::new("git");
         command
             .args(["-c", "commit.gpgsign=false"])
@@ -76,10 +81,10 @@ impl Repo {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", &self.config)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_AUTHOR_NAME", AUTHOR)
-            .env("GIT_AUTHOR_EMAIL", EMAIL)
-            .env("GIT_COMMITTER_NAME", AUTHOR)
-            .env("GIT_COMMITTER_EMAIL", EMAIL);
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_COMMITTER_NAME", name)
+            .env("GIT_COMMITTER_EMAIL", email);
         for name in INHERITED_REPO_ENV {
             command.env_remove(name);
         }
@@ -121,6 +126,18 @@ impl Repo {
     fn commit(&self, message: &str) -> CommitHash {
         self.git(&["add", "--all", "."]);
         self.git(&["commit", "-m", message]);
+        self.head()
+    }
+
+    /// Commits the working tree as `name` and `email`, so a test can ask what
+    /// Git reports about an identity that is not the one every other commit of
+    /// the throwaway repositories carries. `commit_args` are the arguments
+    /// after `git commit`, for example `-m` pairs.
+    fn commit_as(&self, name: &str, email: &str, commit_args: &[&str]) -> CommitHash {
+        self.git(&["add", "--all", "."]);
+        let mut args = vec!["commit"];
+        args.extend_from_slice(commit_args);
+        self.run_as(name, email, &args, None);
         self.head()
     }
 
@@ -168,6 +185,66 @@ fn row<'a>(snapshot: &'a Snapshot, oid: &CommitHash) -> &'a HistoryRow {
 
 fn oids(rows: &[HistoryRow]) -> Vec<CommitHash> {
     rows.iter().map(|row| row.oid.clone()).collect()
+}
+
+/// A file that differs in one way, reported with its path alone.
+fn changed(kind: ChangeKind, path: &str) -> FileChange {
+    FileChange {
+        kind,
+        path: GitPath::from(path),
+        old_path: None,
+    }
+}
+
+fn added(path: &str) -> FileChange {
+    changed(ChangeKind::Added, path)
+}
+
+fn deleted(path: &str) -> FileChange {
+    changed(ChangeKind::Deleted, path)
+}
+
+fn modified(path: &str) -> FileChange {
+    changed(ChangeKind::Modified, path)
+}
+
+/// A rename, which Git reports as one entry with both paths.
+fn renamed(old_path: &str, path: &str) -> FileChange {
+    FileChange {
+        kind: ChangeKind::Renamed,
+        path: GitPath::from(path),
+        old_path: Some(GitPath::from(old_path)),
+    }
+}
+
+/// The paths of `files` in the order Git listed them.
+fn paths(files: &[FileChange]) -> Vec<&str> {
+    files.iter().map(|file| file.path.as_str()).collect()
+}
+
+/// Runs the test called `name` again in a child process of this test binary,
+/// with a Git configuration of its own, and runs `body` there.
+///
+/// [`snapshot`] and [`refs`] read `user.email` from whatever configuration Git
+/// finds, the configuration of whoever runs the tests included, and a Git
+/// child inherits this process's environment: only a child process of our own
+/// keeps an identity the host happens to have out of an assertion.
+fn with_isolated_config(name: &'static str, body: impl FnOnce()) {
+    if env::var_os(ISOLATED_CONFIG).is_some() {
+        body();
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let global = config.path().join("gitconfig");
+    fs::write(&global, "").unwrap();
+    let status = Command::new(env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(ISOLATED_CONFIG, "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .status()
+        .expect("this test binary to run again");
+    assert!(status.success(), "the isolated run of {name} failed");
 }
 
 /// Two commits on `main` and one more on a `feature` branch that is merged
@@ -313,38 +390,113 @@ fn snapshot_keeps_a_subject_containing_the_record_separator_byte() {
 }
 
 #[test]
-fn snapshot_exposes_merge_parents_and_details_follow_the_first_parent() {
+fn history_rows_carry_committer_body_and_mailmap_names() {
     let repository = Repo::worktree();
-    repository.write("base.txt", "base\n");
-    let base = repository.commit("base");
-    repository.git(&["checkout", "-b", "feature"]);
-    repository.write("feature.txt", "feature\n");
-    repository.commit("feature");
-    repository.git(&["checkout", "main"]);
-    repository.write("main.txt", "main\n");
-    repository.commit("main");
-    repository.git(&["merge", "--no-ff", "feature", "-m", "merge feature"]);
-    let merge = repository.head();
+    // `.mailmap` folds the second identity of this test into the one every
+    // other commit of these repositories carries.
+    repository.write(
+        ".mailmap",
+        &format!("{AUTHOR} <{EMAIL}> <other@example.invalid>\n"),
+    );
+    repository.write("plain.txt", "plain\n");
+    let plain = repository.commit("plain subject");
+    repository.write("mapped.txt", "mapped\n");
+    let mapped = repository.commit_as(
+        "Other Name",
+        "other@example.invalid",
+        &["-m", "mapped subject", "-m", "mapped body"],
+    );
+
+    let snapshot = snapshot(&repository.path, false, 10).unwrap();
+
+    let mapped_row = row(&snapshot, &mapped);
+    assert_eq!(mapped_row.author, AUTHOR);
+    assert_eq!(mapped_row.author_email, EMAIL);
+    assert_eq!(mapped_row.committer, AUTHOR);
+    assert_eq!(mapped_row.committer_email, EMAIL);
+    assert_eq!(mapped_row.committer_date, mapped_row.date);
+    assert_eq!(mapped_row.subject, "mapped subject");
+    assert_eq!(mapped_row.body, "mapped body");
+    assert!(mapped_row.has_body());
+
+    // A commit without a body reports an empty one rather than its subject.
+    let plain_row = row(&snapshot, &plain);
+    assert_eq!(plain_row.body, "");
+    assert!(!plain_row.has_body());
+}
+
+#[test]
+fn snapshot_reports_user_email_when_configured_and_none_when_not() {
+    with_isolated_config(
+        "snapshot_reports_user_email_when_configured_and_none_when_not",
+        || {
+            let repository = Repo::worktree();
+            repository.write("tracked.txt", "one\n");
+            repository.commit("initial");
+
+            // No configuration names an identity, so there is none to report.
+            let fresh = snapshot(&repository.path, false, 10).unwrap();
+            assert_eq!(fresh.user_email, None);
+            assert_eq!(refs(&repository.path).unwrap().user_email, None);
+
+            repository.git(&["config", "user.email", "me@example.invalid"]);
+
+            let configured = snapshot(&repository.path, false, 10).unwrap();
+            assert_eq!(
+                configured.user_email,
+                Some("me@example.invalid".to_string())
+            );
+            assert_eq!(
+                refs(&repository.path).unwrap().user_email,
+                Some("me@example.invalid".to_string())
+            );
+        },
+    );
+}
+
+#[test]
+fn snapshot_exposes_merge_parents_and_details_follow_the_first_parent() {
+    let (repository, base, feature, main, merge) = merged_worktree();
 
     let snapshot = snapshot(&repository.path, false, 50).unwrap();
 
     assert_eq!(snapshot.history.len(), 4);
     let merge_row = row(&snapshot, &merge);
-    assert_eq!(merge_row.parents.len(), 2);
+    assert_eq!(merge_row.parents, vec![main.clone(), feature.clone()]);
     assert_eq!(merge_row.subject, "merge feature");
     assert_eq!(snapshot.branches.len(), 2);
     assert_eq!(
-        details(&snapshot.root, &merge).unwrap(),
+        details(&snapshot.root, &merge, 0).unwrap(),
         Details {
+            oid: merge.clone(),
             message: "merge feature".into(),
-            paths: vec![GitPath::from("feature.txt")],
+            author: AUTHOR.into(),
+            author_email: EMAIL.into(),
+            author_date: merge_row.date.clone(),
+            committer: AUTHOR.into(),
+            committer_email: EMAIL.into(),
+            committer_date: merge_row.committer_date.clone(),
+            parents: vec![main.clone(), feature.clone()],
+            files: vec![added("feature.txt")],
+            parent: 0,
         }
     );
+    // A root commit reports no parent, and its files are the whole tree.
+    let base_row = row(&snapshot, &base);
     assert_eq!(
-        details(&snapshot.root, &base).unwrap(),
+        details(&snapshot.root, &base, 0).unwrap(),
         Details {
+            oid: base.clone(),
             message: "base".into(),
-            paths: vec![GitPath::from("base.txt")],
+            author: AUTHOR.into(),
+            author_email: EMAIL.into(),
+            author_date: base_row.date.clone(),
+            committer: AUTHOR.into(),
+            committer_email: EMAIL.into(),
+            committer_date: base_row.committer_date.clone(),
+            parents: Vec::new(),
+            files: vec![added("base.txt")],
+            parent: 0,
         }
     );
 }
@@ -810,10 +962,10 @@ fn details_returns_the_whole_commit_message() {
     let tip = repository.head();
     let snapshot = snapshot(&repository.path, false, 10).unwrap();
 
-    let detail = details(&snapshot.root, &tip).unwrap();
+    let detail = details(&snapshot.root, &tip, 0).unwrap();
 
     assert_eq!(detail.message, "subject\n\nbody line");
-    assert!(detail.paths.is_empty());
+    assert!(detail.files.is_empty());
 }
 
 #[test]
@@ -828,9 +980,268 @@ fn details_keeps_trailing_whitespace_of_the_message() {
     ]);
     let tip = repository.head();
 
-    let detail = details(&repository.path, &tip).unwrap();
+    let detail = details(&repository.path, &tip, 0).unwrap();
 
     assert_eq!(detail.message, "subject\n\nbody line  ");
+}
+
+#[test]
+fn details_switches_the_file_list_to_the_second_parent_of_a_merge() {
+    let (repository, _base, feature, main, merge) = merged_worktree();
+
+    let first_parent = details(&repository.path, &merge, 0).unwrap();
+    assert_eq!(first_parent.parents, vec![main.clone(), feature.clone()]);
+    assert_eq!(first_parent.parent, 0);
+    assert_eq!(first_parent.files, [added("feature.txt")]);
+
+    // Read against the branch the merge closed, the same commit lists what
+    // main had and that branch did not.
+    let second_parent = details(&repository.path, &merge, 1).unwrap();
+    assert_eq!(second_parent.parent, 1);
+    assert_eq!(second_parent.files, [added("main.txt")]);
+
+    // A parent past the last one means the last parent there is.
+    let clamped = details(&repository.path, &merge, 9).unwrap();
+    assert_eq!(clamped.parent, 1);
+    assert_eq!(clamped.message, "merge feature");
+    assert_eq!(clamped.files, second_parent.files);
+}
+
+#[test]
+fn details_reports_renames_and_root_files() {
+    let repository = Repo::worktree();
+    repository.write("gone.txt", "gone\n");
+    repository.write("kept.txt", "kept\n");
+    repository.write("moved.txt", "moved\n");
+    let root = repository.commit("root");
+
+    // A root commit is compared with an empty tree, so it added everything.
+    let root_detail = details(&repository.path, &root, 0).unwrap();
+    assert_eq!(root_detail.parent, 0);
+    assert!(root_detail.parents.is_empty());
+    assert_eq!(
+        root_detail.files,
+        [added("gone.txt"), added("kept.txt"), added("moved.txt"),]
+    );
+
+    repository.git(&["mv", "moved.txt", "renamed.txt"]);
+    repository.write("kept.txt", "kept\nchanged\n");
+    fs::remove_file(repository.path.join("gone.txt")).unwrap();
+    let change = repository.commit("rename, modify and delete");
+
+    let detail = details(&repository.path, &change, 0).unwrap();
+    assert_eq!(detail.parents, vec![root.clone()]);
+    assert_eq!(
+        detail.files,
+        [
+            deleted("gone.txt"),
+            modified("kept.txt"),
+            renamed("moved.txt", "renamed.txt"),
+        ]
+    );
+    let letters: Vec<char> = detail.files.iter().map(|file| file.kind.letter()).collect();
+    assert_eq!(letters, ['D', 'M', 'R']);
+}
+
+#[test]
+fn details_need_no_ref_to_point_at_the_commit() {
+    let repository = Repo::worktree();
+    repository.write("tracked.txt", "one\n");
+    let undecorated = repository.commit("first");
+    repository.git(&["checkout", "--detach", "HEAD"]);
+    repository.write("tracked.txt", "two\n");
+    let tip = repository.commit("second");
+    // The branch was the only ref that named the first commit.
+    repository.git(&["branch", "-d", "main"]);
+
+    let snapshot = snapshot(&repository.path, false, 10).unwrap();
+    assert!(row(&snapshot, &undecorated).decorations.is_empty());
+    assert!(row(&snapshot, &tip).decorations.contains("HEAD"));
+
+    let detail = details(&snapshot.root, &undecorated, 0).unwrap();
+    assert_eq!(detail.message, "first");
+    assert!(detail.parents.is_empty());
+    assert_eq!(detail.files, [added("tracked.txt")]);
+}
+
+#[test]
+fn compare_lists_files_between_two_commits_in_either_direction() {
+    let repository = Repo::worktree();
+    repository.write("kept.txt", "one\n");
+    repository.write("removed.txt", "gone\n");
+    let first = repository.commit("first");
+    repository.write("between.txt", "between\n");
+    repository.commit("second");
+    repository.write("kept.txt", "one\ntwo\n");
+    fs::remove_file(repository.path.join("removed.txt")).unwrap();
+    repository.write("third.txt", "third\n");
+    let third = repository.commit("third");
+
+    // The commit in between is not part of the comparison.
+    let forward = compare(
+        &repository.path,
+        &DiffEnd::Commit(first.clone()),
+        &DiffEnd::Commit(third.clone()),
+    )
+    .unwrap();
+    assert_eq!(forward.base, DiffEnd::Commit(first.clone()));
+    assert_eq!(forward.target, DiffEnd::Commit(third.clone()));
+    assert_eq!(
+        forward.files,
+        [
+            added("between.txt"),
+            modified("kept.txt"),
+            deleted("removed.txt"),
+            added("third.txt"),
+        ]
+    );
+
+    let backward = compare(
+        &repository.path,
+        &DiffEnd::Commit(third.clone()),
+        &DiffEnd::Commit(first.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        backward.files,
+        [
+            deleted("between.txt"),
+            modified("kept.txt"),
+            added("removed.txt"),
+            deleted("third.txt"),
+        ]
+    );
+    assert_eq!(paths(&backward.files), paths(&forward.files));
+}
+
+#[test]
+fn compare_matches_an_empty_tree_against_a_root_commit() {
+    let repository = Repo::worktree();
+    repository.write("nested/one.txt", "one\n");
+    repository.write("two.txt", "two\n");
+    let root = repository.commit("root");
+
+    let comparison = compare(
+        &repository.path,
+        &DiffEnd::EmptyTree,
+        &DiffEnd::Commit(root.clone()),
+    )
+    .unwrap();
+
+    assert_eq!(comparison.base, DiffEnd::EmptyTree);
+    assert_eq!(
+        comparison.files,
+        [added("nested/one.txt"), added("two.txt")]
+    );
+    assert_eq!(
+        comparison.files,
+        details(&repository.path, &root, 0).unwrap().files
+    );
+}
+
+#[test]
+fn compare_reads_the_index_and_the_worktree() {
+    let repository = Repo::worktree();
+    repository.write("staged.txt", "one\n");
+    repository.write("unstaged.txt", "one\n");
+    let head = repository.commit("root");
+
+    repository.write("staged.txt", "one\ntwo\n");
+    repository.git(&["add", "staged.txt"]);
+    repository.write("unstaged.txt", "one\ntwo\n");
+    // A file neither the index nor a commit holds is part of no diff at all;
+    // only the working-tree changes of a snapshot list it.
+    repository.write("untracked.txt", "new\n");
+
+    let staged = compare(
+        &repository.path,
+        &DiffEnd::Commit(head.clone()),
+        &DiffEnd::Index,
+    )
+    .unwrap();
+    assert_eq!(staged.files, [modified("staged.txt")]);
+
+    let on_disk = compare(
+        &repository.path,
+        &DiffEnd::Commit(head.clone()),
+        &DiffEnd::Worktree,
+    )
+    .unwrap();
+    assert_eq!(
+        on_disk.files,
+        [modified("staged.txt"), modified("unstaged.txt")]
+    );
+    assert!(!paths(&on_disk.files).contains(&"untracked.txt"));
+
+    let unstaged = compare(&repository.path, &DiffEnd::Index, &DiffEnd::Worktree).unwrap();
+    assert_eq!(unstaged.files, [modified("unstaged.txt")]);
+}
+
+#[test]
+fn compare_reads_a_stash_entry() {
+    let repository = Repo::worktree();
+    repository.write("tracked.txt", "one\n");
+    let head = repository.commit("root");
+    repository.write("tracked.txt", "one\ntwo\n");
+    repository.git(&["stash", "push", "-m", "work in progress"]);
+    let stash = CommitHash(repository.git(&["rev-parse", "refs/stash"]));
+    assert_eq!(refs(&repository.path).unwrap().stash, Some(stash.clone()));
+
+    let stashed = compare(
+        &repository.path,
+        &DiffEnd::Commit(head.clone()),
+        &DiffEnd::Stash(0),
+    )
+    .unwrap();
+    assert_eq!(stashed.target, DiffEnd::Stash(0));
+    assert_eq!(stashed.files, [modified("tracked.txt")]);
+
+    // An entry the stash list does not have is Git's to report, so the failure
+    // names the revision that was actually run.
+    let missing = compare(
+        &repository.path,
+        &DiffEnd::Commit(head.clone()),
+        &DiffEnd::Stash(3),
+    )
+    .unwrap_err();
+    assert!(missing.command.starts_with("git diff --name-status"));
+    assert!(missing.command.contains("refs/stash@{3}"));
+    assert!(missing.stderr.contains("refs/stash"));
+    assert!(!missing.abort_attempted);
+}
+
+#[test]
+fn compare_refuses_a_worktree_base_and_index_against_index() {
+    let repository = Repo::worktree();
+    repository.write("tracked.txt", "one\n");
+    let head = repository.commit("root");
+
+    let worktree_base = compare(
+        &repository.path,
+        &DiffEnd::Worktree,
+        &DiffEnd::Commit(head.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        worktree_base.command,
+        "git diff --name-status <base> <target>"
+    );
+    assert!(worktree_base.stderr.contains("Worktree"));
+    assert!(worktree_base.stderr.contains("cannot be the left end"));
+
+    let index_against_index =
+        compare(&repository.path, &DiffEnd::Index, &DiffEnd::Index).unwrap_err();
+    assert_eq!(
+        index_against_index.command,
+        "git diff --name-status <base> <target>"
+    );
+    assert!(index_against_index.stderr.contains("Index"));
+    assert!(
+        index_against_index
+            .stderr
+            .contains("cannot be the left end")
+    );
+    assert!(!index_against_index.abort_attempted);
 }
 
 #[test]
@@ -848,13 +1259,13 @@ fn details_rejects_object_ids_that_are_not_full_hex() {
         "z23456789012345678901234567890123456789",
     ] {
         assert!(
-            details(&snapshot.root, &CommitHash(invalid.into())).is_err(),
+            details(&snapshot.root, &CommitHash(invalid.into()), 0).is_err(),
             "unexpectedly accepted {invalid:?}"
         );
     }
 
     let missing = CommitHash("0123456789abcdef0123456789abcdef01234567".into());
-    assert!(details(&snapshot.root, &missing).is_err());
+    assert!(details(&snapshot.root, &missing, 0).is_err());
 }
 
 #[test]

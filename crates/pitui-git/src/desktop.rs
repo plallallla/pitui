@@ -51,10 +51,18 @@ const BRANCH_FORMAT: &str = "--format=%(refname)%00%(refname:short)%00%(objectna
 /// the tag is annotated. A lightweight tag repeats its own id.
 const TAG_FORMAT: &str = "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(objectname:short)%00%(if)%(*objectname)%(then)%(*objectname)%00%(*objectname:short)%00%(*committerdate:iso8601-strict)%00%(*subject)%00annotated%(else)%(objectname)%00%(objectname:short)%00%(committerdate:iso8601-strict)%00%(subject)%00lightweight%(end)";
 
-const HISTORY_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%D";
+/// `%aN`/`%cN` merge `.mailmap` aliases, so one person keeps one name; `%b` is
+/// the message below the subject, which a commit without a body leaves empty.
+const HISTORY_FORMAT: &str =
+    "--format=%H%x00%P%x00%aN%x00%aE%x00%aI%x00%cN%x00%cE%x00%cI%x00%s%x00%b%x00%D";
 
 /// Fields per history record in [`HISTORY_FORMAT`], each one NUL-terminated.
-const HISTORY_FIELDS: usize = 6;
+const HISTORY_FIELDS: usize = 11;
+
+/// Details record: the identity fields above, then the whole message `%B`.
+const DETAILS_FORMAT: &str =
+    "--format=format:%H%x00%P%x00%aN%x00%aE%x00%aI%x00%cN%x00%cE%x00%cI%x00%B";
+const DETAILS_FIELDS: usize = 9;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Snapshot {
@@ -75,6 +83,9 @@ pub struct Snapshot {
     pub changes: Vec<WorkingTreeChange>,
     /// History was truncated to the requested `limit`.
     pub has_more: bool,
+    /// `user.email` of the repository's configuration, when set; commits by
+    /// that author are the user's own.
+    pub user_email: Option<String>,
 }
 
 /// The refs of a worktree as the sidebar lists them, plus the `HEAD` and stash
@@ -89,6 +100,8 @@ pub struct Refs {
     pub tags: Vec<Tag>,
     /// The stash tip, when at least one entry exists.
     pub stash: Option<CommitHash>,
+    /// `user.email` of the repository's configuration, when set.
+    pub user_email: Option<String>,
 }
 
 /// One page of a history chain.
@@ -105,21 +118,102 @@ pub struct HistoryRow {
     pub oid: CommitHash,
     /// Empty for a root commit, in Git's parent order.
     pub parents: Vec<CommitHash>,
+    /// Author name with `.mailmap` aliases merged.
     pub author: String,
+    pub author_email: String,
     /// Author date in strict ISO 8601.
     pub date: String,
+    /// Committer name with `.mailmap` aliases merged.
+    pub committer: String,
+    pub committer_email: String,
+    /// Committer date in strict ISO 8601.
+    pub committer_date: String,
     pub subject: String,
+    /// The message below the subject; empty when the commit has none.
+    pub body: String,
     /// Ref names pointing at the commit, empty when undecorated.
     pub decorations: String,
 }
 
+impl HistoryRow {
+    /// Whether the message says anything beyond its subject.
+    pub fn has_body(&self) -> bool {
+        !self.body.trim().is_empty()
+    }
+}
+
+/// How one file differs between the two ends of a comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Copied,
+    Deleted,
+    Modified,
+    Renamed,
+    /// Type change, for example a file that became a symlink.
+    TypeChanged,
+    /// Both sides of a merge left the path conflicted.
+    Unmerged,
+    /// A status letter this client does not know; shown rather than dropped.
+    Unknown,
+}
+
+impl ChangeKind {
+    pub fn letter(self) -> char {
+        match self {
+            Self::Added => 'A',
+            Self::Copied => 'C',
+            Self::Deleted => 'D',
+            Self::Modified => 'M',
+            Self::Renamed => 'R',
+            Self::TypeChanged => 'T',
+            Self::Unmerged => 'U',
+            Self::Unknown => '?',
+        }
+    }
+
+    fn parse(letter: u8) -> Self {
+        match letter {
+            b'A' => Self::Added,
+            b'C' => Self::Copied,
+            b'D' => Self::Deleted,
+            b'M' => Self::Modified,
+            b'R' => Self::Renamed,
+            b'T' => Self::TypeChanged,
+            b'U' => Self::Unmerged,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileChange {
+    pub kind: ChangeKind,
+    pub path: GitPath,
+    /// The path a rename or copy started from.
+    pub old_path: Option<GitPath>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Details {
+    pub oid: CommitHash,
     /// Whole commit message, subject plus body.
     pub message: String,
-    /// Paths changed against the first parent, or against an empty tree for a
-    /// root commit.
-    pub paths: Vec<GitPath>,
+    /// Author name and email with `.mailmap` aliases merged.
+    pub author: String,
+    pub author_email: String,
+    /// Author date in strict ISO 8601.
+    pub author_date: String,
+    pub committer: String,
+    pub committer_email: String,
+    pub committer_date: String,
+    /// Every parent in Git's order; empty for a root commit.
+    pub parents: Vec<CommitHash>,
+    /// Files changed against parent `parent`, or against an empty tree for a
+    /// root commit; renames detected.
+    pub files: Vec<FileChange>,
+    /// The parent `files` were diffed against; `0` for a root commit.
+    pub parent: usize,
 }
 
 /// Collects the complete read-only state of the worktree that contains `cwd`,
@@ -183,6 +277,7 @@ fn assemble(
         tips: tips.to_vec(),
         changes,
         has_more: page.has_more,
+        user_email: refs.user_email,
     }
 }
 
@@ -200,6 +295,8 @@ pub fn refs(root: &Path) -> Result<Refs, GitFailure> {
     let stash = optional(root, ["rev-parse", "--verify", "--quiet", "refs/stash"])?
         .map(|oid| full_oid("git rev-parse --verify --quiet refs/stash", &oid))
         .transpose()?;
+    let user_email =
+        optional(root, ["config", "--get", "user.email"])?.filter(|email| !email.is_empty());
 
     Ok(Refs {
         branch,
@@ -207,6 +304,7 @@ pub fn refs(root: &Path) -> Result<Refs, GitFailure> {
         branches: parser::parse_branches(&branches.stdout),
         tags: parse_tags(&tags.stdout),
         stash,
+        user_email,
     })
 }
 
@@ -374,9 +472,12 @@ fn parse_tags(bytes: &[u8]) -> Vec<Tag> {
         .collect()
 }
 
-/// Loads the message and changed paths of a single commit inside `root`.
-pub fn details(root: &Path, oid: &CommitHash) -> Result<Details, GitFailure> {
-    let oid = full_oid("git show --no-patch --format=format:%B <commit>", &oid.0)?;
+/// Loads the message, the people and dates, every parent and the files a
+/// single commit inside `root` changed against parent `parent` (numbered from
+/// `0`), or against an empty tree for a root commit.
+pub fn details(root: &Path, oid: &CommitHash, parent: usize) -> Result<Details, GitFailure> {
+    let shown = "git show --no-patch --format=format:<details> <commit>";
+    let oid = full_oid(shown, &oid.0)?;
     // The `^{commit}` suffix keeps a blob or tree object id from being read as
     // file contents instead of a commit.
     let commit = OsString::from(format!("{}^{{commit}}", oid.0));
@@ -385,9 +486,9 @@ pub fn details(root: &Path, oid: &CommitHash) -> Result<Details, GitFailure> {
         [
             OsString::from("show"),
             OsString::from("--no-patch"),
-            // Unlike the bare `--format=%B`, the `format:` spelling makes Git
-            // append no record terminator, so stdout is exactly `%B`.
-            OsString::from("--format=format:%B"),
+            // Unlike the bare `--format=`, the `format:` spelling makes Git
+            // append no record terminator, so stdout is exactly the record.
+            OsString::from(DETAILS_FORMAT),
             // Notes would otherwise be appended to the message we report.
             OsString::from("--no-notes"),
             OsString::from("--no-show-signature"),
@@ -395,30 +496,186 @@ pub fn details(root: &Path, oid: &CommitHash) -> Result<Details, GitFailure> {
             commit.clone(),
         ],
     )?;
-    let path_output = run(
-        root,
-        [
-            OsString::from("diff-tree"),
-            OsString::from("--root"),
-            OsString::from("--diff-merges=first-parent"),
-            OsString::from("--no-commit-id"),
-            OsString::from("--name-only"),
-            OsString::from("-r"),
-            OsString::from("--no-ext-diff"),
-            OsString::from("--no-textconv"),
-            OsString::from("--no-color"),
-            OsString::from("-z"),
-            commit,
-        ],
-    )?;
+    let record = &message_output.stdout;
+    let split: Vec<&[u8]> = record.splitn(DETAILS_FIELDS, |byte| *byte == 0).collect();
+    let Some(fields) = split.first_chunk::<DETAILS_FIELDS>() else {
+        return Err(GitFailure::new(
+            shown,
+            "Git details output held fewer fields than expected",
+        ));
+    };
+    let mut parents = Vec::new();
+    for parent in fields[1]
+        .split(|byte| *byte == b' ')
+        .filter(|parent| !parent.is_empty())
+    {
+        parents.push(full_oid(shown, &lossy(parent))?);
+    }
+    // A parent number past the last one means the last parent there is.
+    let parent = if parents.is_empty() {
+        0
+    } else {
+        parent.min(parents.len() - 1)
+    };
+    let mut diff_args = vec![
+        OsString::from("diff-tree"),
+        OsString::from("--no-commit-id"),
+        OsString::from("--name-status"),
+        OsString::from("-r"),
+        // Renames show as one entry with both paths instead of a paired
+        // deletion and addition.
+        OsString::from("-M"),
+        OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
+        OsString::from("--no-color"),
+        OsString::from("-z"),
+    ];
+    match parents.get(parent) {
+        Some(base) => {
+            diff_args.push(OsString::from(base.0.clone()));
+            diff_args.push(commit);
+        }
+        // A root commit is compared with an empty tree.
+        None => {
+            diff_args.insert(1, OsString::from("--root"));
+            diff_args.push(commit);
+        }
+    }
+    let files_output = run_git(root, diff_args, &[0], &[])?;
 
     Ok(Details {
+        oid: full_oid(shown, &lossy(fields[0]))?,
         // Git adds no record terminator here, so this only drops the newline
         // that ends the commit object's message; whitespace the author left at
         // the end of the message is part of it.
-        message: line(&message_output.stdout),
-        paths: changed_paths(&path_output.stdout),
+        message: line(fields[8]),
+        author: lossy(fields[2]),
+        author_email: lossy(fields[3]),
+        author_date: lossy(fields[4]),
+        committer: lossy(fields[5]),
+        committer_email: lossy(fields[6]),
+        committer_date: lossy(fields[7]),
+        parents,
+        files: parse_file_changes(&files_output.stdout),
+        parent,
     })
+}
+
+/// One end of a comparison. `Index` is the staged state and `Worktree` the
+/// files on disk; `EmptyTree` is what a root commit is compared against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffEnd {
+    EmptyTree,
+    Commit(CommitHash),
+    Index,
+    Worktree,
+    /// Entry `n` of the stash list, `0` being the newest.
+    Stash(u32),
+}
+
+/// The files that differ between two ends, with the kind of change and the
+/// paths a rename connects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Comparison {
+    pub base: DiffEnd,
+    pub target: DiffEnd,
+    pub files: Vec<FileChange>,
+}
+
+/// Lists how each file differs from `base` to `target` inside `root`. The
+/// working tree and the index can only be the target, except for the index
+/// against the working tree; every other combination is refused before Git
+/// runs. Rename detection matches [`details`].
+pub fn compare(root: &Path, base: &DiffEnd, target: &DiffEnd) -> Result<Comparison, GitFailure> {
+    let shown = "git diff --name-status <base> <target>";
+    if matches!(base, DiffEnd::Worktree)
+        || matches!((base, target), (DiffEnd::Index, DiffEnd::Index))
+    {
+        return Err(GitFailure::new(
+            shown,
+            format!("{base:?} cannot be the left end of a comparison against {target:?}"),
+        ));
+    }
+    let mut args = vec![
+        OsString::from("diff"),
+        OsString::from("--name-status"),
+        OsString::from("-M"),
+        OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
+        OsString::from("--no-color"),
+        OsString::from("-z"),
+    ];
+    if *target == DiffEnd::Index {
+        args.push(OsString::from("--cached"));
+    }
+    if *base == DiffEnd::EmptyTree {
+        args.push(empty_tree(root)?);
+    } else if let Some(revision) = revision(base) {
+        args.push(revision);
+    }
+    if let Some(revision) = revision(target) {
+        args.push(revision);
+    }
+    let output = run_git(root, args, &[0], &[])?;
+    Ok(Comparison {
+        base: base.clone(),
+        target: target.clone(),
+        files: parse_file_changes(&output.stdout),
+    })
+}
+
+/// The revision Git compares for an end that is a commit; the index and the
+/// working tree are named by flags instead.
+fn revision(end: &DiffEnd) -> Option<OsString> {
+    match end {
+        DiffEnd::Commit(oid) => Some(OsString::from(oid.0.clone())),
+        DiffEnd::Stash(index) => Some(OsString::from(format!("refs/stash@{{{index}}}"))),
+        DiffEnd::EmptyTree | DiffEnd::Index | DiffEnd::Worktree => None,
+    }
+}
+
+/// The object id of the tree with no entries, read from Git so it is right
+/// for SHA-1 and SHA-256 repositories alike.
+fn empty_tree(root: &Path) -> Result<OsString, GitFailure> {
+    let output = run_git(root, ["mktree"], &[0], &[])?;
+    let oid = strip_newline(&output.stdout);
+    if !is_full_oid(&lossy(oid)) {
+        return Err(GitFailure::new(
+            "git mktree",
+            "Git returned something other than the empty tree id",
+        ));
+    }
+    Ok(OsString::from(lossy(oid)))
+}
+
+/// Splits `-z` `--name-status` output. A status letter is followed by one
+/// path, or by the old and the new path of a rename or copy.
+fn parse_file_changes(bytes: &[u8]) -> Vec<FileChange> {
+    let fields: Vec<&[u8]> = bytes
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .collect();
+    let mut changes = Vec::new();
+    let mut cursor = 0;
+    while cursor < fields.len() {
+        let status = fields[cursor];
+        let Some((&letter, _score)) = status.split_first() else {
+            break;
+        };
+        let kind = ChangeKind::parse(letter);
+        let renamed = matches!(kind, ChangeKind::Renamed | ChangeKind::Copied);
+        let paths = if renamed { 2 } else { 1 };
+        let Some(slice) = fields.get(cursor + 1..cursor + 1 + paths) else {
+            break;
+        };
+        changes.push(FileChange {
+            kind,
+            path: GitPath::from_bytes(slice[paths - 1].to_vec()),
+            old_path: renamed.then(|| GitPath::from_bytes(slice[0].to_vec())),
+        });
+        cursor += 1 + paths;
+    }
+    changes
 }
 
 fn worktree_root(cwd: &Path) -> Result<PathBuf, GitFailure> {
@@ -433,7 +690,7 @@ fn worktree_root(cwd: &Path) -> Result<PathBuf, GitFailure> {
     Ok(path_from_bytes(root))
 }
 
-/// Splits `-z` log output into fixed six-field records. NUL never occurs inside
+/// Splits `-z` log output into fixed eleven-field records. NUL never occurs inside
 /// a field, so no byte of a subject can break a record, and any structural
 /// surprise is an error instead of a silently missing commit.
 fn parse_history(command: &str, bytes: &[u8]) -> Result<Vec<HistoryRow>, GitFailure> {
@@ -476,9 +733,15 @@ fn history_row(command: &str, fields: &[&[u8]; HISTORY_FIELDS]) -> Result<Histor
         oid: full_oid(command, &lossy(fields[0]))?,
         parents,
         author: lossy(fields[2]),
-        date: lossy(fields[3]),
-        subject: lossy(fields[4]),
-        decorations: lossy(fields[5]),
+        author_email: lossy(fields[3]),
+        date: lossy(fields[4]),
+        committer: lossy(fields[5]),
+        committer_email: lossy(fields[6]),
+        committer_date: lossy(fields[7]),
+        subject: lossy(fields[8]),
+        // `%b` ends with the newline that separates it from the next record.
+        body: lossy(strip_newline(fields[9])),
+        decorations: lossy(fields[10]),
     })
 }
 
@@ -492,14 +755,6 @@ where
     let output = run_git(root, args, &[0, 1], &[])?;
     let value = line(&output.stdout);
     Ok((!value.is_empty()).then_some(value))
-}
-
-fn changed_paths(bytes: &[u8]) -> Vec<GitPath> {
-    bytes
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(|path| GitPath::from_bytes(path.to_vec()))
-        .collect()
 }
 
 /// Accepts only complete object ids, so an oid can never be read as a revision
