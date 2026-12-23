@@ -5,12 +5,13 @@ use std::ops::Range;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, SharedString, Stateful, Window,
-    div, prelude::*, px, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, FontWeight, Hsla, SharedString, Stateful,
+    Window, canvas, div, prelude::*, px, size, uniform_list,
 };
 use pitui_core::{EdgeKind, GraphRow, TrackId};
-use pitui_git::desktop::{Details, HistoryRow};
+use pitui_git::desktop::HistoryRow;
 
+use crate::details;
 use crate::state::{self, Session};
 use crate::theme;
 use crate::workspace::Workspace;
@@ -19,9 +20,12 @@ const COLUMN_REFS: f32 = 132.0;
 const COLUMN_OID: f32 = 76.0;
 const COLUMN_AUTHOR: f32 = 140.0;
 const COLUMN_DATE: f32 = 104.0;
+/// Trailing column that names the ends of a comparison, wide enough for
+/// `▶ target` at the badge's 10px.
+const COLUMN_END: f32 = 56.0;
 const MAX_REF_BADGES: usize = 2;
-/// File rows listed in the details pane; the rest are only counted.
-const MAX_FILE_ROWS: usize = 200;
+/// Share of the column a held preview covers while the details pane is closed.
+const PREVIEW_SHARE: f32 = 0.45;
 const LINE_WIDTH: f32 = 2.0;
 const DOT_SIZE: f32 = 6.0;
 /// Merges draw a larger dot, so a hollow ring still leaves a visible hole.
@@ -54,17 +58,7 @@ impl Gutter {
 }
 
 pub(crate) fn render_history(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
-    if session.history().is_empty() {
-        return div()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(theme::surface())
-            .child(render_columns(Gutter::new(0).width))
-            .child(empty_history(session));
-    }
+    let column_bounds = view.column_bounds_cell();
     let gutter = Gutter::new(session.lane_count());
     div()
         .flex_1()
@@ -73,13 +67,121 @@ pub(crate) fn render_history(view: &Workspace, session: &Session, cx: &Context<W
         .flex()
         .flex_col()
         .bg(theme::surface())
-        .child(render_columns(gutter.width))
-        .children(render_conditions(session, cx))
-        .child(render_list(view, session, gutter, cx))
-        .when(session.has_more(), |this| {
-            this.child(render_load_more(session.is_paging(), cx))
+        // The column head spans the column, so its bounds tell the width the
+        // layout decision needs, one frame after the window was resized.
+        .on_children_prepainted(move |bounds, _window, _cx| {
+            if let Some(head) = bounds.first() {
+                column_bounds.set(Some(Bounds {
+                    origin: head.origin,
+                    size: size(head.size.width, px(0.0)),
+                }));
+            }
         })
-        .child(render_details(view, cx))
+        .child(render_columns(
+            gutter.width,
+            session.compare_ends().is_some(),
+        ))
+        .children(render_conditions(session, cx))
+        .child(if session.history().is_empty() {
+            empty_history(session).into_any_element()
+        } else {
+            split_pane(view, session, gutter, cx)
+        })
+}
+
+/// The commit list and, while the details have their place, the splitter and
+/// the details below or beside it. A held preview overlays the list instead
+/// when the pane is closed, so the list does not reflow under the pointer.
+fn split_pane(
+    view: &Workspace,
+    session: &Session,
+    gutter: Gutter,
+    cx: &Context<Workspace>,
+) -> AnyElement {
+    let width = view
+        .column_bounds()
+        .map_or(0.0, |bounds| f32::from(bounds.size.width));
+    let side_by_side = session.layout().side_by_side(width);
+    let open = session.details_open();
+    let ratio = session.details_ratio() as f32;
+    let split_bounds = view.split_bounds_cell();
+    let list = div()
+        .track_focus(&view.list_focus())
+        .relative()
+        .flex()
+        .flex_col()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .map(|this| {
+            if open {
+                this.flex_grow(ratio).flex_shrink(0.0).flex_basis(px(0.0))
+            } else {
+                this.flex_1()
+            }
+        })
+        .child(render_list(view, session, gutter, cx))
+        .children(
+            session
+                .has_more()
+                .then(|| render_load_more(session.is_paging(), cx)),
+        )
+        .when(session.previewing() && !open, |this| {
+            this.child(preview_overlay(view, cx))
+        });
+    div()
+        .relative()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .flex()
+        .when(side_by_side, |this| this.flex_row())
+        .when(!side_by_side, |this| this.flex_col())
+        // Fills the container without taking space, so its bounds are the
+        // container's: the splitter drag measures against them.
+        .child(
+            canvas(
+                move |bounds, _window, _cx| split_bounds.set(Some(bounds)),
+                |_, _, _window, _cx| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(list)
+        .when(open, |this| {
+            this.child(details::render_divider(view, !side_by_side, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .flex_grow(1.0 - ratio)
+                        .flex_shrink(0.0)
+                        .flex_basis(px(0.0))
+                        .child(details::render_details(view, cx)),
+                )
+        })
+        .into_any_element()
+}
+
+fn preview_overlay(view: &Workspace, cx: &Context<Workspace>) -> Div {
+    let height = view
+        .split_bounds()
+        .map_or(0.0, |bounds| f32::from(bounds.size.height) * PREVIEW_SHARE)
+        .max(160.0);
+    div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .h(px(height))
+        .flex()
+        .flex_col()
+        .bg(theme::surface())
+        .border_t_1()
+        .border_color(theme::border())
+        .shadow_md()
+        .child(details::render_details(view, cx))
 }
 
 /// The thin strip above the list that names every active condition — a limited
@@ -252,7 +354,7 @@ fn empty_history(session: &Session) -> Div {
         .child(theme::hint(message))
 }
 
-fn render_columns(gutter: f32) -> Div {
+fn render_columns(gutter: f32, comparing: bool) -> Div {
     div()
         .flex_none()
         .h(px(22.0))
@@ -270,6 +372,9 @@ fn render_columns(gutter: f32) -> Div {
         .child(theme::caption("COMMIT").flex_none().w(px(COLUMN_OID)))
         .child(theme::caption("AUTHOR").flex_none().w(px(COLUMN_AUTHOR)))
         .child(theme::caption("DATE").flex_none().w(px(COLUMN_DATE)))
+        .when(comparing, |this| {
+            this.child(theme::caption("").flex_none().w(px(COLUMN_END)))
+        })
 }
 
 fn render_list(
@@ -292,6 +397,7 @@ fn render_list(
                 };
                 let head = session.head_oid().cloned();
                 let selected = session.selected_index();
+                let ends = session.compare_ends();
                 let mut rows: Vec<Stateful<Div>> =
                     Vec::with_capacity(range.end.saturating_sub(range.start));
                 for position in range {
@@ -314,6 +420,10 @@ fn render_list(
                         session.is_merge(index),
                         session.is_collapsed(index),
                         gutter,
+                        end_role(session, index),
+                        ends.is_some(),
+                        session.is_own_commit(index),
+                        session.has_body(index),
                         cx,
                     ));
                 }
@@ -323,6 +433,27 @@ fn render_list(
         .size_full()
         .track_scroll(&scroll),
     )
+}
+
+/// Which end of the comparison a row is, if any.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    None,
+    Base,
+    Target,
+}
+
+/// Which end of the comparison history row `index` is, if any. `is_compare_end`
+/// says whether it is one at all; the pair is only unfolded to tell the two
+/// apart.
+fn end_role(session: &Session, index: usize) -> End {
+    if !session.is_compare_end(index) {
+        return End::None;
+    }
+    match session.compare_ends() {
+        Some((base, _)) if base == index => End::Base,
+        _ => End::Target,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -336,6 +467,10 @@ fn commit_row(
     merge: bool,
     collapsed: bool,
     gutter: Gutter,
+    end: End,
+    comparing: bool,
+    own: bool,
+    has_body: bool,
     cx: &Context<Workspace>,
 ) -> Stateful<Div> {
     let refs = state::ref_labels(&row.decorations);
@@ -351,18 +486,39 @@ fn commit_row(
         .items_center()
         .px_2()
         .when(selected, |this| this.bg(theme::selection()))
-        .when(!selected, |this| {
+        // An end keeps its tint while it is compared, hover or not, so both ends
+        // stay findable while the other one is picked.
+        .when(!selected && end != End::None, |this| {
+            this.bg(theme::accent_soft())
+        })
+        .when(!selected && end == End::None, |this| {
             this.hover(|style| style.bg(theme::hover()))
         })
-        .on_click(cx.listener(move |view, _, _window, cx| view.select_index(position, cx)))
+        .on_click(cx.listener(move |view, event: &ClickEvent, _window, cx| {
+            // ⌘/Ctrl-click picks the ends of a comparison; the modifier is read
+            // off the press, since a release can already be unmodified.
+            let platform = match event {
+                ClickEvent::Mouse(click) => click.down.modifiers.platform,
+                _ => false,
+            };
+            if platform {
+                view.toggle_end_at(position, cx);
+            } else {
+                view.select_index(position, cx);
+            }
+        }))
         .child(gutter_cell(
             graph, gutter, index, position, merge, collapsed, cx,
         ))
+        .child(body_cell(has_body))
         .child(subject_cell(&row.subject, is_head))
         .child(refs_cell(&refs, graph.track, is_head))
         .child(oid_cell(&row.oid))
-        .child(author_cell(&row.author))
+        .child(author_cell(&row.author, own))
         .child(date_cell(&row.date))
+        // The end column is reserved on every row, or the columns would slide
+        // sideways between the two ends and the rest.
+        .when(comparing, |this| this.child(end_cell(end)))
 }
 
 /// The commit graph of one row, drawn as orthogonal segments: every line
@@ -470,16 +626,49 @@ fn bar(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Div {
         .bg(color)
 }
 
+/// `≡` on a commit whose message says more than its subject; the empty spacer
+/// on the others keeps every subject in the same column.
+fn body_cell(has_body: bool) -> Div {
+    div()
+        .flex_none()
+        .w(px(10.0))
+        .text_size(px(10.0))
+        .text_color(theme::text_faint())
+        .children(has_body.then_some("≡"))
+}
+
+/// The subject on one line, its leading verb coloured apart. Only the rest may
+/// shrink, so a long subject ellipsizes after the verb instead of hiding it.
 fn subject_cell(subject: &str, is_head: bool) -> Div {
     div()
         .flex_1()
         .min_w(px(0.0))
         .pr_2()
-        .truncate()
+        .flex()
+        .flex_row()
+        .items_baseline()
         .text_size(px(12.0))
         .text_color(theme::text())
         .when(is_head, |this| this.font_weight(FontWeight::SEMIBOLD))
-        .child(subject.to_string())
+        .child(match state::split_subject(subject) {
+            Some((verb, rest)) => div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_color(theme::accent())
+                        .child(verb.to_string()),
+                )
+                .child(div().min_w(px(0.0)).truncate().child(format!(" {rest}")))
+                .into_any_element(),
+            None => div()
+                .min_w(px(0.0))
+                .truncate()
+                .child(subject.to_string())
+                .into_any_element(),
+        })
 }
 
 /// Ref badges take the color of the lane the commit sits on, so a label can be
@@ -525,15 +714,46 @@ fn oid_cell(oid: &pitui_core::CommitHash) -> Div {
         .child(oid.short().to_string())
 }
 
-fn author_cell(author: &str) -> Div {
+/// The author over an avatar placeholder; the user's own commits are the ones
+/// worth spotting while scanning, so they take the accent.
+fn author_cell(author: &str, own: bool) -> Div {
     div()
         .flex_none()
         .w(px(COLUMN_AUTHOR))
         .pr_2()
-        .truncate()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
         .text_size(px(11.0))
+        .map(|this| {
+            if own {
+                this.font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::accent())
+            } else {
+                this.text_color(theme::text_muted())
+            }
+        })
+        .child(avatar(author))
+        .child(div().min_w(px(0.0)).truncate().child(author.to_string()))
+}
+
+/// A 16px circle with the initials of `name`; the 24px row has no room for the
+/// 18px one the details pane draws.
+fn avatar(name: &str) -> Div {
+    div()
+        .flex_none()
+        .size(px(16.0))
+        .rounded(px(8.0))
+        .bg(theme::chip())
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(7.5))
+        .line_height(px(8.0))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text_muted())
-        .child(author.to_string())
+        .child(state::initials(name))
 }
 
 fn date_cell(iso: &str) -> Div {
@@ -545,6 +765,31 @@ fn date_cell(iso: &str) -> Div {
         .text_size(px(11.0))
         .text_color(theme::text_muted())
         .child(state::format_date(iso, SystemTime::now()))
+}
+
+/// The trailing column that names the two ends of a comparison. Every row of
+/// the frame carries it while one is active, so the other columns stay put.
+fn end_cell(end: End) -> Div {
+    div()
+        .flex_none()
+        .w(px(COLUMN_END))
+        .pr_1()
+        .flex()
+        .flex_row()
+        .items_center()
+        .children(match end {
+            End::None => None,
+            End::Base => Some(theme::badge(
+                "◀ base",
+                theme::accent(),
+                theme::accent_soft(),
+            )),
+            End::Target => Some(theme::badge(
+                "▶ target",
+                theme::accent(),
+                theme::accent_soft(),
+            )),
+        })
 }
 
 /// The button gives way to a status line while a page is in flight, so the same
@@ -572,208 +817,4 @@ fn render_load_more(paging: bool, cx: &Context<Workspace>) -> Div {
             .into_any_element()
         })
         .child(div().flex_none().w_1())
-}
-
-pub(crate) fn render_details(view: &Workspace, cx: &Context<Workspace>) -> Div {
-    let Some(session) = view.session(cx) else {
-        return details_shell(div().flex_1().px_3().py_2().child(theme::hint(
-            "Select a commit to read its message and changed files.",
-        )));
-    };
-    let Some(row) = session.selected_row().cloned() else {
-        return details_shell(div().flex_1().px_3().py_2().child(theme::hint(
-            "Select a commit to read its message and changed files.",
-        )));
-    };
-    let body = match (session.details(), session.details_failure()) {
-        (Some(details), _) => details_body(&row, details),
-        (None, Some(failure)) => details_scroll(vec![
-            div()
-                .text_size(px(11.0))
-                .line_height(px(16.0))
-                .text_color(theme::danger())
-                .child(failure.to_string())
-                .into_any_element(),
-            div()
-                .flex_none()
-                .pt_1()
-                .child(theme::button(
-                    "retry-details",
-                    "Try Again",
-                    false,
-                    cx.listener(|view, _, _window, cx| view.retry_details(cx)),
-                ))
-                .into_any_element(),
-        ]),
-        (None, None) => details_scroll(vec![theme::hint("Loading commit…").into_any_element()]),
-    };
-    let copied = session.copied();
-    let oid = row.oid.clone();
-    details_shell(
-        div()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .child(details_header(&oid, copied, cx))
-            .child(body),
-    )
-}
-
-fn details_scroll(children: Vec<AnyElement>) -> Stateful<Div> {
-    div()
-        .id("commit-details")
-        .flex_1()
-        .min_h(px(0.0))
-        .overflow_y_scroll()
-        .px_3()
-        .py_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .children(children)
-}
-
-fn details_shell(child: impl gpui::IntoElement) -> Div {
-    div()
-        .flex_none()
-        .h(px(theme::DETAILS_HEIGHT))
-        .w_full()
-        .flex()
-        .flex_col()
-        .bg(theme::topbar())
-        .border_t_1()
-        .border_color(theme::border())
-        .child(child)
-}
-
-fn details_header(oid: &pitui_core::CommitHash, copied: bool, cx: &Context<Workspace>) -> Div {
-    div()
-        .flex_none()
-        .h(px(28.0))
-        .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .child(theme::caption("COMMIT"))
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(theme::text_muted())
-                .child(oid.short().to_string()),
-        )
-        .child(div().flex_1())
-        .when(copied, |this| {
-            this.child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(theme::success())
-                    .child("Copied to clipboard"),
-            )
-        })
-        .child(theme::button(
-            "copy-oid",
-            "Copy OID",
-            false,
-            cx.listener(|view, _, _window, cx| view.copy_oid(cx)),
-        ))
-}
-
-fn details_body(row: &HistoryRow, details: &Details) -> Stateful<Div> {
-    let mut lines = details.message.lines();
-    let subject = lines.next().unwrap_or_default().to_string();
-    let rest: Vec<&str> = lines.collect();
-    let parents = row
-        .parents
-        .iter()
-        .map(|parent| parent.short().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut children = vec![
-        div()
-            .w_full()
-            .text_size(px(12.0))
-            .line_height(px(17.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::text())
-            .child(subject)
-            .into_any_element(),
-    ];
-    children.extend(rest.iter().map(|line| {
-        div()
-            .w_full()
-            .text_size(px(11.5))
-            .line_height(px(16.0))
-            .text_color(theme::text_muted())
-            .child(line.to_string())
-            .into_any_element()
-    }));
-    children.extend([
-        div().flex_none().py_1().into_any_element(),
-        meta_row("AUTHOR", row.author.clone()).into_any_element(),
-        meta_row("DATE", row.date.clone()).into_any_element(),
-        meta_row(
-            "PARENTS",
-            if parents.is_empty() {
-                "none (root commit)".to_string()
-            } else {
-                parents
-            },
-        )
-        .into_any_element(),
-        meta_row("COMMIT", row.oid.0.clone()).into_any_element(),
-        files_section(&details.paths).into_any_element(),
-    ]);
-    details_scroll(children)
-}
-
-fn meta_row(label: &'static str, value: String) -> Div {
-    div()
-        .flex_none()
-        .w_full()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .child(div().flex_none().w(px(56.0)).child(theme::caption(label)))
-        .child(
-            div()
-                .min_w(px(0.0))
-                .text_size(px(11.0))
-                .line_height(px(15.0))
-                .text_color(theme::text())
-                .child(value),
-        )
-}
-
-fn files_section(paths: &[pitui_core::GitPath]) -> Div {
-    div()
-        .flex_none()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .pt_1()
-        .child(theme::caption(format!("FILES ({})", paths.len())))
-        .when(paths.is_empty(), |this| {
-            this.child(theme::hint("No file changes recorded."))
-        })
-        .children(paths.iter().take(MAX_FILE_ROWS).map(|path| {
-            div()
-                .w_full()
-                .truncate()
-                .text_size(px(11.0))
-                .line_height(px(15.0))
-                .text_color(theme::text_muted())
-                .child(path.as_str().to_string())
-        }))
-        .when(paths.len() > MAX_FILE_ROWS, |this| {
-            this.child(theme::hint(format!(
-                "Showing the first {MAX_FILE_ROWS} of {} files; {} more not listed.",
-                paths.len(),
-                paths.len() - MAX_FILE_ROWS
-            )))
-        })
 }

@@ -13,7 +13,6 @@ pub const TAB_MAX_WIDTH: f32 = 200.0;
 pub const TOPBAR_HEIGHT: f32 = 46.0;
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 pub const ROW_HEIGHT: f32 = 24.0;
-pub const DETAILS_HEIGHT: f32 = 216.0;
 pub const LANE_WIDTH: f32 = 10.0;
 pub const MAX_LANES: usize = 6;
 

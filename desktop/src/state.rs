@@ -14,7 +14,7 @@ use pitui_core::{
     Branch, CommitHash, Frontier, GraphRow, Tag, WorkingTreeChange, visible_position, visible_rows,
 };
 use pitui_git::GitFailure;
-use pitui_git::desktop::{Details, HistoryPage, HistoryRow, Snapshot};
+use pitui_git::desktop::{Comparison, Details, HistoryPage, HistoryRow, Snapshot};
 
 use crate::ref_tree::RefTree;
 
@@ -22,6 +22,16 @@ use crate::ref_tree::RefTree;
 pub const HISTORY_PAGE: usize = 200;
 /// Longest Git failure message shown in a banner.
 pub const MAX_FAILURE_CHARS: usize = 240;
+/// Share of the history column the commit list keeps while the details are
+/// shown; the details take the rest.
+pub const DEFAULT_DETAILS_RATIO: f64 = 0.52;
+pub const MIN_DETAILS_RATIO: f64 = 0.15;
+pub const MAX_DETAILS_RATIO: f64 = 0.85;
+/// Width of the history column from which the details move beside the list
+/// in [`Layout::Auto`].
+pub const SIDE_BY_SIDE_WIDTH: f32 = 1180.0;
+/// Jumps back and forward kept per tab.
+const NAVIGATION_LIMIT: usize = 500;
 
 const SECONDS_PER_DAY: i64 = 86_400;
 const MONTHS: [&str; 12] = [
@@ -33,6 +43,58 @@ pub enum Pane {
     #[default]
     History,
     Changes,
+}
+
+/// Where the details sit relative to the commit list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    /// Stacked in a narrow window, side by side once it is wide enough.
+    #[default]
+    Auto,
+    /// Details below the list.
+    Stacked,
+    /// Details beside the list.
+    SideBySide,
+}
+
+impl Layout {
+    /// Whether the details sit beside the list in a history column `width`
+    /// logical pixels wide.
+    pub fn side_by_side(self, width: f32) -> bool {
+        match self {
+            Self::Auto => width >= SIDE_BY_SIDE_WIDTH,
+            Self::Stacked => false,
+            Self::SideBySide => true,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Stacked => "Vertical",
+            Self::SideBySide => "Horizontal",
+        }
+    }
+}
+
+/// What the last copy action put on the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copied {
+    Oid,
+    Subject,
+    Message,
+    Author,
+}
+
+impl Copied {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Oid => "commit id",
+            Self::Subject => "subject",
+            Self::Message => "message",
+            Self::Author => "author",
+        }
+    }
 }
 
 /// Identifies one snapshot request. Responses carrying an older generation are
@@ -71,8 +133,20 @@ pub struct PageRequest {
 pub struct DetailsRequest {
     pub generation: Generation,
     pub oid: CommitHash,
+    /// The parent the file list is diffed against.
+    pub parent: usize,
     /// Counts every details request, so a response to an earlier request for
     /// the very same commit is still recognised as stale.
+    pub sequence: u64,
+}
+
+/// Identifies one comparison request: the two ends as commit ids, so a
+/// response to a comparison the user has since changed is dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComparisonRequest {
+    pub generation: Generation,
+    pub base: CommitHash,
+    pub target: CommitHash,
     pub sequence: u64,
 }
 
@@ -105,6 +179,9 @@ pub struct Session {
     page_request: Option<PageRequest>,
     pub pane: Pane,
     selected: Option<usize>,
+    /// The two ends of a comparison as history indices, `[base, target]`;
+    /// `None` while a single commit is selected.
+    ends: Option<[usize; 2]>,
     /// Merges whose side lines are folded away.
     collapsed: HashSet<CommitHash>,
     /// The row folding hid, brought back when that merge expands again.
@@ -116,8 +193,23 @@ pub struct Session {
     details_request: Option<DetailsRequest>,
     details_sequence: u64,
     details_failure: Option<String>,
+    comparison: Option<Comparison>,
+    comparison_request: Option<ComparisonRequest>,
+    comparison_sequence: u64,
+    comparison_failure: Option<String>,
+    /// Whether the details pane has its place below or beside the list; a
+    /// preview shows it without taking one.
+    details_open: bool,
+    details_ratio: f64,
+    previewing: bool,
+    /// The parent the file list is diffed against; merges may pick another.
+    details_parent: usize,
+    layout: Layout,
+    /// Selections left behind by `navigate_to`, newest last.
+    back: Vec<CommitHash>,
+    forward: Vec<CommitHash>,
     notice: Option<String>,
-    copied: bool,
+    copied: Option<Copied>,
     /// Lanes still open below the last row; pages continue from here.
     frontier: Frontier,
     /// Lane layout of the loaded history, one entry per row.
@@ -141,6 +233,7 @@ impl Session {
             page_request: None,
             pane: Pane::History,
             selected: None,
+            ends: None,
             collapsed: HashSet::new(),
             fold_anchor: None,
             visible: Vec::new(),
@@ -149,8 +242,19 @@ impl Session {
             details_request: None,
             details_sequence: 0,
             details_failure: None,
+            comparison: None,
+            comparison_request: None,
+            comparison_sequence: 0,
+            comparison_failure: None,
+            details_open: true,
+            details_ratio: DEFAULT_DETAILS_RATIO,
+            previewing: false,
+            details_parent: 0,
+            layout: Layout::Auto,
+            back: Vec::new(),
+            forward: Vec::new(),
             notice: None,
-            copied: false,
+            copied: None,
             frontier: Frontier::new(),
             graph: Vec::new(),
             ref_tree: RefTree::default(),
@@ -177,9 +281,10 @@ impl Session {
         self.target = target.clone();
         self.loading = true;
         self.notice = None;
-        self.copied = false;
+        self.copied = None;
         self.details_request = None;
         self.page_request = None;
+        self.comparison_request = None;
         LoadRequest {
             generation: self.generation,
             target,
@@ -197,6 +302,11 @@ impl Session {
         self.tip_oids.clear();
         self.visible.clear();
         self.selected = None;
+        self.ends = None;
+        self.clear_comparison();
+        self.back.clear();
+        self.forward.clear();
+        self.details_parent = 0;
         self.clear_details();
     }
 
@@ -219,11 +329,12 @@ impl Session {
                     .as_ref()
                     .is_none_or(|previous| previous.root != snapshot.root);
                 // Only a refresh of the repository on screen carries the
-                // selection over; a switch starts at the newest commit.
-                let previous_oid = if replaced {
-                    None
+                // selection and the comparison over; a switch starts at the
+                // newest commit.
+                let (previous_oid, previous_ends) = if replaced {
+                    (None, None)
                 } else {
-                    self.selected_oid().cloned()
+                    (self.selected_oid().cloned(), self.end_oids())
                 };
                 self.frontier = Frontier::new();
                 self.graph = self.frontier.extend(
@@ -247,6 +358,12 @@ impl Session {
                             .unwrap_or(0),
                     )
                 };
+                // A comparison survives a refresh only while both commits are
+                // still loaded; its files are asked for again.
+                self.ends = previous_ends.and_then(|[base, target]| {
+                    Some([self.find_commit(&base)?, self.find_commit(&target)?])
+                });
+                self.clear_comparison();
                 self.refold();
                 self.keep_selection_visible();
                 Outcome::Applied { replaced }
@@ -619,7 +736,8 @@ impl Session {
 
     /// Returns whether the selection actually moved. Details belong to the
     /// selected commit, so both the ones on screen and the request in flight
-    /// are dropped the moment it moves.
+    /// are dropped the moment it moves, and so is a comparison: its left end
+    /// was the previously selected commit.
     pub fn select(&mut self, index: Option<usize>) -> bool {
         let len = self.history().len();
         let clamped = match (index, len) {
@@ -630,7 +748,10 @@ impl Session {
             return false;
         }
         self.selected = clamped;
-        self.copied = false;
+        self.copied = None;
+        self.ends = None;
+        self.clear_comparison();
+        self.details_parent = 0;
         self.clear_details();
         true
     }
@@ -641,6 +762,137 @@ impl Session {
             return false;
         };
         self.select(Some(index))
+    }
+
+    /// The ends of the comparison on screen as `(base, target)` history
+    /// indices, in the order the user picked them.
+    pub fn compare_ends(&self) -> Option<(usize, usize)> {
+        self.ends.map(|[base, target]| (base, target))
+    }
+
+    pub fn is_compare_end(&self, index: usize) -> bool {
+        self.ends
+            .is_some_and(|[base, target]| base == index || target == index)
+    }
+
+    fn end_oids(&self) -> Option<[CommitHash; 2]> {
+        let [base, target] = self.ends?;
+        Some([
+            self.history().get(base)?.oid.clone(),
+            self.history().get(target)?.oid.clone(),
+        ])
+    }
+
+    /// ⌘/Ctrl-click on the row at `position`. Without a comparison the selected
+    /// row becomes the left end and this row the right end; with one, this row
+    /// replaces the right end, unless it already is an end, which drops the
+    /// comparison. Reports whether the comparison changed.
+    pub fn toggle_end(&mut self, position: usize) -> bool {
+        let Some(&index) = self.visible.get(position) else {
+            return false;
+        };
+        let Some(selected) = self.selected else {
+            return false;
+        };
+        let next = match self.ends {
+            Some([base, target]) if base == index || target == index => None,
+            Some([base, _]) => Some([base, index]),
+            None if index == selected => None,
+            None => Some([selected, index]),
+        };
+        if next == self.ends {
+            return false;
+        }
+        self.ends = next;
+        self.copied = None;
+        self.clear_comparison();
+        true
+    }
+
+    /// Trades the two ends, so the comparison runs the other way. The selection
+    /// stays where it is.
+    pub fn swap_ends(&mut self) -> bool {
+        let Some(ends) = self.ends.as_mut() else {
+            return false;
+        };
+        ends.swap(0, 1);
+        self.clear_comparison();
+        true
+    }
+
+    pub fn clear_compare(&mut self) -> bool {
+        self.clear_comparison();
+        self.ends.take().is_some()
+    }
+
+    /// The comparison on screen, once Git has answered for its current ends.
+    pub fn comparison(&self) -> Option<&Comparison> {
+        self.comparison.as_ref()
+    }
+
+    pub fn comparison_failure(&self) -> Option<&str> {
+        self.comparison_failure.as_deref()
+    }
+
+    /// Whether a comparison for the current ends is in flight.
+    pub fn comparison_pending(&self) -> bool {
+        self.comparison_request.is_some()
+    }
+
+    /// The ends of the comparison as commit ids, `(base, target)`.
+    pub fn compare_end_oids(&self) -> Option<(CommitHash, CommitHash)> {
+        let [base, target] = self.end_oids()?;
+        Some((base, target))
+    }
+
+    /// Describes the comparison to run for the current ends; `None` without a
+    /// comparison, while its request is already in flight or once its files are
+    /// on screen. A failed comparison is asked for again.
+    pub fn begin_comparison(&mut self) -> Option<ComparisonRequest> {
+        if self.comparison_request.is_some() || self.comparison.is_some() {
+            return None;
+        }
+        let (base, target) = self.compare_end_oids()?;
+        self.comparison_sequence += 1;
+        let request = ComparisonRequest {
+            generation: self.generation,
+            base,
+            target,
+            sequence: self.comparison_sequence,
+        };
+        self.comparison_request = Some(request.clone());
+        self.comparison_failure = None;
+        Some(request)
+    }
+
+    /// Returns whether the response was applied; one to a superseded request
+    /// or for ends that have changed is dropped.
+    pub fn apply_comparison(
+        &mut self,
+        request: &ComparisonRequest,
+        outcome: Result<Comparison, GitFailure>,
+    ) -> bool {
+        if self.comparison_request.as_ref() != Some(request)
+            || request.generation != self.generation
+            || self.compare_end_oids() != Some((request.base.clone(), request.target.clone()))
+        {
+            return false;
+        }
+        self.comparison_request = None;
+        match outcome {
+            Ok(comparison) => self.comparison = Some(comparison),
+            Err(failure) => {
+                self.comparison = None;
+                self.comparison_failure = Some(sanitize_failure(&failure.stderr));
+            }
+        }
+        true
+    }
+
+    fn clear_comparison(&mut self) {
+        self.comparison = None;
+        self.comparison_request = None;
+        self.comparison_failure = None;
     }
 
     /// Moves the selection by on-screen rows, skipping folded ones.
@@ -681,6 +933,7 @@ impl Session {
         let request = DetailsRequest {
             generation: self.generation,
             oid,
+            parent: self.details_parent,
             sequence: self.details_sequence,
         };
         self.details_request = Some(request.clone());
@@ -731,16 +984,182 @@ impl Session {
         self.notice = notice;
     }
 
-    pub fn copied(&self) -> bool {
+    pub fn copied(&self) -> Option<Copied> {
         self.copied
     }
 
-    pub fn mark_copied(&mut self) {
-        self.copied = true;
+    pub fn mark_copied(&mut self, what: Copied) {
+        self.copied = Some(what);
     }
 
     pub fn show_pane(&mut self, pane: Pane) {
         self.pane = pane;
+    }
+
+    /// Whether the subject of row `index` says anything beyond itself.
+    pub fn has_body(&self, index: usize) -> bool {
+        self.history().get(index).is_some_and(HistoryRow::has_body)
+    }
+
+    /// `user.email` of the repository's configuration, when set.
+    pub fn user_email(&self) -> Option<&str> {
+        self.loaded
+            .as_ref()
+            .and_then(|snapshot| snapshot.user_email.as_deref())
+    }
+
+    /// Whether row `index` was authored by the user, by email address.
+    pub fn is_own_commit(&self, index: usize) -> bool {
+        let Some(email) = self.user_email() else {
+            return false;
+        };
+        self.history()
+            .get(index)
+            .is_some_and(|row| row.author_email.eq_ignore_ascii_case(email))
+    }
+
+    /// Whether the details pane has its place below or beside the list.
+    pub fn details_open(&self) -> bool {
+        self.details_open
+    }
+
+    pub fn toggle_details(&mut self) -> bool {
+        self.details_open = !self.details_open;
+        self.previewing = false;
+        true
+    }
+
+    /// Whether a held preview is showing the details of a closed pane.
+    pub fn previewing(&self) -> bool {
+        self.previewing
+    }
+
+    pub fn set_previewing(&mut self, previewing: bool) -> bool {
+        if self.previewing == previewing {
+            return false;
+        }
+        self.previewing = previewing;
+        true
+    }
+
+    /// Whether the details pane is on screen, in place or as a preview.
+    pub fn details_visible(&self) -> bool {
+        self.details_open || self.previewing
+    }
+
+    /// Share of the column the commit list keeps while the details are shown.
+    pub fn details_ratio(&self) -> f64 {
+        self.details_ratio
+    }
+
+    /// Moves the divider; the ratio is clamped so neither side vanishes.
+    pub fn set_details_ratio(&mut self, ratio: f64) -> bool {
+        if !ratio.is_finite() {
+            return false;
+        }
+        let clamped = ratio.clamp(MIN_DETAILS_RATIO, MAX_DETAILS_RATIO);
+        if (clamped - self.details_ratio).abs() < f64::EPSILON {
+            return false;
+        }
+        self.details_ratio = clamped;
+        true
+    }
+
+    pub fn reset_details_ratio(&mut self) -> bool {
+        self.set_details_ratio(DEFAULT_DETAILS_RATIO)
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// Steps Auto → Vertical → Horizontal → Auto; the user's pick is kept per
+    /// tab until the next switch.
+    pub fn cycle_layout(&mut self) -> Layout {
+        self.layout = match self.layout {
+            Layout::Auto => Layout::Stacked,
+            Layout::Stacked => Layout::SideBySide,
+            Layout::SideBySide => Layout::Auto,
+        };
+        self.layout
+    }
+
+    /// The parent the file list is diffed against, counted from `0`.
+    pub fn details_parent(&self) -> usize {
+        self.details_parent
+    }
+
+    /// Compares the file list against another parent. The details on screen
+    /// belong to the previous parent, so the caller loads them again.
+    pub fn set_details_parent(&mut self, parent: usize) -> bool {
+        if self.details_parent == parent {
+            return false;
+        }
+        self.details_parent = parent;
+        self.clear_details();
+        true
+    }
+
+    /// Selects `oid`, remembering where the selection came from. `None` when
+    /// the commit is not loaded; nothing is recorded then.
+    pub fn navigate_to(&mut self, oid: &CommitHash) -> Option<usize> {
+        let previous = self.selected_oid().cloned();
+        let index = self.arrive(oid)?;
+        if previous.as_ref() != Some(oid)
+            && let Some(current) = previous
+        {
+            self.back.push(current);
+            if self.back.len() > NAVIGATION_LIMIT {
+                self.back.remove(0);
+            }
+            self.forward.clear();
+        }
+        Some(index)
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    /// Returns to the selection before the last jump; `None` when there is
+    /// none left. Targets that are no longer loaded are dropped on the way,
+    /// so the button never leads nowhere.
+    pub fn go_back(&mut self) -> Option<CommitHash> {
+        let previous = self.selected_oid().cloned();
+        while let Some(target) = self.back.pop() {
+            if self.arrive(&target).is_some() {
+                self.forward.extend(previous);
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    /// Redoes a jump that `go_back` undid, with the same rules.
+    pub fn go_forward(&mut self) -> Option<CommitHash> {
+        let previous = self.selected_oid().cloned();
+        while let Some(target) = self.forward.pop() {
+            if self.arrive(&target).is_some() {
+                self.back.extend(previous);
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    /// Selects a navigation target, unfolding what hides it; `None` when it
+    /// is no longer loaded, in which case nothing changes.
+    fn arrive(&mut self, target: &CommitHash) -> Option<usize> {
+        let index = self.find_commit(target)?;
+        if self.visible_position(index).is_none() {
+            self.unfold_all();
+        }
+        self.select(Some(index));
+        Some(index)
     }
 
     /// Repository name for the toolbar, even before the first snapshot lands.
@@ -834,6 +1253,114 @@ pub fn ref_labels(decorations: &str) -> Vec<String> {
 
 pub fn find_commit(history: &[HistoryRow], oid: &CommitHash) -> Option<usize> {
     history.iter().position(|row| &row.oid == oid)
+}
+
+/// Leading verbs the list colours apart from the rest of a subject.
+const SUBJECT_PREFIXES: &[&str] = &[
+    "add",
+    "allow",
+    "avoid",
+    "build",
+    "bump",
+    "change",
+    "chore",
+    "ci",
+    "clean",
+    "cleanup",
+    "correct",
+    "delete",
+    "deprecate",
+    "disable",
+    "docs",
+    "drop",
+    "enable",
+    "feat",
+    "feature",
+    "fix",
+    "handle",
+    "hotfix",
+    "implement",
+    "improve",
+    "keep",
+    "make",
+    "merge",
+    "move",
+    "perf",
+    "prepare",
+    "refactor",
+    "release",
+    "remove",
+    "rename",
+    "replace",
+    "restore",
+    "revert",
+    "revise",
+    "simplify",
+    "style",
+    "support",
+    "test",
+    "tests",
+    "update",
+    "use",
+    "wip",
+];
+
+/// Splits a subject into its leading verb and the rest when the verb is a
+/// recognised one: `fix: broken thing` gives `fix:` and `Fix broken thing`
+/// gives `Fix`. A conventional-commit scope and `!` stay part of the verb
+/// (`feat(parser)!:`). Anything else is `None`, so the subject shows as is.
+pub fn split_subject(subject: &str) -> Option<(&str, &str)> {
+    let trimmed = subject.trim_start();
+    let head_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let (verb, rest) = match trimmed.find(':').filter(|colon| *colon <= head_end) {
+        Some(colon) => (&trimmed[..=colon], &trimmed[colon + 1..]),
+        None => (&trimmed[..head_end], &trimmed[head_end..]),
+    };
+    let bare = verb.trim_end_matches(':').split(['(', '!']).next()?;
+    if !SUBJECT_PREFIXES.contains(&bare.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    // Both slices reach through `trimmed` into `subject`.
+    Some((verb, rest.trim_start()))
+}
+
+/// Up to two initials for an author placeholder: the first letters of the
+/// first and the last word, uppercased; a single word gives its first two
+/// letters.
+pub fn initials(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let mut letters: Vec<char> = Vec::with_capacity(2);
+    match (words.first(), words.last()) {
+        (Some(first), Some(last)) if first != last => {
+            letters.extend(first.chars().next());
+            letters.extend(last.chars().next());
+        }
+        (Some(only), _) => letters.extend(only.chars().take(2)),
+        (None, _) => {}
+    }
+    letters
+        .iter()
+        .flat_map(|letter| letter.to_uppercase())
+        .collect()
+}
+
+/// A Git date as written, `2026-12-20 10:00 +00:00`, for the details where
+/// the exact moment matters more than how long ago it was.
+pub fn format_absolute_date(iso: &str) -> String {
+    let Some((_, offset)) = parse_instant(iso) else {
+        return iso.to_string();
+    };
+    let Some((date, time)) = iso.split_once('T') else {
+        return iso.to_string();
+    };
+    let sign = if offset < 0 { '-' } else { '+' };
+    let offset = offset.abs();
+    format!(
+        "{date} {} {sign}{:02}:{:02}",
+        time.get(..5).unwrap_or(time),
+        offset / 3600,
+        (offset % 3600) / 60
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1002,6 +1529,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use pitui_core::{BranchKind, BranchName, GitPath};
+    use pitui_git::desktop::{ChangeKind, DiffEnd, FileChange};
     use std::time::Duration;
 
     fn row(oid: &str, parents: &[&str]) -> HistoryRow {
@@ -1012,8 +1540,13 @@ mod tests {
                 .map(|parent| CommitHash((*parent).to_string()))
                 .collect(),
             author: "Ada Lovelace".into(),
+            author_email: "ada@example.com".into(),
             date: "2026-12-20T10:00:00+00:00".into(),
+            committer: "Ada Lovelace".into(),
+            committer_email: "ada@example.com".into(),
+            committer_date: "2026-12-20T10:00:00+00:00".into(),
             subject: "Add the analysis engine".into(),
+            body: String::new(),
             decorations: String::new(),
         }
     }
@@ -1029,6 +1562,7 @@ mod tests {
             tips: Vec::new(),
             changes: Vec::new(),
             has_more: false,
+            user_email: None,
         }
     }
 
@@ -1038,8 +1572,17 @@ mod tests {
 
     fn details_with(message: &str) -> Details {
         Details {
+            oid: CommitHash("a".into()),
             message: message.to_string(),
-            paths: Vec::new(),
+            author: "Ada Lovelace".into(),
+            author_email: "ada@example.com".into(),
+            author_date: "2026-12-20T10:00:00+00:00".into(),
+            committer: "Ada Lovelace".into(),
+            committer_email: "ada@example.com".into(),
+            committer_date: "2026-12-20T10:00:00+00:00".into(),
+            parents: Vec::new(),
+            files: Vec::new(),
+            parent: 0,
         }
     }
 
@@ -1208,28 +1751,17 @@ mod tests {
         let stale = DetailsRequest {
             generation: request.generation,
             oid: CommitHash("gone".into()),
+            parent: request.parent,
             sequence: request.sequence,
         };
-        assert!(!session.apply_details(
-            &stale,
-            Ok(Details {
-                message: "nope".into(),
-                paths: Vec::new(),
-            })
-        ));
+        assert!(!session.apply_details(&stale, Ok(details_with("nope"))));
         assert!(session.details().is_none());
 
-        assert!(session.apply_details(
-            &request,
-            Ok(Details {
-                message: "Add the analysis engine".into(),
-                paths: vec![GitPath::from("src/main.rs")],
-            })
-        ));
+        assert!(session.apply_details(&request, Ok(details_with("Add the analysis engine"))));
         assert!(session.details_current(&CommitHash("a".into())));
         assert_eq!(
-            session.details().map(|details| details.paths.len()),
-            Some(1)
+            session.details().map(|details| details.message.as_str()),
+            Some("Add the analysis engine")
         );
     }
 
@@ -1664,5 +2196,656 @@ mod tests {
     fn repository_name_falls_back_to_the_whole_path() {
         assert_eq!(repository_name(Path::new("/home/me/pitui")), "pitui");
         assert_eq!(repository_name(Path::new("/")), "/");
+    }
+
+    // Comparison ends ------------------------------------------------------------
+
+    /// `c` → `b` → `a`, newest first, nothing folded.
+    fn chain() -> Vec<HistoryRow> {
+        vec![row("c", &["b"]), row("b", &["a"]), row("a", &[])]
+    }
+
+    /// A comparison of `a` against `b` that changed `paths`.
+    fn comparison(paths: &[&str]) -> Comparison {
+        Comparison {
+            base: DiffEnd::Commit(CommitHash("a".into())),
+            target: DiffEnd::Commit(CommitHash("b".into())),
+            files: paths
+                .iter()
+                .map(|path| FileChange {
+                    kind: ChangeKind::Modified,
+                    path: GitPath::from(*path),
+                    old_path: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn diff_failure() -> Result<Comparison, GitFailure> {
+        Err(GitFailure::new(
+            "git diff --name-status a b",
+            "fatal: bad revision",
+        ))
+    }
+
+    /// `chain()` with `c` and `b` as the ends of a comparison and a copied
+    /// marker set, so a selection move has something to drop.
+    fn comparing_and_copied() -> Session {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+        assert_eq!(session.compare_ends(), Some((0, 1)));
+        session.mark_copied(Copied::Oid);
+        session
+    }
+
+    #[test]
+    fn command_click_compares_the_selected_row_with_the_clicked_one() {
+        let (mut session, _) = loaded(chain());
+        assert_eq!(session.selected_index(), Some(0));
+        assert!(
+            !session.toggle_end(0),
+            "the selected row alone is no comparison"
+        );
+        assert!(!session.toggle_end(3), "no row at that position");
+
+        assert!(session.toggle_end(1));
+        assert_eq!(session.compare_ends(), Some((0, 1)));
+        assert_eq!(
+            session.compare_end_oids(),
+            Some((CommitHash("c".into()), CommitHash("b".into())))
+        );
+        assert!(session.is_compare_end(0) && session.is_compare_end(1));
+        assert!(!session.is_compare_end(2));
+
+        // A second click trades the right end for the row just clicked.
+        assert!(session.toggle_end(2));
+        assert_eq!(session.compare_ends(), Some((0, 2)));
+        assert_eq!(
+            session.compare_end_oids(),
+            Some((CommitHash("c".into()), CommitHash("a".into())))
+        );
+    }
+
+    #[test]
+    fn command_click_on_an_end_drops_the_comparison() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+        assert!(session.toggle_end(0), "the left end is clicked");
+        assert_eq!(session.compare_ends(), None);
+        assert!(!session.is_compare_end(1));
+        assert_eq!(session.compare_end_oids(), None);
+    }
+
+    #[test]
+    fn swap_ends_trades_the_ends_without_moving_the_selection() {
+        let (mut session, _) = loaded(chain());
+        assert!(!session.swap_ends(), "nothing to swap");
+
+        assert!(session.toggle_end(1));
+        assert!(session.swap_ends());
+        assert_eq!(session.compare_ends(), Some((1, 0)));
+        assert_eq!(session.selected_index(), Some(0));
+    }
+
+    #[test]
+    fn clear_compare_reports_whether_a_comparison_was_showing() {
+        let (mut session, _) = loaded(chain());
+        assert!(!session.clear_compare());
+
+        assert!(session.toggle_end(1));
+        assert!(session.clear_compare());
+        assert_eq!(session.compare_ends(), None);
+        assert!(!session.clear_compare(), "already gone");
+    }
+
+    #[test]
+    fn moving_the_selection_drops_the_comparison_and_the_copied_marker() {
+        let mut session = comparing_and_copied();
+        assert!(
+            session.begin_comparison().is_some(),
+            "a comparison is in flight"
+        );
+        assert!(session.select(Some(2)));
+        assert_eq!(
+            session.compare_ends(),
+            None,
+            "the left end was the previously selected commit"
+        );
+        assert!(!session.comparison_pending(), "its request goes with it");
+        assert_eq!(session.copied(), None);
+
+        let mut session = comparing_and_copied();
+        assert!(session.select_visible(2));
+        assert_eq!(session.selected_index(), Some(2));
+        assert_eq!(session.compare_ends(), None);
+        assert_eq!(session.copied(), None);
+
+        let mut session = comparing_and_copied();
+        assert!(session.move_selection(1));
+        assert_eq!(session.selected_index(), Some(1));
+        assert_eq!(session.compare_ends(), None);
+        assert_eq!(session.copied(), None);
+    }
+
+    #[test]
+    fn a_comparison_is_requested_once_for_its_ends() {
+        let (mut session, load) = loaded(chain());
+        assert!(
+            session.begin_comparison().is_none(),
+            "a single commit has nothing to compare"
+        );
+
+        assert!(session.toggle_end(1));
+        let request = session.begin_comparison().expect("two ends");
+        assert_eq!(request.generation, load.generation);
+        assert_eq!(request.base, CommitHash("c".into()));
+        assert_eq!(request.target, CommitHash("b".into()));
+        assert!(session.comparison_pending());
+        assert!(
+            session.begin_comparison().is_none(),
+            "one comparison is in flight at a time"
+        );
+
+        assert!(session.apply_comparison(&request, Ok(comparison(&["src/a.rs", "src/b.rs"]))));
+        assert!(!session.comparison_pending());
+        assert_eq!(session.comparison().map(|shown| shown.files.len()), Some(2));
+        assert!(
+            session.begin_comparison().is_none(),
+            "the files are already on screen"
+        );
+    }
+
+    #[test]
+    fn a_comparison_answer_for_other_ends_is_dropped() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+        let request = session.begin_comparison().expect("two ends");
+
+        assert!(session.toggle_end(2), "the user picks another right end");
+        assert!(!session.comparison_pending());
+        assert!(!session.apply_comparison(&request, Ok(comparison(&["src/a.rs"]))));
+        assert!(session.comparison().is_none());
+
+        // Back to the same ends as a new request: the old one stays stale.
+        assert!(session.toggle_end(1));
+        let again = session.begin_comparison().expect("two ends");
+        assert_ne!(again, request, "every request counts separately");
+        assert!(!session.apply_comparison(&request, Ok(comparison(&["stale.rs"]))));
+        assert!(
+            session.comparison_pending(),
+            "a stale answer retires nothing"
+        );
+        assert!(session.apply_comparison(&again, Ok(comparison(&["fresh.rs"]))));
+        let paths: Vec<String> = session
+            .comparison()
+            .map(|shown| {
+                shown
+                    .files
+                    .iter()
+                    .map(|file| file.path.as_str().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(paths, vec!["fresh.rs"]);
+    }
+
+    #[test]
+    fn a_comparison_answer_from_before_a_refresh_is_dropped() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+        let request = session.begin_comparison().expect("two ends");
+
+        let load = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(load.generation, Ok(snapshot(chain())));
+        assert_eq!(session.compare_ends(), Some((0, 1)));
+        assert!(!session.apply_comparison(&request, Ok(comparison(&["late.rs"]))));
+        assert!(session.comparison().is_none(), "the generation moved on");
+    }
+
+    #[test]
+    fn a_failed_comparison_reports_and_is_asked_for_again() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+        let request = session.begin_comparison().expect("two ends");
+        assert!(session.apply_comparison(&request, diff_failure()));
+        assert_eq!(session.comparison_failure(), Some("fatal: bad revision"));
+        assert!(session.comparison().is_none());
+        assert!(!session.comparison_pending());
+
+        let retry = session
+            .begin_comparison()
+            .expect("a failed comparison is asked for again");
+        assert_eq!(
+            (retry.base.clone(), retry.target.clone()),
+            (request.base, request.target)
+        );
+        assert_ne!(retry.sequence, request.sequence);
+        assert_eq!(session.comparison_failure(), None, "asking clears it");
+        assert!(session.apply_comparison(&retry, Ok(comparison(&["src/a.rs"]))));
+        assert!(session.comparison().is_some());
+        assert_eq!(session.comparison_failure(), None);
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_ends_while_both_commits_are_still_loaded() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+        let request = session.begin_comparison().expect("two ends");
+        assert!(session.apply_comparison(&request, Ok(comparison(&["src/a.rs"]))));
+
+        // A commit lands on top, so both ends move down the list.
+        let load = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(
+            load.generation,
+            Ok(snapshot(vec![
+                row("d", &["c"]),
+                row("c", &["b"]),
+                row("b", &["a"]),
+                row("a", &[]),
+            ])),
+        );
+        assert_eq!(session.compare_ends(), Some((1, 2)));
+        assert!(
+            session.comparison().is_none(),
+            "the files are asked for again"
+        );
+        assert!(!session.comparison_pending());
+        assert!(session.begin_comparison().is_some());
+    }
+
+    #[test]
+    fn a_refresh_drops_the_ends_of_a_commit_that_vanished() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+
+        // `c` is gone after the refresh, so there is nothing to compare.
+        let load = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(
+            load.generation,
+            Ok(snapshot(vec![
+                row("d", &["b"]),
+                row("b", &["a"]),
+                row("a", &[]),
+            ])),
+        );
+        assert_eq!(session.compare_ends(), None);
+        assert_eq!(session.compare_end_oids(), None);
+        assert!(!session.is_compare_end(1));
+    }
+
+    #[test]
+    fn a_switch_to_another_repository_drops_the_ends() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_end(1));
+
+        let load = session.begin_load(PathBuf::from("/other"));
+        assert_eq!(
+            session.compare_ends(),
+            None,
+            "dropped at once, before the snapshot lands"
+        );
+        let mut other = snapshot(vec![row("x", &[])]);
+        other.root = PathBuf::from("/other");
+        session.apply_snapshot(load.generation, Ok(other));
+        assert_eq!(session.compare_ends(), None);
+        assert!(!session.is_compare_end(0));
+    }
+
+    // Details pane and layout ---------------------------------------------------
+
+    #[test]
+    fn toggling_the_details_closes_the_pane_and_ends_a_preview() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.details_open(), "open by default");
+        assert!(session.details_visible());
+
+        assert!(session.set_previewing(true));
+        assert!(session.previewing());
+        assert!(!session.set_previewing(true), "already previewing");
+
+        assert!(session.toggle_details());
+        assert!(!session.details_open());
+        assert!(!session.previewing(), "toggling ends the preview");
+        assert!(!session.details_visible());
+    }
+
+    #[test]
+    fn a_preview_shows_the_details_of_a_closed_pane() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.toggle_details());
+        assert!(!session.details_visible());
+
+        assert!(session.set_previewing(true));
+        assert!(session.details_visible());
+        assert!(session.set_previewing(false));
+        assert!(!session.details_visible());
+        assert!(!session.set_previewing(false));
+    }
+
+    #[test]
+    fn the_details_ratio_is_clamped_and_rejects_non_finite_values() {
+        let (mut session, _) = loaded(chain());
+        assert_eq!(session.details_ratio(), DEFAULT_DETAILS_RATIO);
+        assert!(!session.set_details_ratio(DEFAULT_DETAILS_RATIO));
+
+        assert!(session.set_details_ratio(0.3));
+        assert_eq!(session.details_ratio(), 0.3);
+        assert!(session.set_details_ratio(0.0));
+        assert_eq!(session.details_ratio(), MIN_DETAILS_RATIO);
+        assert!(session.set_details_ratio(1.0));
+        assert_eq!(session.details_ratio(), MAX_DETAILS_RATIO);
+
+        assert!(!session.set_details_ratio(f64::NAN));
+        assert!(!session.set_details_ratio(f64::INFINITY));
+        assert!(!session.set_details_ratio(f64::NEG_INFINITY));
+        assert_eq!(session.details_ratio(), MAX_DETAILS_RATIO);
+
+        assert!(session.reset_details_ratio());
+        assert_eq!(session.details_ratio(), DEFAULT_DETAILS_RATIO);
+        assert!(!session.reset_details_ratio(), "already at the default");
+    }
+
+    #[test]
+    fn side_by_side_follows_the_layout_and_the_width() {
+        assert_eq!(Layout::default(), Layout::Auto);
+        assert!(!Layout::Auto.side_by_side(SIDE_BY_SIDE_WIDTH - 1.0));
+        assert!(Layout::Auto.side_by_side(SIDE_BY_SIDE_WIDTH));
+        assert!(!Layout::Stacked.side_by_side(10_000.0));
+        assert!(Layout::SideBySide.side_by_side(0.0));
+    }
+
+    #[test]
+    fn cycling_the_layout_steps_auto_stacked_side_by_side() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert_eq!(session.layout(), Layout::Auto);
+        assert_eq!(session.cycle_layout(), Layout::Stacked);
+        assert_eq!(session.cycle_layout(), Layout::SideBySide);
+        assert_eq!(session.cycle_layout(), Layout::Auto);
+
+        assert_eq!(Layout::Auto.label(), "Auto");
+        assert_eq!(Layout::Stacked.label(), "Vertical");
+        assert_eq!(Layout::SideBySide.label(), "Horizontal");
+    }
+
+    #[test]
+    fn another_details_parent_clears_the_details_and_travels_with_the_request() {
+        let (mut session, _) = loaded(merge_history());
+        let request = session.begin_details(CommitHash("m".into()));
+        assert_eq!(request.parent, 0);
+        assert!(session.apply_details(&request, Ok(details_with("Merge side"))));
+        assert!(!session.set_details_parent(0), "unchanged");
+
+        assert!(session.set_details_parent(1));
+        assert_eq!(session.details_parent(), 1);
+        assert!(
+            session.details().is_none(),
+            "the files belonged to the other parent"
+        );
+        let request = session.begin_details(CommitHash("m".into()));
+        assert_eq!(request.parent, 1);
+
+        // The parent is a per-commit choice; a selection move returns to the first.
+        assert!(session.select(Some(3)));
+        assert_eq!(session.details_parent(), 0);
+    }
+
+    // Navigation ----------------------------------------------------------------
+
+    #[test]
+    fn navigation_records_the_way_back_and_forward() {
+        let (mut session, _) = loaded(chain());
+        assert!(!session.can_go_back() && !session.can_go_forward());
+
+        assert_eq!(session.navigate_to(&CommitHash("a".into())), Some(2));
+        assert_eq!(session.selected_index(), Some(2));
+        assert_eq!(session.back, vec![CommitHash("c".into())]);
+        assert!(session.can_go_back() && !session.can_go_forward());
+
+        assert_eq!(session.navigate_to(&CommitHash("b".into())), Some(1));
+        assert_eq!(
+            session.back,
+            vec![CommitHash("c".into()), CommitHash("a".into())]
+        );
+
+        assert_eq!(session.go_back(), Some(CommitHash("a".into())));
+        assert_eq!(session.selected_index(), Some(2));
+        assert_eq!(session.back, vec![CommitHash("c".into())]);
+        assert_eq!(session.forward, vec![CommitHash("b".into())]);
+        assert!(session.can_go_back() && session.can_go_forward());
+
+        assert_eq!(session.go_forward(), Some(CommitHash("b".into())));
+        assert_eq!(session.selected_index(), Some(1));
+        assert_eq!(
+            session.back,
+            vec![CommitHash("c".into()), CommitHash("a".into())]
+        );
+        assert!(session.forward.is_empty());
+        assert!(!session.can_go_forward());
+
+        assert_eq!(session.go_back(), Some(CommitHash("a".into())));
+        assert_eq!(session.go_back(), Some(CommitHash("c".into())));
+        assert_eq!(session.selected_index(), Some(0));
+        assert!(!session.can_go_back());
+        assert_eq!(session.go_back(), None);
+        assert_eq!(
+            session.forward,
+            vec![CommitHash("b".into()), CommitHash("a".into())]
+        );
+
+        // A new jump clears the way forward.
+        assert_eq!(session.navigate_to(&CommitHash("b".into())), Some(1));
+        assert!(session.forward.is_empty());
+        assert_eq!(session.go_forward(), None);
+    }
+
+    #[test]
+    fn navigating_to_an_unloaded_commit_changes_nothing() {
+        let (mut session, _) = loaded(chain());
+        assert_eq!(session.navigate_to(&CommitHash("a".into())), Some(2));
+
+        assert_eq!(session.navigate_to(&CommitHash("gone".into())), None);
+        assert_eq!(session.selected_index(), Some(2));
+        assert_eq!(session.back, vec![CommitHash("c".into())]);
+        assert!(!session.can_go_forward());
+    }
+
+    #[test]
+    fn navigating_to_the_selected_commit_records_nothing() {
+        let (mut session, _) = loaded(chain());
+        assert_eq!(session.navigate_to(&CommitHash("c".into())), Some(0));
+        assert!(!session.can_go_back());
+
+        assert_eq!(session.navigate_to(&CommitHash("a".into())), Some(2));
+        assert_eq!(session.navigate_to(&CommitHash("a".into())), Some(2));
+        assert_eq!(
+            session.back,
+            vec![CommitHash("c".into())],
+            "only a real move is recorded"
+        );
+    }
+
+    #[test]
+    fn going_back_to_a_commit_that_vanished_drops_it_and_moves_nothing() {
+        let (mut session, _) = loaded(chain());
+        assert_eq!(session.navigate_to(&CommitHash("a".into())), Some(2));
+
+        // The refresh drops `c`, the commit the way back leads to.
+        let load = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(
+            load.generation,
+            Ok(snapshot(vec![row("b", &["a"]), row("a", &[])])),
+        );
+        assert_eq!(session.selected_index(), Some(1), "`a` stays selected");
+        assert!(session.can_go_back(), "the history survives a refresh");
+
+        assert_eq!(session.go_back(), None);
+        assert_eq!(session.selected_index(), Some(1), "nothing moves");
+        assert!(!session.can_go_back(), "the vanished target is dropped");
+        assert!(session.forward.is_empty());
+    }
+
+    #[test]
+    fn going_back_skips_vanished_targets_and_reaches_a_loaded_one() {
+        let (mut session, _) = loaded(chain());
+        assert_eq!(session.navigate_to(&CommitHash("b".into())), Some(1));
+        assert_eq!(session.navigate_to(&CommitHash("a".into())), Some(2));
+        assert_eq!(session.back.len(), 2);
+
+        // The refresh drops `c` but keeps `b`.
+        let load = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(
+            load.generation,
+            Ok(snapshot(vec![row("b", &["a"]), row("a", &[])])),
+        );
+        assert_eq!(session.go_back(), Some(CommitHash("b".into())));
+        assert!(
+            session.can_go_back(),
+            "`c` is still on the stack until reached"
+        );
+        assert_eq!(session.go_back(), None, "`c` is dropped on the way");
+        assert!(!session.can_go_back());
+        assert_eq!(session.selected_index(), Some(0), "`b` stays selected");
+        assert!(session.can_go_forward());
+    }
+
+    #[test]
+    fn a_refresh_forgets_an_in_flight_comparison_so_it_can_be_asked_for_again() {
+        let mut session = comparing_and_copied();
+        assert!(session.begin_comparison().is_some());
+        assert!(session.comparison_pending());
+
+        let load = session.begin_load(PathBuf::from("/repo"));
+        assert!(!session.comparison_pending());
+        session.apply_snapshot(load.generation, Err(GitFailure::new("git log", "fatal")));
+        assert_eq!(session.compare_ends(), Some((0, 1)), "the ends stay");
+        assert!(session.begin_comparison().is_some(), "and can be retried");
+    }
+
+    #[test]
+    fn navigating_to_a_folded_commit_unfolds_the_graph() {
+        let (mut session, _) = loaded(merge_history());
+        assert!(session.collapse(0));
+        assert_eq!(visible_oids(&session), vec!["m", "b", "a"]);
+
+        assert_eq!(session.navigate_to(&CommitHash("c".into())), Some(1));
+        assert_eq!(visible_oids(&session), vec!["m", "c", "b", "a"]);
+        assert_eq!(session.selected_visible_position(), Some(1));
+        assert_eq!(session.back, vec![CommitHash("m".into())]);
+
+        assert_eq!(session.go_back(), Some(CommitHash("m".into())));
+        assert_eq!(session.selected_index(), Some(0));
+    }
+
+    // Subjects, names and dates -------------------------------------------------
+
+    #[test]
+    fn subjects_split_into_a_known_verb_and_the_rest() {
+        assert_eq!(
+            split_subject("fix: broken thing"),
+            Some(("fix:", "broken thing"))
+        );
+        assert_eq!(
+            split_subject("Fix broken thing"),
+            Some(("Fix", "broken thing"))
+        );
+        assert_eq!(
+            split_subject("feat(parser)!: x"),
+            Some(("feat(parser)!:", "x"))
+        );
+        assert_eq!(split_subject("  add x"), Some(("add", "x")));
+        assert_eq!(split_subject("fix"), Some(("fix", "")));
+        assert_eq!(split_subject("unknown: thing"), None);
+        assert_eq!(split_subject("fixx: thing"), None);
+    }
+
+    #[test]
+    fn initials_take_the_first_and_the_last_word() {
+        assert_eq!(initials("Ada Lovelace"), "AL");
+        assert_eq!(initials("a b c"), "AC");
+        assert_eq!(initials("madonna"), "MA");
+        assert_eq!(initials("Ada"), "AD");
+        // A single word gives its first two letters, whatever the script.
+        assert_eq!(initials("单字"), "单字");
+        assert_eq!(initials(""), "");
+        assert_eq!(initials("  "), "");
+    }
+
+    #[test]
+    fn absolute_dates_keep_the_offset_they_were_written_in() {
+        assert_eq!(
+            format_absolute_date("2026-12-20T10:00:00+03:30"),
+            "2026-12-20 10:00 +03:30"
+        );
+        assert_eq!(
+            format_absolute_date("2026-12-20T08:05:00-05:00"),
+            "2026-12-20 08:05 -05:00"
+        );
+        assert_eq!(
+            format_absolute_date("2026-12-20T08:05:00Z"),
+            "2026-12-20 08:05 +00:00"
+        );
+        assert_eq!(format_absolute_date("not a date"), "not a date");
+    }
+
+    #[test]
+    fn own_commits_are_told_by_email_address() {
+        let (session, _) = loaded(chain());
+        assert_eq!(session.user_email(), None);
+        assert!(!session.is_own_commit(0), "no user.email configured");
+
+        let mut history = chain();
+        history[1].author_email = "Grace.Hopper@navy.mil".into();
+        let mut own = snapshot(history);
+        own.user_email = Some("Ada@Example.com".into());
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let load = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(load.generation, Ok(own));
+        assert_eq!(session.user_email(), Some("Ada@Example.com"));
+        assert!(
+            session.is_own_commit(0),
+            "the address compares case-insensitively"
+        );
+        assert!(!session.is_own_commit(1));
+        assert!(session.is_own_commit(2));
+        assert!(!session.is_own_commit(3), "no row there");
+    }
+
+    #[test]
+    fn a_body_counts_only_when_it_says_something() {
+        let mut history = chain();
+        history[0].body = "Explains why.\n".into();
+        history[1].body = "  \n\t".into();
+        let (session, _) = loaded(history);
+
+        assert!(session.has_body(0));
+        assert!(!session.has_body(1), "whitespace is not a body");
+        assert!(!session.has_body(2));
+        assert!(!session.has_body(3), "no row there");
+    }
+
+    #[test]
+    fn copied_labels_name_what_went_on_the_clipboard() {
+        assert_eq!(Copied::Oid.label(), "commit id");
+        assert_eq!(Copied::Subject.label(), "subject");
+        assert_eq!(Copied::Message.label(), "message");
+        assert_eq!(Copied::Author.label(), "author");
+    }
+
+    #[test]
+    fn the_copied_marker_lasts_until_the_selection_the_comparison_or_the_repository_moves() {
+        let (mut session, _) = loaded(chain());
+
+        session.mark_copied(Copied::Subject);
+        assert!(session.toggle_end(1));
+        assert_eq!(session.copied(), None, "a comparison change clears it");
+
+        session.mark_copied(Copied::Message);
+        let load = session.begin_load(PathBuf::from("/repo"));
+        assert_eq!(session.copied(), None, "a refresh clears it");
+        session.apply_snapshot(load.generation, Ok(snapshot(chain())));
+
+        session.mark_copied(Copied::Author);
+        assert!(session.select(Some(1)));
+        assert_eq!(session.copied(), None, "a selection move clears it");
     }
 }

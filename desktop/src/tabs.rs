@@ -11,11 +11,13 @@ use std::path::PathBuf;
 
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
-    Details, HistoryPage, Snapshot,
+    Comparison, Details, HistoryPage, Snapshot,
     discovery::{RepoId, Repository, WorktreeId},
 };
 
-use crate::state::{self, DetailsRequest, Generation, Outcome, PageRequest, Pane, Session};
+use crate::state::{
+    self, ComparisonRequest, DetailsRequest, Generation, Outcome, PageRequest, Pane, Session,
+};
 
 /// Closed tabs kept per window for reopening; older ones are forgotten.
 const MAX_CLOSED: usize = 20;
@@ -466,6 +468,17 @@ impl OpenWindows {
             .is_some_and(|tab| tab.session.apply_details(request, outcome))
     }
 
+    /// Applies a comparison response to `tab`; see [`Self::apply_snapshot`].
+    pub fn apply_comparison(
+        &mut self,
+        tab: TabId,
+        request: &ComparisonRequest,
+        outcome: Result<Comparison, GitFailure>,
+    ) -> bool {
+        self.tab_mut(tab)
+            .is_some_and(|tab| tab.session.apply_comparison(request, outcome))
+    }
+
     /// Moves a tab to the end of another window and focuses that window. The
     /// tab keeps its id and session.
     #[allow(dead_code)] // tab dragging arrives with the strip interactions
@@ -590,8 +603,13 @@ mod tests {
                 .map(|parent| CommitHash((*parent).to_string()))
                 .collect(),
             author: "Ada Lovelace".into(),
+            author_email: "ada@example.com".into(),
             date: "2026-12-20T10:00:00+00:00".into(),
+            committer: "Ada Lovelace".into(),
+            committer_email: "ada@example.com".into(),
+            committer_date: "2026-12-20T10:00:00+00:00".into(),
             subject: "Add the analysis engine".into(),
+            body: String::new(),
             decorations: String::new(),
         }
     }
@@ -607,6 +625,7 @@ mod tests {
             tips: Vec::new(),
             changes,
             has_more: false,
+            user_email: None,
         }
     }
 
@@ -625,8 +644,17 @@ mod tests {
 
     fn details_with(message: &str) -> Details {
         Details {
+            oid: CommitHash("a".into()),
             message: message.to_string(),
-            paths: Vec::new(),
+            author: "Ada Lovelace".into(),
+            author_email: "ada@example.com".into(),
+            author_date: "2026-12-20T10:00:00+00:00".into(),
+            committer: "Ada Lovelace".into(),
+            committer_email: "ada@example.com".into(),
+            committer_date: "2026-12-20T10:00:00+00:00".into(),
+            parents: Vec::new(),
+            files: Vec::new(),
+            parent: 0,
         }
     }
 

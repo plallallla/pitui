@@ -12,10 +12,10 @@ use gpui::{
 };
 use pitui_core::CommitHash;
 use pitui_git::GitFailure;
-use pitui_git::desktop::{HistoryPage, Snapshot, discovery::Repository};
+use pitui_git::desktop::{DiffEnd, HistoryPage, Snapshot, discovery::Repository};
 
 use crate::git_io;
-use crate::state::{self, Outcome, PageRequest, Pane, Session};
+use crate::state::{self, Copied, Outcome, PageRequest, Pane, Session};
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
 use crate::watcher::{POLL, WorktreeWatcher};
 
@@ -315,6 +315,7 @@ impl AppState {
         if self.windows.activate(tab) {
             self.windows.focus(window);
             self.sync_details(tab, cx);
+            self.sync_comparison(tab, cx);
             cx.notify();
         }
     }
@@ -347,6 +348,7 @@ impl AppState {
             return;
         };
         self.sync_details(tab, cx);
+        self.sync_comparison(tab, cx);
         cx.notify();
     }
 
@@ -446,12 +448,14 @@ impl AppState {
                     self.scroll_handle(tab).scroll_to_item(position, strategy);
                 }
                 self.sync_details(tab, cx);
+                self.sync_comparison(tab, cx);
                 cx.notify();
             }
             Outcome::Failed => {
                 // A refresh that kept its snapshot also kept its selection, but
-                // the details request it interrupted is gone, so ask again.
+                // the requests it interrupted are gone, so ask again.
                 self.sync_details(tab, cx);
+                self.sync_comparison(tab, cx);
                 cx.notify();
             }
         }
@@ -669,20 +673,303 @@ impl AppState {
     }
 
     pub(crate) fn copy_oid(&mut self, window: WindowId, cx: &mut Context<Self>) {
-        let Some(oid) = self
+        let oid = self
             .session(window)
             .and_then(|session| session.selected_oid())
-            .map(|oid| oid.0.clone())
-        else {
+            .map(|oid| oid.0.clone());
+        self.copy_text(window, oid, Copied::Oid, cx);
+    }
+
+    pub(crate) fn copy_subject(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let subject = self
+            .session(window)
+            .and_then(|session| session.selected_row())
+            .map(|row| row.subject.clone());
+        self.copy_text(window, subject, Copied::Subject, cx);
+    }
+
+    /// The whole message; the details hold it once loaded, until then the
+    /// subject and body the history row carries.
+    pub(crate) fn copy_message(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let message = self.session(window).and_then(|session| {
+            let row = session.selected_row()?;
+            Some(match session.details() {
+                Some(details) if details.oid == row.oid => details.message.clone(),
+                _ if row.has_body() => format!("{}\n\n{}", row.subject, row.body),
+                _ => row.subject.clone(),
+            })
+        });
+        self.copy_text(window, message, Copied::Message, cx);
+    }
+
+    pub(crate) fn copy_author(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let author = self
+            .session(window)
+            .and_then(|session| session.selected_row())
+            .map(|row| format!("{} <{}>", row.author, row.author_email));
+        self.copy_text(window, author, Copied::Author, cx);
+    }
+
+    fn copy_text(
+        &mut self,
+        window: WindowId,
+        text: Option<String>,
+        what: Copied,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = text else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(oid));
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
         if let Some(tab) = self.active_tab(window)
             && let Some(session) = self.session_mut(tab)
         {
-            session.mark_copied();
+            session.mark_copied(what);
         }
         cx.notify();
+    }
+
+    /// Folds or opens the details pane; a held preview ends with it.
+    pub(crate) fn toggle_details(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if let Some(session) = self.session_mut(tab) {
+            session.toggle_details();
+        }
+        cx.notify();
+    }
+
+    /// Space shows the details while it is held, pane open or not.
+    pub(crate) fn set_previewing(
+        &mut self,
+        window: WindowId,
+        previewing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_previewing(previewing));
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cycle_layout(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if let Some(session) = self.session_mut(tab) {
+            session.cycle_layout();
+        }
+        cx.notify();
+    }
+
+    /// `ratio` is the share of the column the commit list keeps.
+    pub(crate) fn set_details_ratio(
+        &mut self,
+        window: WindowId,
+        ratio: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_details_ratio(ratio));
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reset_details_ratio(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.reset_details_ratio());
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// ⌘/Ctrl-click on the row at `position`: the second end of a comparison.
+    pub(crate) fn toggle_end_at(
+        &mut self,
+        window: WindowId,
+        position: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.toggle_end(position));
+        if changed {
+            self.sync_comparison(tab, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn swap_ends(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.swap_ends());
+        if changed {
+            self.sync_comparison(tab, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_compare(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.clear_compare());
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Diff: the file list of a merge against another parent.
+    pub(crate) fn set_details_parent(
+        &mut self,
+        window: WindowId,
+        parent: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_details_parent(parent));
+        if changed {
+            self.sync_details(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Jumps to parent `parent` of the selected commit, remembering the way
+    /// back.
+    pub(crate) fn go_to_parent(&mut self, window: WindowId, parent: usize, cx: &mut Context<Self>) {
+        let target = self
+            .session(window)
+            .and_then(|session| session.selected_row())
+            .and_then(|row| row.parents.get(parent))
+            .cloned();
+        if let Some(target) = target {
+            self.jump_to(window, &target, cx);
+        }
+    }
+
+    /// Selects a commit that a link named, keeping the navigation history.
+    pub(crate) fn jump_to(&mut self, window: WindowId, oid: &CommitHash, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(index) = session.navigate_to(oid) else {
+            session.set_notice(Some(format!(
+                "{} is outside the loaded history. Load more history to reach it.",
+                oid.short()
+            )));
+            cx.notify();
+            return;
+        };
+        if let Some(position) = session.visible_position(index) {
+            self.scroll_handle(tab)
+                .scroll_to_item(position, ScrollStrategy::Center);
+        }
+        self.sync_details(tab, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn go_back(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.step_history(window, Session::go_back, cx);
+    }
+
+    pub(crate) fn go_forward(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.step_history(window, Session::go_forward, cx);
+    }
+
+    fn step_history(
+        &mut self,
+        window: WindowId,
+        step: fn(&mut Session) -> Option<CommitHash>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(_) = step(session) else {
+            return;
+        };
+        if let Some(position) = session.selected_visible_position() {
+            self.scroll_handle(tab)
+                .scroll_to_item(position, ScrollStrategy::Center);
+        }
+        self.sync_details(tab, cx);
+        cx.notify();
+    }
+
+    /// Escape clears the comparison first, then a held preview, then the
+    /// notice, so one key steps back through whatever is on top.
+    pub(crate) fn escape(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if session.clear_compare() || session.set_previewing(false) {
+            cx.notify();
+        } else if session.notice().is_some() {
+            session.set_notice(None);
+            cx.notify();
+        }
+    }
+
+    /// Requests the files of the comparison on screen unless they are already
+    /// shown or already in flight for its ends.
+    fn sync_comparison(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(request) = session.begin_comparison() else {
+            return;
+        };
+        let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        let base = DiffEnd::Commit(request.base.clone());
+        let target = DiffEnd::Commit(request.target.clone());
+        let task = cx.background_spawn(git_io::compare(root, base, target));
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                if app.windows.apply_comparison(tab, &request, outcome) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn retry_details(&mut self, window: WindowId, cx: &mut Context<Self>) {
@@ -723,7 +1010,7 @@ impl AppState {
             return;
         }
         let request = session.begin_details(oid.clone());
-        let task = cx.background_spawn(git_io::load_details(root, oid));
+        let task = cx.background_spawn(git_io::load_details(root, oid, request.parent));
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             _ = this.update(cx, |app, cx| {

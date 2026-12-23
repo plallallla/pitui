@@ -17,9 +17,15 @@ use crate::state::{Pane, Session};
 use crate::theme;
 use crate::workspace::Workspace;
 
-/// `session` is `None` while the window has no active tab.
-pub(crate) fn render_sidebar(session: Option<&Session>, cx: &Context<Workspace>) -> Div {
+/// `session` is `None` while the window has no active tab. The rail is the
+/// first stop of Tab's focus cycle, so it tracks a focus handle of its own.
+pub(crate) fn render_sidebar(
+    view: &Workspace,
+    session: Option<&Session>,
+    cx: &Context<Workspace>,
+) -> Div {
     div()
+        .track_focus(&view.sidebar_focus())
         .flex_none()
         .w(px(theme::SIDEBAR_WIDTH))
         .h_full()

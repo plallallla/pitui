@@ -2,17 +2,22 @@
 //! sidebar and the active pane. The Git state itself lives in [`AppState`],
 //! which every window shares; this view only reads it and forwards actions.
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Subscription, Window,
-    WindowId as NativeWindowId, div, prelude::*, px, rgb,
+    App, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    KeyUpEvent, Pixels, Subscription, Window, WindowId as NativeWindowId, div, prelude::*, px, rgb,
 };
+use pitui_core::CommitHash;
 
 use crate::app_state::{AppState, TabItem};
 use crate::changes::render_changes;
 use crate::history::render_history;
 use crate::keys::{
-    CloseTab, FoldAll, FoldMerge, NewTab, NewWindow, NextTab, OpenRepository, PreviousTab, Quit,
-    Refresh, ReopenTab, SelectNext, SelectPrev, UnfoldAll, UnfoldMerge,
+    CloseTab, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus, CycleFocusBack,
+    CycleLayout, Escape, FoldAll, FoldMerge, GoBack, GoForward, GoToParent, NewTab, NewWindow,
+    NextTab, OpenRepository, OpenReviewWindow, PreviousTab, Quit, Refresh, ReopenTab, SelectNext,
+    SelectPrev, SwapCompareEnds, ToggleDetails, UnfoldAll, UnfoldMerge,
 };
 use crate::ref_tree::Sort;
 use crate::sidebar::render_sidebar;
@@ -22,6 +27,15 @@ use crate::theme;
 
 pub struct Workspace {
     focus_handle: FocusHandle,
+    /// The three panes Tab cycles through; each focuses on click.
+    sidebar_focus: FocusHandle,
+    list_focus: FocusHandle,
+    details_focus: FocusHandle,
+    /// Bounds of the history column, measured at paint time: the layout
+    /// decision needs its width before the details are arranged.
+    column_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Bounds of the list/divider/details container, for the splitter drag.
+    split_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     window: WindowId,
     app: Entity<AppState>,
     title: String,
@@ -40,6 +54,11 @@ impl Workspace {
         let subscription = cx.observe(&app, |_, _, cx| cx.notify());
         Self {
             focus_handle: cx.focus_handle(),
+            sidebar_focus: cx.focus_handle(),
+            list_focus: cx.focus_handle(),
+            details_focus: cx.focus_handle(),
+            column_bounds: Rc::new(Cell::new(None)),
+            split_bounds: Rc::new(Cell::new(None)),
             window,
             app,
             title: String::new(),
@@ -49,6 +68,38 @@ impl Workspace {
 
     pub(crate) fn focus_handle(&self) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    pub(crate) fn sidebar_focus(&self) -> FocusHandle {
+        self.sidebar_focus.clone()
+    }
+
+    pub(crate) fn list_focus(&self) -> FocusHandle {
+        self.list_focus.clone()
+    }
+
+    pub(crate) fn details_focus(&self) -> FocusHandle {
+        self.details_focus.clone()
+    }
+
+    /// Bounds of the history column as last painted, if it was.
+    pub(crate) fn column_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.column_bounds.get()
+    }
+
+    /// Cell the history column writes its bounds into at paint time; a canvas
+    /// or prepaint listener keeps a clone.
+    pub(crate) fn column_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.column_bounds.clone()
+    }
+
+    /// Bounds of the list/divider/details container as last painted.
+    pub(crate) fn split_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.split_bounds.get()
+    }
+
+    pub(crate) fn split_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.split_bounds.clone()
     }
 
     pub(crate) fn session<'a>(&self, cx: &'a App) -> Option<&'a Session> {
@@ -112,7 +163,7 @@ impl Workspace {
     }
 
     fn render_toolbar(&self, cx: &Context<Self>) -> Div {
-        let (label, path, changes, loading) = {
+        let (label, path, changes, loading, can_back, can_forward, layout) = {
             let app = self.app.read(cx);
             match app.session(self.window) {
                 Some(session) => (
@@ -120,8 +171,19 @@ impl Workspace {
                     session.path_label(),
                     Some(session.working_tree_count()),
                     session.is_loading(),
+                    session.can_go_back(),
+                    session.can_go_forward(),
+                    session.layout().label(),
                 ),
-                None => ("No repository open".to_string(), String::new(), None, false),
+                None => (
+                    "No repository open".to_string(),
+                    String::new(),
+                    None,
+                    false,
+                    false,
+                    false,
+                    "Auto",
+                ),
             }
         };
         div()
@@ -167,6 +229,30 @@ impl Workspace {
                 } else {
                     format!("{} change{}", changes, if changes == 1 { "" } else { "s" })
                 })
+            }))
+            .children(can_back.then(|| {
+                theme::button(
+                    "go-back",
+                    "← Back",
+                    false,
+                    cx.listener(|view, _, _, cx| view.go_back(cx)),
+                )
+            }))
+            .children(can_forward.then(|| {
+                theme::button(
+                    "go-forward",
+                    "Forward →",
+                    false,
+                    cx.listener(|view, _, _, cx| view.go_forward(cx)),
+                )
+            }))
+            .children(self.app.read(cx).session(self.window).map(|_| {
+                theme::button(
+                    "cycle-layout",
+                    format!("Layout: {layout}"),
+                    false,
+                    cx.listener(|view, _, _, cx| view.cycle_layout(cx)),
+                )
             }))
             .child(theme::button(
                 "refresh",
@@ -561,6 +647,144 @@ impl Workspace {
         self.with_app(cx, |app, cx| app.copy_oid(window, cx));
     }
 
+    pub(crate) fn copy_subject(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.copy_subject(window, cx));
+    }
+
+    pub(crate) fn copy_message(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.copy_message(window, cx));
+    }
+
+    pub(crate) fn copy_author(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.copy_author(window, cx));
+    }
+
+    /// Folds or opens the details pane.
+    pub(crate) fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_details(window, cx));
+    }
+
+    /// Space shows the details while it is held.
+    pub(crate) fn set_previewing(&mut self, previewing: bool, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_previewing(window, previewing, cx));
+    }
+
+    /// Steps Auto → Vertical → Horizontal.
+    pub(crate) fn cycle_layout(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.cycle_layout(window, cx));
+    }
+
+    /// `ratio` is the share of the column the commit list keeps.
+    pub(crate) fn set_details_ratio(&mut self, ratio: f64, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_details_ratio(window, ratio, cx));
+    }
+
+    pub(crate) fn reset_details_ratio(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.reset_details_ratio(window, cx));
+    }
+
+    /// ⌘/Ctrl-click on the row at `position` makes it a comparison end.
+    pub(crate) fn toggle_end_at(&mut self, position: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_end_at(window, position, cx));
+    }
+
+    pub(crate) fn swap_ends(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.swap_ends(window, cx));
+    }
+
+    pub(crate) fn clear_compare(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.clear_compare(window, cx));
+    }
+
+    /// Shows the file list of a merge as diffed against parent `parent`.
+    pub(crate) fn set_details_parent(&mut self, parent: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_details_parent(window, parent, cx));
+    }
+
+    /// Jumps to parent `parent` of the selected commit.
+    pub(crate) fn go_to_parent(&mut self, parent: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.go_to_parent(window, parent, cx));
+    }
+
+    /// Selects the commit a link named, remembering the way back.
+    pub(crate) fn jump_to(&mut self, oid: &CommitHash, cx: &mut Context<Self>) {
+        let window = self.window;
+        let oid = oid.clone();
+        self.with_app(cx, move |app, cx| app.jump_to(window, &oid, cx));
+    }
+
+    pub(crate) fn go_back(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.go_back(window, cx));
+    }
+
+    pub(crate) fn go_forward(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.go_forward(window, cx));
+    }
+
+    /// Clears whatever sits on top: the comparison, a held preview, the notice.
+    pub(crate) fn escape(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.escape(window, cx));
+    }
+
+    /// Moves the keyboard focus between sidebar, commit list and details.
+    pub(crate) fn cycle_focus(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut stops = vec![self.sidebar_focus.clone(), self.list_focus.clone()];
+        if self
+            .session(cx)
+            .is_some_and(|session| session.details_visible())
+        {
+            stops.push(self.details_focus.clone());
+        }
+        let current = stops.iter().position(|stop| stop.is_focused(window));
+        let next = match current {
+            Some(current) => (current as isize + delta).rem_euclid(stops.len() as isize) as usize,
+            None => {
+                if delta < 0 {
+                    stops.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        stops[next].focus(window, cx);
+        cx.notify();
+    }
+
+    /// Shows the selected commit in a window of its own.
+    pub(crate) fn open_review(&mut self, cx: &mut Context<Self>) {
+        let Some((root, oid, parent)) = self.session(cx).and_then(|session| {
+            Some((
+                session.root()?.to_path_buf(),
+                session.selected_oid()?.clone(),
+                session.details_parent(),
+            ))
+        }) else {
+            return;
+        };
+        crate::review::open_review_window(root, oid, parent, cx);
+    }
+
     pub(crate) fn retry_details(&mut self, cx: &mut Context<Self>) {
         let window = self.window;
         self.with_app(cx, |app, cx| app.retry_details(window, cx));
@@ -653,6 +877,12 @@ impl Render for Workspace {
         if at_end {
             self.load_more(cx);
         }
+        // A window deactivated while Space was held never sees the key go up.
+        if !window.is_window_active()
+            && self.session(cx).is_some_and(|session| session.previewing())
+        {
+            self.set_previewing(false, cx);
+        }
         let (content, session) = {
             let app = self.app.read(cx);
             let session = app.session(self.window);
@@ -692,6 +922,38 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &UnfoldMerge, _, cx| view.toggle_fold(cx)))
             .on_action(cx.listener(|view, _: &FoldAll, _, cx| view.fold_all(cx)))
             .on_action(cx.listener(|view, _: &UnfoldAll, _, cx| view.unfold_all(cx)))
+            .on_action(cx.listener(|view, _: &ToggleDetails, _, cx| view.toggle_details(cx)))
+            .on_action(cx.listener(|view, _: &GoToParent, _, cx| view.go_to_parent(0, cx)))
+            .on_action(cx.listener(|view, _: &GoBack, _, cx| view.go_back(cx)))
+            .on_action(cx.listener(|view, _: &GoForward, _, cx| view.go_forward(cx)))
+            .on_action(cx.listener(|view, _: &SwapCompareEnds, _, cx| view.swap_ends(cx)))
+            .on_action(cx.listener(|view, _: &Escape, _, cx| view.escape(cx)))
+            .on_action(cx.listener(|view, _: &CopyOid, _, cx| view.copy_oid(cx)))
+            .on_action(cx.listener(|view, _: &CopySubject, _, cx| view.copy_subject(cx)))
+            .on_action(cx.listener(|view, _: &CopyMessage, _, cx| view.copy_message(cx)))
+            .on_action(cx.listener(|view, _: &CopyAuthor, _, cx| view.copy_author(cx)))
+            .on_action(cx.listener(|view, _: &OpenReviewWindow, _, cx| view.open_review(cx)))
+            .on_action(cx.listener(|view, _: &CycleLayout, _, cx| view.cycle_layout(cx)))
+            .on_action(
+                cx.listener(|view, _: &CycleFocus, window, cx| view.cycle_focus(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|view, _: &CycleFocusBack, window, cx| {
+                    view.cycle_focus(-1, window, cx)
+                }),
+            )
+            // Quick look: the details show while Space is down, whatever else
+            // has the focus inside the window.
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                if is_space(&event.keystroke) {
+                    view.set_previewing(true, cx);
+                }
+            }))
+            .on_key_up(cx.listener(|view, event: &KeyUpEvent, _, cx| {
+                if is_space(&event.keystroke) {
+                    view.set_previewing(false, cx);
+                }
+            }))
             .child(self.render_tabs(cx))
             .child(self.render_toolbar(cx))
             .children(self.render_banner(cx))
@@ -701,7 +963,7 @@ impl Render for Workspace {
                     .min_h(px(0.0))
                     .flex()
                     .flex_row()
-                    .child(render_sidebar(session, cx))
+                    .child(render_sidebar(self, session, cx))
                     .child(content),
             )
     }
@@ -711,4 +973,15 @@ impl Focusable for Workspace {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+/// The bare Space key, without a modifier that would make it another shortcut.
+fn is_space(keystroke: &gpui::Keystroke) -> bool {
+    let modifiers = &keystroke.modifiers;
+    keystroke.key == "space"
+        && !(modifiers.platform
+            || modifiers.control
+            || modifiers.alt
+            || modifiers.shift
+            || modifiers.function)
 }

@@ -6,10 +6,12 @@
 
 mod app_state;
 mod changes;
+mod details;
 mod git_io;
 mod history;
 mod keys;
 mod ref_tree;
+mod review;
 mod sidebar;
 mod state;
 mod tabs;

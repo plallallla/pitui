@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use pitui_core::CommitHash;
 use pitui_git::GitFailure;
-use pitui_git::desktop::{Details, HistoryPage, Snapshot, discovery::Repository};
+use pitui_git::desktop::{
+    Comparison, Details, DiffEnd, HistoryPage, Snapshot, discovery::Repository,
+};
 
 use crate::state::{LoadRequest, PageRequest};
 
@@ -45,6 +47,20 @@ pub async fn load_page(root: PathBuf, request: PageRequest) -> Result<HistoryPag
     )
 }
 
-pub async fn load_details(root: PathBuf, oid: CommitHash) -> Result<Details, GitFailure> {
-    pitui_git::desktop::details(&root, &oid)
+pub async fn load_details(
+    root: PathBuf,
+    oid: CommitHash,
+    parent: usize,
+) -> Result<Details, GitFailure> {
+    pitui_git::desktop::details(&root, &oid, parent)
+}
+
+/// Lists the files that differ between two ends; see
+/// [`pitui_git::desktop::compare`].
+pub async fn compare(
+    root: PathBuf,
+    base: DiffEnd,
+    target: DiffEnd,
+) -> Result<Comparison, GitFailure> {
+    pitui_git::desktop::compare(&root, &base, &target)
 }
