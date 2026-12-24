@@ -12,7 +12,8 @@ use pitui_core::CommitHash;
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
     CommitContext, CommitError, CommitReport, CommitRequest, Comparison, Details, DiffEnd,
-    HistoryPage, MAX_PATCH_BYTES, PatchOptions, PatchText, Snapshot, WriteReport, WriteRequest,
+    HistoryPage, InitError, InitOptions, InitReport, MAX_PATCH_BYTES, PatchOptions, PatchText,
+    RepoSummary, ScanError, ScanLimits, ScanOutcome, Snapshot, WriteReport, WriteRequest,
     discovery::Repository,
 };
 
@@ -95,6 +96,23 @@ pub async fn commit_context(root: PathBuf) -> Result<CommitContext, GitFailure> 
 /// hook rewrote, and the draft is never lost here.
 pub async fn commit(root: PathBuf, request: CommitRequest) -> Result<CommitReport, CommitError> {
     pitui_git::desktop::commit(&root, &request)
+}
+
+/// Everything the repository manager shows about the repository at `root`;
+/// see [`pitui_git::desktop::summary`].
+pub async fn summary(root: PathBuf) -> Result<RepoSummary, GitFailure> {
+    pitui_git::desktop::summary(&root)
+}
+
+/// Creates a repository in `path`, the one write of the repository manager;
+/// see [`pitui_git::desktop::init`].
+pub async fn init(path: PathBuf, options: InitOptions) -> Result<InitReport, InitError> {
+    pitui_git::desktop::init(&path, &options)
+}
+
+/// Looks for repositories under `root`; see [`pitui_git::desktop::scan`].
+pub async fn scan(root: PathBuf, limits: ScanLimits) -> Result<ScanOutcome, ScanError> {
+    pitui_git::desktop::scan(&root, &limits)
 }
 
 /// Loads the next page of the history chain on screen; see

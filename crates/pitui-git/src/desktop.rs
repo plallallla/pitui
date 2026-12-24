@@ -13,16 +13,27 @@
 
 pub mod commit;
 pub mod discovery;
+pub mod init;
 pub mod patch;
+pub mod scan;
+pub mod summary;
 pub mod writes;
 
 pub use commit::{
     CommitBlock, CommitContext, CommitError, CommitFailure, CommitHead, CommitReport,
     CommitRequest, SigningConfig, commit, commit_context,
 };
+pub use init::{InitError, InitOptions, InitReport, init};
 pub use patch::{
     MAX_PATCH_BYTES, PatchContext, PatchOptions, PatchText, file_sizes, patch, patch_with_limit,
     untracked, untracked_patch,
+};
+pub use scan::{
+    SKIPPED_DIRECTORY_NAMES, ScanError, ScanHit, ScanHitKind, ScanLimits, ScanOutcome, scan,
+};
+pub use summary::{
+    MAX_BRANCHES, MAX_README_BYTES, MAX_TAGS, Readme, RemoteKind, RemoteSummary, RepoSummary,
+    SummaryBranch, SummaryCommit, SummaryTag, Upstream, summary,
 };
 pub use writes::{
     IGNORE_TEMPLATES, IgnoreRule, IgnoreTemplate, StatusOptions, UntrackedMode, WriteReport,

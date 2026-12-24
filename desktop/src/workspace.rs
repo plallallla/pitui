@@ -5,9 +5,10 @@
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Div, Entity, EntityInputHandler, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, KeyUpEvent, Keystroke, Pixels, Point, ScrollStrategy, Subscription,
-    UTF16Selection, Window, WindowId as NativeWindowId, div, prelude::*, px, rgb,
+    App, Bounds, ClipboardItem, Context, Div, Entity, EntityInputHandler, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, KeyUpEvent, Keystroke, Pixels, Point,
+    ScrollStrategy, Subscription, UTF16Selection, Window, WindowId as NativeWindowId, div,
+    prelude::*, px, rgb,
 };
 use pitui_core::CommitHash;
 
@@ -21,9 +22,9 @@ use crate::history::render_history;
 use crate::keys::{
     CloseTab, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus, CycleFocusBack,
     CycleLayout, Escape, Find, FindNext, FindPrev, FoldAll, FoldMerge, GoBack, GoForward,
-    GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenRepository, OpenReviewWindow,
-    PreviousTab, Quit, Refresh, ReopenTab, SelectNext, SelectPrev, SwapCompareEnds, ToggleDetails,
-    ToggleStage, UnfoldAll, UnfoldMerge,
+    GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenManager, OpenRepository,
+    OpenReviewWindow, PreviousTab, Quit, Refresh, ReopenTab, SelectNext, SelectPrev,
+    SwapCompareEnds, ToggleDetails, ToggleStage, UnfoldAll, UnfoldMerge,
 };
 use crate::ref_tree::Sort;
 use crate::sidebar::render_sidebar;
@@ -390,6 +391,12 @@ impl Workspace {
                 true,
                 cx.listener(|view, _, _, cx| view.open_repository(false, cx)),
             ))
+            .child(theme::button(
+                "repositories",
+                "Repositories",
+                false,
+                cx.listener(|view, _, _, cx| view.open_manager(cx)),
+            ))
     }
 
     fn render_branch_badge(&self, cx: &Context<Self>) -> Option<Div> {
@@ -530,6 +537,12 @@ impl Workspace {
                         "Open Repository",
                         false,
                         cx.listener(|view, _, _, cx| view.open_repository(false, cx)),
+                    ))
+                    .child(theme::button(
+                        "open-manager",
+                        "Repositories",
+                        false,
+                        cx.listener(|view, _, _, cx| view.open_manager(cx)),
                     )),
             );
         }
@@ -628,6 +641,12 @@ impl Workspace {
                         true,
                         cx.listener(|view, _, _, cx| view.open_repository(false, cx)),
                     ))
+                    .child(theme::button(
+                        "empty-repositories",
+                        "Repositories",
+                        false,
+                        cx.listener(|view, _, _, cx| view.open_manager(cx)),
+                    ))
                     .when(can_retry, |this| {
                         this.child(theme::button(
                             "empty-retry",
@@ -655,6 +674,19 @@ impl Workspace {
     pub(crate) fn open_repository(&mut self, another: bool, cx: &mut Context<Self>) {
         let window = self.window;
         self.with_app(cx, |app, cx| app.open_repository(window, another, cx));
+    }
+
+    pub(crate) fn open_manager(&mut self, cx: &mut Context<Self>) {
+        self.with_app(cx, |app, cx| app.open_manager(cx));
+    }
+
+    /// Folders dropped on the window: the first is opened as if it was picked,
+    /// the rest are ignored.
+    pub(crate) fn dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        if let Some(path) = paths.0.first() {
+            let window = self.window;
+            self.with_app(cx, |app, cx| app.open_path(window, path.clone(), false, cx));
+        }
     }
 
     pub(crate) fn new_window(&mut self, cx: &mut Context<Self>) {
@@ -1885,6 +1917,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &CopyMessage, _, cx| view.copy_message(cx)))
             .on_action(cx.listener(|view, _: &CopyAuthor, _, cx| view.copy_author(cx)))
             .on_action(cx.listener(|view, _: &OpenReviewWindow, _, cx| view.open_review(cx)))
+            .on_action(cx.listener(|view, _: &OpenManager, _, cx| view.open_manager(cx)))
             .on_action(cx.listener(|view, _: &CycleLayout, _, cx| view.cycle_layout(cx)))
             .on_action(cx.listener(|view, _: &Find, window, cx| view.open_find(window, cx)))
             .on_action(cx.listener(|view, _: &FindNext, _, cx| view.find_jump(true, cx)))
@@ -1911,6 +1944,7 @@ impl Render for Workspace {
                     view.set_previewing(false, cx);
                 }
             }))
+            .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| view.dropped(paths, cx)))
             .child(self.render_tabs(cx))
             .child(self.render_toolbar(cx))
             .children(self.render_banner(cx))

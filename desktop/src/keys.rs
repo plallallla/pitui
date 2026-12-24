@@ -32,6 +32,7 @@ actions!(
         CopyMessage,
         CopyAuthor,
         OpenReviewWindow,
+        OpenManager,
         CycleLayout,
         CycleFocus,
         CycleFocusBack,
@@ -87,6 +88,7 @@ pub fn install(cx: &mut App) {
         copy_message,
         copy_author,
         review,
+        manager,
         layout,
     ) = (
         "cmd-d",
@@ -99,6 +101,7 @@ pub fn install(cx: &mut App) {
         "cmd-shift-c",
         "cmd-shift-a",
         "cmd-shift-o",
+        "cmd-shift-m",
         "cmd-shift-l",
     );
     #[cfg(not(target_os = "macos"))]
@@ -113,6 +116,7 @@ pub fn install(cx: &mut App) {
         copy_message,
         copy_author,
         review,
+        manager,
         layout,
     ) = (
         "ctrl-shift-d",
@@ -125,6 +129,7 @@ pub fn install(cx: &mut App) {
         "ctrl-shift-c",
         "ctrl-shift-a",
         "ctrl-shift-o",
+        "ctrl-shift-m",
         "ctrl-shift-l",
     );
     // Fork finds in the diff with ⌘F and steps through matches with ⌘G; the
@@ -162,6 +167,7 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(copy_message, CopyMessage, None),
         KeyBinding::new(copy_author, CopyAuthor, None),
         KeyBinding::new(review, OpenReviewWindow, None),
+        KeyBinding::new(manager, OpenManager, None),
         KeyBinding::new(layout, CycleLayout, None),
         KeyBinding::new("tab", CycleFocus, None),
         KeyBinding::new("shift-tab", CycleFocusBack, None),

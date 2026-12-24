@@ -3461,6 +3461,8 @@ dependencies = [
  "notify",
  "pitui-core",
  "pitui-git",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

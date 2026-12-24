@@ -330,7 +330,7 @@ impl OpenWindows {
         self.windows.iter().map(TabbedWindow::id)
     }
 
-    #[cfg(test)]
+    /// The window that had the focus last, if any.
     pub fn focused_id(&self) -> Option<WindowId> {
         self.focused
     }

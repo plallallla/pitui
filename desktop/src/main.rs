@@ -9,6 +9,7 @@ mod app_state;
 mod changes;
 mod commit_editor;
 mod commit_pane;
+mod config;
 mod details;
 mod diff_state;
 mod diff_view;
@@ -19,6 +20,8 @@ mod git_io;
 mod history;
 mod ignore_menu;
 mod keys;
+mod manager;
+mod manager_window;
 mod ref_tree;
 mod review;
 mod sidebar;
@@ -40,6 +43,8 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::app_state::AppState;
+use crate::manager::Manager;
+use crate::tabs::WindowId;
 use crate::workspace::Workspace;
 
 const WINDOW_TITLE: &str = "pitui Desktop";
@@ -50,14 +55,22 @@ fn main() {
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         keys::install(cx);
 
-        let app = cx.new(|_| AppState::new());
+        // The repository book is read before any window opens, so the first
+        // window's repository is recorded in it like every later one.
+        let manager = cx.new(|_| Manager::new(config::open()));
+        let app = cx.new(|_| AppState::new(manager));
         open_window(&app, Some(initial_target()), cx);
     });
 }
 
 /// Opens a native window over the shared state and, when `target` is given,
-/// resolves it into the window's first tab.
-pub(crate) fn open_window(app: &Entity<AppState>, target: Option<PathBuf>, cx: &mut App) {
+/// resolves it into the window's first tab. The window's id is returned before
+/// the native window is on screen, so a caller can open more in it.
+pub(crate) fn open_window(
+    app: &Entity<AppState>,
+    target: Option<PathBuf>,
+    cx: &mut App,
+) -> WindowId {
     let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
     let window = app.update(cx, |app, cx| app.new_window(cx));
     let view_app = app.clone();
@@ -97,6 +110,7 @@ pub(crate) fn open_window(app: &Entity<AppState>, target: Option<PathBuf>, cx: &
     if let Some(target) = target {
         app.update(cx, |app, cx| app.open_path(window, target, false, cx));
     }
+    window
 }
 
 /// The repository to open first: the first command line argument when present,

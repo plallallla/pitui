@@ -7,8 +7,9 @@
 use std::{collections::HashMap, path::PathBuf, time::Instant};
 
 use gpui::{
-    AppContext as _, ClipboardItem, Context, PathPromptOptions, ScrollStrategy,
-    UniformListScrollHandle, WindowId as NativeWindowId,
+    App, AppContext as _, Bounds, ClipboardItem, Context, Entity, PathPromptOptions,
+    ScrollStrategy, TitlebarOptions, UniformListScrollHandle, WindowBounds,
+    WindowId as NativeWindowId, WindowOptions, px, size,
 };
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
@@ -21,6 +22,8 @@ use crate::diff_view::DiffScrolls;
 use crate::drafts::Drafts;
 use crate::file_tree::{FileSort, FileView};
 use crate::git_io;
+use crate::manager::Manager;
+use crate::manager_window::ManagerWindow;
 use crate::state::{
     self, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome,
     PageRequest, Pane, Session,
@@ -46,6 +49,26 @@ pub struct AppState {
     /// when there is no data directory to keep them in, and then a draft lives
     /// only as long as its tab.
     drafts: Option<Drafts>,
+    /// The repository book behind the manager window, which every open of a
+    /// main window is recorded in whether or not that window is on screen.
+    manager: Entity<Manager>,
+    /// The manager window, of which there is at most one.
+    manager_window: Option<NativeWindowId>,
+}
+
+/// The title of the repository manager window.
+const MANAGER_TITLE: &str = "pitui — Repositories";
+
+/// Where a repository opened from the manager lands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpenHow {
+    /// The main window that had the focus last; its tab for the worktree, or
+    /// a new one.
+    FocusedWindow,
+    /// A second tab for the worktree in that window.
+    NewTab,
+    /// A window of its own.
+    NewWindow,
 }
 
 /// One tab of a window's strip as the strip draws it.
@@ -57,7 +80,7 @@ pub struct TabItem {
 }
 
 impl AppState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(manager: Entity<Manager>) -> Self {
         Self {
             windows: OpenWindows::empty(),
             scroll: HashMap::new(),
@@ -66,7 +89,94 @@ impl AppState {
             open_failure: None,
             watchers: HashMap::new(),
             drafts: Drafts::open().ok(),
+            manager,
+            manager_window: None,
         }
+    }
+
+    /// The repository book, for the manager window to read and the main
+    /// windows to record into.
+    pub(crate) fn manager(&self) -> Entity<Manager> {
+        self.manager.clone()
+    }
+
+    /// Opens the repository manager, or brings it forward when it is open.
+    pub(crate) fn open_manager(&mut self, cx: &mut Context<Self>) {
+        let open = self
+            .manager_window
+            .filter(|id| cx.windows().iter().any(|handle| handle.window_id() == *id));
+        if let Some(open) = open {
+            Self::raise(open, cx);
+            return;
+        }
+        self.manager_window = None;
+        let bounds = Bounds::centered(None, size(px(920.0), px(600.0)), cx);
+        let app = cx.entity();
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(MANAGER_TITLE.into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(680.0), px(420.0))),
+                app_id: Some("pitui-desktop".into()),
+                focus: true,
+                show: true,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| ManagerWindow::new(app.clone(), cx));
+                let handle = view.read(cx).focus_handle();
+                window.focus(&handle, cx);
+                let closing_app = app.clone();
+                window.on_window_should_close(cx, move |_, cx| {
+                    closing_app.update(cx, |app, cx| app.manager_closed(cx));
+                    true
+                });
+                view
+            },
+        );
+        cx.spawn(async move |this, cx| match opened.await {
+            Ok(handle) => {
+                _ = this.update(cx, |app, cx| {
+                    app.manager_window = Some(handle.window_id());
+                    cx.notify();
+                });
+            }
+            Err(error) => eprintln!("pitui: could not open the repository manager: {error:#}"),
+        })
+        .detach();
+    }
+
+    /// The manager window closed; the next request for it opens a new one.
+    pub(crate) fn manager_closed(&mut self, cx: &mut Context<Self>) {
+        self.manager_window = None;
+        cx.notify();
+    }
+
+    /// Opens the repository at `path` for the manager: in the main window that
+    /// had the focus last — brought forward — as a new tab of it or in a window
+    /// of its own, and in a new window when there is none. The manager already
+    /// counted this open in the book, so nothing is recorded here.
+    pub(crate) fn open_from_manager(
+        &mut self,
+        path: PathBuf,
+        how: OpenHow,
+        cx: &mut Context<Self>,
+    ) {
+        let window = match how {
+            OpenHow::NewWindow => None,
+            OpenHow::FocusedWindow | OpenHow::NewTab => self.windows.focused_id(),
+        };
+        let (window, another) = match window {
+            Some(window) => {
+                self.bring_to_front(window, cx);
+                (window, how == OpenHow::NewTab)
+            }
+            None => (crate::open_window(&cx.entity(), None, cx), false),
+        };
+        self.open_in(window, path, another, false, cx);
     }
 
     pub(crate) fn attach(&mut self, window: WindowId, native: NativeWindowId) {
@@ -147,9 +257,10 @@ impl AppState {
             .collect()
     }
 
-    /// Opens `path` in `window` after Git resolves it to a worktree. The tab
-    /// already showing that worktree, in any window, is brought forward unless
-    /// `another` asks for a second view of it.
+    /// Opens `path` in `window` after Git resolves it to a worktree, and records
+    /// the worktree in the repository book once it is. The tab already showing
+    /// that worktree, in any window, is brought forward unless `another` asks
+    /// for a second view of it.
     pub(crate) fn open_path(
         &mut self,
         window: WindowId,
@@ -157,12 +268,25 @@ impl AppState {
         another: bool,
         cx: &mut Context<Self>,
     ) {
+        self.open_in(window, path, another, true, cx);
+    }
+
+    /// [`Self::open_path`] without the book: the manager opens a repository it
+    /// already counted.
+    fn open_in(
+        &mut self,
+        window: WindowId,
+        path: PathBuf,
+        another: bool,
+        record: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.windows.focus(window);
         let task = cx.background_spawn(git_io::discover(path.clone()));
         cx.spawn(async move |this, cx| {
             let discovered = task.await;
             _ = this.update(cx, |app, cx| {
-                app.accept_discovered(window, path, another, discovered, cx)
+                app.accept_discovered(window, path, another, record, discovered, cx)
             });
         })
         .detach();
@@ -173,6 +297,7 @@ impl AppState {
         window: WindowId,
         path: PathBuf,
         another: bool,
+        record: bool,
         discovered: Result<Repository, GitFailure>,
         cx: &mut Context<Self>,
     ) {
@@ -205,6 +330,11 @@ impl AppState {
             }
         };
         self.open_failure = None;
+        if record {
+            self.manager.update(cx, |manager, _| {
+                manager.record_open(worktree.root.clone(), crate::manager::now());
+            });
+        }
         let tab = if another {
             self.windows.open_another(worktree)
         } else {
@@ -286,8 +416,13 @@ impl AppState {
         let Some(native) = self.native.get(&window) else {
             return;
         };
+        Self::raise(*native, cx);
+    }
+
+    /// Raises the native window `native` so the user sees it.
+    fn raise(native: NativeWindowId, cx: &mut App) {
         for handle in cx.windows() {
-            if handle.window_id() == *native {
+            if handle.window_id() == native {
                 _ = handle.update(cx, |_, native_window, _| native_window.activate_window());
             }
         }
