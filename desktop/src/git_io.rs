@@ -15,6 +15,7 @@ use pitui_git::desktop::{
     HistoryPage, InitError, InitOptions, InitReport, MAX_PATCH_BYTES, PatchOptions, PatchText,
     RepoSummary, ScanError, ScanLimits, ScanOutcome, Snapshot, WriteReport, WriteRequest,
     discovery::Repository,
+    search::{SearchError, SearchOutcome, SearchQuery},
 };
 
 /// The patch queries of `pitui_git::desktop::patch`, under a name of their
@@ -162,4 +163,13 @@ pub async fn patch(root: PathBuf, request: PatchRequest) -> Result<PatchText, Gi
         ignore_space: request.ignore_space,
     };
     patches::patch(&root, &target.base, &target.target, path, &options)
+}
+
+/// The commits of the worktree at `root` that match `query`; see
+/// [`pitui_git::desktop::search::search`]. Every field of the query is text
+/// the user typed and nothing else: the search crate treats none of it as a
+/// revision, a range, an option or a pathspec, and refuses what it cannot
+/// pass to Git before anything runs.
+pub async fn search(root: PathBuf, query: SearchQuery) -> Result<SearchOutcome, SearchError> {
+    pitui_git::desktop::search::search(&root, &query)
 }

@@ -1,5 +1,5 @@
 //! Left rail: pane navigation, the first-parent switch and the ref tree with
-//! its sections, folder groups, branches and tags.
+//! its sections, folder groups, branches and tags, under a filter field.
 //!
 //! [`crate::ref_tree::RefTree`] decides which rows exist and in what order;
 //! this module only draws them. Clicking a ref locates its tip in the history,
@@ -14,6 +14,7 @@ use pitui_core::{Branch, CommitHash, Tag};
 
 use crate::ref_tree::{RefRow, Section, Sort};
 use crate::state::{Pane, Session};
+use crate::text_input;
 use crate::theme;
 use crate::workspace::Workspace;
 
@@ -22,6 +23,7 @@ use crate::workspace::Workspace;
 pub(crate) fn render_sidebar(
     view: &Workspace,
     session: Option<&Session>,
+    window: &Window,
     cx: &Context<Workspace>,
 ) -> Div {
     div()
@@ -52,6 +54,14 @@ pub(crate) fn render_sidebar(
             session.map(Session::working_tree_count),
             cx,
         ))
+        .child(nav_row(
+            session.map(|session| session.pane),
+            Pane::Search,
+            "nav-search",
+            "Search",
+            session.map(|session| session.search().visible().len()),
+            cx,
+        ))
         .child(toggle_row(
             "nav-first-parent",
             "First Parent",
@@ -60,7 +70,32 @@ pub(crate) fn render_sidebar(
         ))
         .child(div().flex_none().h(px(8.0)))
         .child(refs_header(session, cx))
+        .children(session.map(|session| ref_filter(view, session, window, cx)))
         .child(ref_list(session, cx))
+}
+
+/// The filter over the ref tree: only the names holding its text stay, and
+/// the tree is whole again once the text is gone. Enter locates the first ref
+/// left, Escape hands the focus back to the rail, the text kept.
+fn ref_filter(
+    view: &Workspace,
+    session: &Session,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
+    let focus = view.ref_filter_focus();
+    let field = text_input::render_input(
+        session.ref_filter_input(),
+        "Filter refs",
+        &focus,
+        window,
+        cx,
+        |view: &mut Workspace,
+         keystroke: &gpui::Keystroke,
+         window: &mut Window,
+         cx: &mut Context<Workspace>| view.ref_filter_key(keystroke, window, cx),
+    );
+    div().flex_none().w_full().px_1().pb_1().child(field)
 }
 
 fn nav_row(

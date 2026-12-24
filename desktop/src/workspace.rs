@@ -23,10 +23,14 @@ use crate::keys::{
     CloseTab, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus, CycleFocusBack,
     CycleLayout, Escape, Find, FindNext, FindPrev, FoldAll, FoldMerge, GoBack, GoForward,
     GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenManager, OpenRepository,
-    OpenReviewWindow, PreviousTab, Quit, Refresh, ReopenTab, SelectNext, SelectPrev,
-    SwapCompareEnds, ToggleDetails, ToggleStage, UnfoldAll, UnfoldMerge,
+    OpenReviewWindow, PreviousTab, QuickBranch, QuickLaunch, Quit, Refresh, ReopenTab, SelectNext,
+    SelectPrev, ShowSearch, SwapCompareEnds, ToggleDetails, ToggleStage, UnfoldAll, UnfoldMerge,
 };
+use crate::palette::{self, Palette, render_palette};
+use crate::quick_launch::{LaunchId, LaunchItem, Outcome as LaunchOutcome};
 use crate::ref_tree::Sort;
+use crate::search_page::render_search;
+use crate::search_state::{SearchEdit, SearchField};
 use crate::sidebar::render_sidebar;
 use crate::state::{DetailsPage, IgnoreEdit, IgnoreKind, Pane, Session};
 use crate::tabs::{TabId, WindowId};
@@ -45,6 +49,31 @@ pub struct Workspace {
     file_filter_focus: FocusHandle,
     ignore_focus: FocusHandle,
     commit_focus: FocusHandle,
+    /// The filter field of the sidebar's refs.
+    ref_filter_focus: FocusHandle,
+    /// One handle per field of the search form, in [`SearchField::ALL`] order.
+    search_focus: Vec<FocusHandle>,
+    /// The results list of the search pane, where the arrow keys and Delete go.
+    results_focus: FocusHandle,
+    /// The query field of the palette.
+    palette_focus: FocusHandle,
+    /// The quick-launch palette, while it is open; `None` otherwise.
+    palette: Option<Palette>,
+    /// Where the focus was when the palette opened, to put it back there.
+    palette_return: Option<FocusHandle>,
+    /// The results list of the search pane, kept on screen while the
+    /// selection moves with the keyboard.
+    search_scroll: gpui::UniformListScrollHandle,
+    /// Whether the Recent menu of the search form is open. Purely a view
+    /// concern: the searches it lists belong to the session.
+    search_menu_open: bool,
+    /// Bounds of the search form's Recent button as last painted, for the
+    /// menu it opens.
+    search_recent_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Set when something showed the history pane from outside the list; the
+    /// next frame hands the list the focus, which may sit in a pane that is
+    /// no longer drawn.
+    list_focus_pending: bool,
     /// Bounds of the history column, measured at paint time: the layout
     /// decision needs its width before the details are arranged.
     column_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -98,6 +127,16 @@ impl Workspace {
             file_filter_focus: cx.focus_handle(),
             ignore_focus: cx.focus_handle(),
             commit_focus: cx.focus_handle(),
+            ref_filter_focus: cx.focus_handle(),
+            search_focus: SearchField::ALL.iter().map(|_| cx.focus_handle()).collect(),
+            results_focus: cx.focus_handle(),
+            palette_focus: cx.focus_handle(),
+            palette: None,
+            palette_return: None,
+            search_scroll: gpui::UniformListScrollHandle::new(),
+            search_menu_open: false,
+            search_recent_bounds: Rc::new(Cell::new(None)),
+            list_focus_pending: false,
             column_bounds: Rc::new(Cell::new(None)),
             split_bounds: Rc::new(Cell::new(None)),
             diff_bounds: Rc::new(Cell::new(None)),
@@ -153,6 +192,48 @@ impl Workspace {
 
     pub(crate) fn commit_focus(&self) -> FocusHandle {
         self.commit_focus.clone()
+    }
+
+    pub(crate) fn ref_filter_focus(&self) -> FocusHandle {
+        self.ref_filter_focus.clone()
+    }
+
+    /// The focus handle of one field of the search form.
+    pub(crate) fn search_focus(&self, field: SearchField) -> FocusHandle {
+        self.search_focus[field as usize].clone()
+    }
+
+    pub(crate) fn results_focus(&self) -> FocusHandle {
+        self.results_focus.clone()
+    }
+
+    pub(crate) fn palette_focus(&self) -> FocusHandle {
+        self.palette_focus.clone()
+    }
+
+    pub(crate) fn palette(&self) -> Option<&Palette> {
+        self.palette.as_ref()
+    }
+
+    /// Scroll handle of the search pane's results list.
+    pub(crate) fn search_scroll_handle(&self) -> gpui::UniformListScrollHandle {
+        self.search_scroll.clone()
+    }
+
+    /// Whether the Recent menu of the search form is open.
+    pub(crate) fn search_menu_open(&self) -> bool {
+        self.search_menu_open
+    }
+
+    /// Bounds of the search form's Recent button as last painted, if it was.
+    pub(crate) fn search_recent_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.search_recent_bounds.get()
+    }
+
+    /// Cell the search form's Recent button writes its bounds into at paint
+    /// time.
+    pub(crate) fn search_recent_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.search_recent_bounds.clone()
     }
 
     /// Whether the Recent menu of the commit pane is open.
@@ -546,6 +627,11 @@ impl Workspace {
                     )),
             );
         }
+        // A commit outside the loaded history is offered as the start of the
+        // walk; the notice that says so carries the button that takes it.
+        let offer = self
+            .session(cx)
+            .is_some_and(|session| session.scope_offer().is_some());
         notice.map(|notice| {
             div()
                 .flex_none()
@@ -569,6 +655,14 @@ impl Workspace {
                         .text_color(theme::text_muted())
                         .child(notice),
                 )
+                .children(offer.then(|| {
+                    theme::button(
+                        "show-history-from",
+                        "Show the history from here",
+                        false,
+                        cx.listener(|view, _, _, cx| view.show_history_from_offer(cx)),
+                    )
+                }))
                 .child(theme::button(
                     "dismiss",
                     "Dismiss",
@@ -830,7 +924,9 @@ impl Workspace {
     }
 
     /// Reveals a branch tip inside the loaded snapshot. This only moves the
-    /// selection: the desktop client never checks out a branch.
+    /// selection: the desktop client never checks out a branch. The history
+    /// pane is shown, so the list takes the focus on the next frame — the
+    /// focus may sit in a search field that is no longer drawn.
     pub(crate) fn locate_commit(
         &mut self,
         tip: &pitui_core::CommitHash,
@@ -841,6 +937,7 @@ impl Workspace {
         let tip = tip.clone();
         let branch = branch.to_string();
         self.with_app(cx, |app, cx| app.locate_commit(window, &tip, &branch, cx));
+        self.list_focus_pending = true;
     }
 
     pub(crate) fn copy_oid(&mut self, cx: &mut Context<Self>) {
@@ -937,16 +1034,411 @@ impl Workspace {
         self.with_app(cx, |app, cx| app.go_forward(window, cx));
     }
 
-    /// Clears whatever sits on top: the comparison, a held preview, the notice.
-    pub(crate) fn escape(&mut self, cx: &mut Context<Self>) {
-        let window = self.window;
-        self.with_app(cx, |app, cx| app.escape(window, cx));
+    /// Clears whatever sits on top: the palette, else the comparison, a held
+    /// preview, the notice. The palette goes first because it covers the
+    /// workspace; its own field reads Escape itself while it has the focus.
+    pub(crate) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+            return;
+        }
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.escape(window_id, cx));
     }
 
-    /// Moves the keyboard focus between the panes on screen: sidebar, commit
-    /// list, then the file column and the patch of the Changes page or of the
-    /// Local Changes pane, else the commit details, and in the Local Changes
-    /// pane last the commit editor.
+    // Quick launch -------------------------------------------------------------
+
+    /// Opens the palette over the workspace with the actions and the
+    /// repositories of the book, and remembers where the focus was. Opening
+    /// it again refreshes the items and keeps the query.
+    pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() {
+            self.palette_return = Some(
+                window
+                    .focused(cx)
+                    .unwrap_or_else(|| self.list_focus.clone()),
+            );
+        }
+        let items = self.launch_items(cx);
+        match self.palette.as_mut() {
+            Some(palette) => palette.launch_mut().set_items(items),
+            None => self.palette = Some(Palette::open(items)),
+        }
+        self.palette_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the palette and puts the focus back where it was when it
+    /// opened, or in the commit list when that place is gone.
+    pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_none() {
+            return;
+        }
+        let back = self
+            .palette_return
+            .take()
+            .unwrap_or_else(|| self.list_focus.clone());
+        back.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The root items of the palette: every action, then the repositories.
+    fn launch_items(&self, cx: &App) -> Vec<LaunchItem> {
+        let app = self.app.read(cx);
+        let mut items = palette::action_items(app);
+        items.extend(palette::repository_items(app, cx));
+        items
+    }
+
+    /// A key of the palette's field. The field consumes every key it knows;
+    /// what it did with the arrows, Enter and Esc is acted on here.
+    pub(crate) fn palette_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.field_key(keystroke, cx) else {
+            return;
+        };
+        let Some(outcome) = self
+            .palette
+            .as_mut()
+            .map(|palette| palette.launch_mut().key(key))
+        else {
+            return;
+        };
+        cx.notify();
+        match outcome {
+            LaunchOutcome::Chosen(item) => self.dispatch_launch(item, window, cx),
+            LaunchOutcome::Closed => self.close_palette(window, cx),
+            LaunchOutcome::Back | LaunchOutcome::Changed | LaunchOutcome::Ignored => {}
+        }
+        cx.stop_propagation();
+    }
+
+    /// The item at `position` of the ranking, as a click on its row chooses
+    /// it.
+    pub(crate) fn choose_launch(
+        &mut self,
+        position: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item = self.palette.as_ref().and_then(|palette| {
+            palette
+                .launch()
+                .ranked()
+                .get(position)
+                .and_then(|index| palette.launch().items().get(*index))
+                .cloned()
+        });
+        if let Some(item) = item {
+            self.dispatch_launch(item, window, cx);
+        }
+    }
+
+    /// Runs what the chosen item stands for. Everything but the branch
+    /// picker closes the palette first, so the focus is back in the
+    /// workspace before the action moves it on.
+    fn dispatch_launch(&mut self, item: LaunchItem, window: &mut Window, cx: &mut Context<Self>) {
+        match item.id {
+            LaunchId::Action("QuickBranch") => self.open_branch_picker(window, cx),
+            LaunchId::Action(name) => {
+                self.close_palette(window, cx);
+                self.run_action(name, window, cx);
+            }
+            LaunchId::Repository(path) => {
+                self.close_palette(window, cx);
+                let window_id = self.window;
+                self.with_app(cx, |app, cx| app.open_path(window_id, path, false, cx));
+            }
+            LaunchId::Branch(full_ref) => {
+                self.close_palette(window, cx);
+                self.locate_ref(&full_ref, cx);
+            }
+        }
+    }
+
+    /// The action a palette item named; the names are those of `keys.rs`,
+    /// and the palette's table lists no other.
+    fn run_action(&mut self, name: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        match name {
+            "OpenRepository" => self.open_repository(false, cx),
+            "NewTab" => self.open_repository(true, cx),
+            "NewWindow" => self.new_window(cx),
+            "CloseTab" => self.close_active_tab(cx),
+            "ReopenTab" => self.reopen_tab(cx),
+            "Refresh" => self.refresh(cx),
+            "AllCommits" => self.open_pane(Pane::History, window, cx),
+            "LocalChanges" => self.open_pane(Pane::Changes, window, cx),
+            "ShowSearch" => self.open_pane(Pane::Search, window, cx),
+            "ToggleDetails" => self.toggle_details(cx),
+            "Find" => self.open_find(window, cx),
+            "OpenManager" => self.open_manager(cx),
+            "OpenReviewWindow" => self.open_review(cx),
+            "CycleLayout" => self.cycle_layout(cx),
+            "PreviousTab" => self.cycle_tab(-1, cx),
+            "NextTab" => self.cycle_tab(1, cx),
+            "GoBack" => self.go_back(cx),
+            "GoForward" => self.go_forward(cx),
+            "CopyOid" => self.copy_oid(cx),
+            "CopySubject" => self.copy_subject(cx),
+            "CopyMessage" => self.copy_message(cx),
+            "CopyAuthor" => self.copy_author(cx),
+            "Quit" => cx.quit(),
+            _ => {}
+        }
+    }
+
+    /// Shows `pane` and puts the focus in its list, where the arrows work.
+    fn open_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_pane(pane, cx);
+        let list = if pane == Pane::Search {
+            self.results_focus()
+        } else {
+            self.list_focus()
+        };
+        list.focus(window, cx);
+    }
+
+    /// ⌘/Ctrl+B: the palette on its branch step, listing the branches of the
+    /// open repository with the current one first. A repository without any
+    /// says so in the banner instead of opening an empty list.
+    pub(crate) fn open_branch_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self
+            .session(cx)
+            .map(palette::branch_items)
+            .unwrap_or_default();
+        if items.is_empty() {
+            let window_id = self.window;
+            self.with_app(cx, |app, cx| {
+                app.notify(window_id, "This repository has no branches yet.", cx)
+            });
+            return;
+        }
+        if self.palette.is_none() {
+            self.open_palette(window, cx);
+        }
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        palette
+            .launch_mut()
+            .show_parameter("QuickBranch", "Branch".to_owned(), items);
+        self.palette_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Reveals the branch `full_ref` names in the history, as a click on the
+    /// sidebar's ref does; the desktop client never checks a branch out.
+    fn locate_ref(&mut self, full_ref: &str, cx: &mut Context<Self>) {
+        let found = self.session(cx).and_then(|session| {
+            session
+                .branches()
+                .iter()
+                .find(|branch| branch.full_ref == full_ref)
+                .map(|branch| (branch.head.clone(), branch.name.0.clone()))
+        });
+        if let Some((tip, name)) = found {
+            self.locate_commit(&tip, &name, cx);
+        }
+    }
+
+    // Commit search ------------------------------------------------------------
+
+    /// Starts the search the form describes; a refusal is a line on the pane.
+    /// Once the search is under way the results list takes the focus, so
+    /// the arrows step through the hits as they come.
+    pub(crate) fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.search(window_id, cx));
+        if self
+            .session(cx)
+            .is_some_and(|session| session.search().is_running())
+        {
+            self.results_focus.focus(window, cx);
+        }
+    }
+
+    /// Stops the search in flight; the hits on screen stay.
+    pub(crate) fn cancel_search(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.cancel_search(window_id, cx));
+    }
+
+    /// Selects the hit at `index` of the list and shows its details.
+    pub(crate) fn select_search_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.select_search_index(window_id, index, cx));
+        self.reveal_search_hit(cx);
+    }
+
+    /// Hides the selected hit from the list.
+    pub(crate) fn remove_search_hit(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.remove_search_hit(window_id, cx));
+        self.reveal_search_hit(cx);
+    }
+
+    fn reveal_search_hit(&self, cx: &App) {
+        if let Some(index) = self
+            .session(cx)
+            .map(|session| session.search().selected_index())
+        {
+            self.search_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        }
+    }
+
+    /// Switches the scope of the next search between the history of HEAD
+    /// and every branch.
+    pub(crate) fn set_search_all_branches(&mut self, all_branches: bool, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.set_search_all_branches(window_id, all_branches, cx)
+        });
+    }
+
+    /// Puts the recent search at `index` back into the form and closes the
+    /// menu it came from.
+    pub(crate) fn use_recent_search(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.use_recent_search(window_id, index, cx));
+        self.close_search_menu(window, cx);
+    }
+
+    /// Reveals the selected hit in the history, or offers to start the
+    /// history from it when it is not loaded.
+    pub(crate) fn locate_hit(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.locate_hit(window_id, cx));
+        self.follow_history_focus(cx);
+    }
+
+    /// Starts the history from the commit the banner offered.
+    pub(crate) fn show_history_from_offer(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.show_history_from_offer(window_id, cx));
+        self.follow_history_focus(cx);
+    }
+
+    /// The history pane was just shown from somewhere else, so the list takes
+    /// the focus on the next frame.
+    fn follow_history_focus(&mut self, cx: &App) {
+        if self
+            .session(cx)
+            .is_some_and(|session| session.pane() == Pane::History)
+        {
+            self.list_focus_pending = true;
+        }
+    }
+
+    /// Reveals a commit the details of a hit link to in the history: the
+    /// list here holds hits, not the commits around them.
+    pub(crate) fn locate_in_history(&mut self, oid: &CommitHash, cx: &mut Context<Self>) {
+        self.locate_commit(oid, "The commit", cx);
+    }
+
+    /// A key of the search field `field`. Tab steps to the next field and
+    /// shift-tab to the previous one — the binding under the form keeps the
+    /// key from cycling the focus out of the pane — Enter starts the search,
+    /// and Escape leaves the form for the results.
+    pub(crate) fn search_field_key(
+        &mut self,
+        field: SearchField,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if keystroke.key == "tab" {
+            let window_id = self.window;
+            self.with_app(cx, |app, cx| {
+                app.move_search_focus(window_id, !keystroke.modifiers.shift, cx)
+            });
+            self.focus_search_field(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let Some(key) = self.field_key(keystroke, cx) else {
+            return;
+        };
+        let window_id = self.window;
+        let edit = self.with_app(cx, |app, cx| {
+            app.search_field_key(window_id, field, key, cx)
+        });
+        cx.notify();
+        match edit {
+            SearchEdit::Submitted => self.search(window, cx),
+            SearchEdit::Escaped => self.results_focus.focus(window, cx),
+            SearchEdit::Changed | SearchEdit::None => {}
+        }
+        cx.stop_propagation();
+    }
+
+    /// Hands the focus to the field the form says is current.
+    fn focus_search_field(&self, window: &mut Window, cx: &mut App) {
+        if let Some(field) = self.session(cx).map(|session| session.search().focus()) {
+            self.search_focus(field).focus(window, cx);
+        }
+    }
+
+    /// A key of the sidebar's ref filter. Enter locates the first ref the
+    /// filter leaves; Escape hands the focus back to the sidebar, the field
+    /// keeping its text.
+    pub(crate) fn ref_filter_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.field_key(keystroke, cx) else {
+            return;
+        };
+        let window_id = self.window;
+        let edit = self.with_app(cx, |app, cx| app.ref_filter_key(window_id, key, cx));
+        cx.notify();
+        match edit {
+            crate::state::FindEdit::Submitted { .. } => {
+                let first = self.session(cx).and_then(|session| session.first_ref());
+                if let Some((tip, name)) = first {
+                    self.locate_commit(&tip, &name, cx);
+                }
+            }
+            crate::state::FindEdit::Escape => self.sidebar_focus.focus(window, cx),
+            crate::state::FindEdit::Changed | crate::state::FindEdit::Ignored => {}
+        }
+        cx.stop_propagation();
+    }
+
+    /// Opens the Recent menu of the search form, or closes it. The form
+    /// takes the focus either way: whatever is typed next belongs to a field.
+    pub(crate) fn toggle_search_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_menu_open = !self.search_menu_open;
+        self.focus_search_field(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the Recent menu and hands the focus back to the form.
+    pub(crate) fn close_search_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_menu_open {
+            return;
+        }
+        self.search_menu_open = false;
+        self.focus_search_field(window, cx);
+        cx.notify();
+    }
+
+    /// Moves the keyboard focus between the panes on screen: sidebar, the
+    /// refs filter, the commit list — or the search form, one stop for all its
+    /// fields, and the results — then the file column and the patch of the
+    /// Changes page or of the Local Changes pane, else the commit details, and
+    /// in the Local Changes pane last the commit editor.
     pub(crate) fn cycle_focus(
         &mut self,
         delta: isize,
@@ -954,11 +1446,31 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let session = self.session(cx);
-        let in_changes = session.is_some_and(|session| session.pane == Pane::Changes);
+        let pane = session.map(|session| session.pane);
+        let in_search = pane == Some(Pane::Search);
+        let in_changes = pane == Some(Pane::Changes);
         let patch_shown = session.is_some_and(|session| {
             session.pane == Pane::Changes || session.details_page() == DetailsPage::Changes
         });
-        let mut stops = vec![self.sidebar_focus.clone(), self.list_focus.clone()];
+        let mut stops = vec![self.sidebar_focus.clone()];
+        if session.is_some() {
+            stops.push(self.ref_filter_focus.clone());
+        }
+        // The search form is one stop whichever of its fields has the focus;
+        // Tab inside it steps between the fields themselves.
+        let form_stop = stops.len();
+        let in_form = in_search
+            && self
+                .search_focus
+                .iter()
+                .any(|focus| focus.is_focused(window));
+        if in_search {
+            let field = session.map_or(SearchField::Message, |session| session.search().focus());
+            stops.push(self.search_focus(field));
+            stops.push(self.results_focus.clone());
+        } else {
+            stops.push(self.list_focus.clone());
+        }
         if patch_shown && session.is_some_and(|session| !session.files().is_empty()) {
             stops.push(self.files_focus.clone());
             stops.push(self.diff_focus.clone());
@@ -968,7 +1480,10 @@ impl Workspace {
         if in_changes {
             stops.push(self.commit_focus.clone());
         }
-        let current = stops.iter().position(|stop| stop.is_focused(window));
+        let current = stops
+            .iter()
+            .position(|stop| stop.is_focused(window))
+            .or(in_form.then_some(form_stop));
         let next = match current {
             Some(current) => (current as isize + delta).rem_euclid(stops.len() as isize) as usize,
             None => {
@@ -983,12 +1498,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Shows the selected commit in a window of its own.
+    /// Shows the commit the details are about — the selected history row or
+    /// the selected search hit — in a window of its own.
     pub(crate) fn open_review(&mut self, cx: &mut Context<Self>) {
         let Some((root, oid, parent)) = self.session(cx).and_then(|session| {
             Some((
                 session.root()?.to_path_buf(),
-                session.selected_oid()?.clone(),
+                session.details_target()?,
                 session.details_parent(),
             ))
         }) else {
@@ -1003,7 +1519,7 @@ impl Workspace {
     }
 
     /// Up and down move the file column while it has the focus, else the
-    /// commit list.
+    /// commit list — or the hits of the search pane, which are kept on screen.
     pub(crate) fn move_selection(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
         if self.files_focus.is_focused(window) {
             let window = self.window;
@@ -1012,6 +1528,7 @@ impl Workspace {
         } else {
             let window = self.window;
             self.with_app(cx, |app, cx| app.move_selection(window, delta, cx));
+            self.reveal_search_hit(cx);
         }
     }
 
@@ -1848,19 +2365,28 @@ impl Render for Workspace {
             self.set_previewing(false, cx);
         }
         self.sync_diff_view(window, cx);
-        let (content, session) = {
+        // The history pane may have been shown from outside the list, leaving
+        // the focus in a pane that is gone; the list takes it back.
+        if std::mem::take(&mut self.list_focus_pending) {
+            self.list_focus.focus(window, cx);
+        }
+        let (sidebar, content) = {
             let app = self.app.read(cx);
             let session = app.session(self.window);
             let content = match session.filter(|session| session.snapshot().is_some()) {
                 Some(session) => match session.pane {
                     Pane::History => render_history(self, session, window, cx).into_any_element(),
                     Pane::Changes => render_changes(self, session, window, cx).into_any_element(),
+                    Pane::Search => render_search(self, session, window, cx).into_any_element(),
                 },
                 None => self.render_empty(cx).into_any_element(),
             };
-            (content, session)
+            let sidebar = render_sidebar(self, session, window, cx);
+            (sidebar, content)
         };
+        let palette_open = self.palette.is_some();
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1911,7 +2437,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &GoBack, _, cx| view.go_back(cx)))
             .on_action(cx.listener(|view, _: &GoForward, _, cx| view.go_forward(cx)))
             .on_action(cx.listener(|view, _: &SwapCompareEnds, _, cx| view.swap_ends(cx)))
-            .on_action(cx.listener(|view, _: &Escape, _, cx| view.escape(cx)))
+            .on_action(cx.listener(|view, _: &Escape, window, cx| view.escape(window, cx)))
+            // ⌘/Ctrl+P and ⌘/Ctrl+B open the palette over the workspace;
+            // ⌘/Ctrl+Shift+F the search pane.
+            .on_action(
+                cx.listener(|view, _: &QuickLaunch, window, cx| view.open_palette(window, cx)),
+            )
+            .on_action(
+                cx.listener(|view, _: &QuickBranch, window, cx| {
+                    view.open_branch_picker(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|view, _: &ShowSearch, _, cx| view.show_pane(Pane::Search, cx)))
             .on_action(cx.listener(|view, _: &CopyOid, _, cx| view.copy_oid(cx)))
             .on_action(cx.listener(|view, _: &CopySubject, _, cx| view.copy_subject(cx)))
             .on_action(cx.listener(|view, _: &CopyMessage, _, cx| view.copy_message(cx)))
@@ -1954,9 +2491,12 @@ impl Render for Workspace {
                     .min_h(px(0.0))
                     .flex()
                     .flex_row()
-                    .child(render_sidebar(self, session, cx))
+                    .child(sidebar)
                     .child(content),
             )
+            // The palette goes last so it paints over everything, dimmed
+            // backdrop included.
+            .children(palette_open.then(|| render_palette(self, window, cx)))
     }
 }
 

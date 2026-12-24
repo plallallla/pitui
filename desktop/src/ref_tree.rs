@@ -353,14 +353,12 @@ impl RefTree {
         self.sort = sort;
     }
 
-    #[allow(dead_code)] // the name filter arrives with the search field (1E)
     pub fn filter(&self) -> &str {
         &self.filter
     }
 
     /// Narrows every section to the names containing `filter`, ignoring case.
     /// An empty string shows the full tree again.
-    #[allow(dead_code)] // the name filter arrives with the search field (1E)
     pub fn set_filter(&mut self, filter: &str) {
         self.filter = filter.to_string();
     }

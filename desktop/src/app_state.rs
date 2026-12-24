@@ -24,6 +24,7 @@ use crate::file_tree::{FileSort, FileView};
 use crate::git_io;
 use crate::manager::Manager;
 use crate::manager_window::ManagerWindow;
+use crate::search_state::{SEARCH_LIMIT, SearchEdit, SearchField, SearchRequest};
 use crate::state::{
     self, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome,
     PageRequest, Pane, Session,
@@ -54,6 +55,10 @@ pub struct AppState {
     manager: Entity<Manager>,
     /// The manager window, of which there is at most one.
     manager_window: Option<NativeWindowId>,
+    /// How many tabs were closed and not reopened yet, across every window:
+    /// what the palette's "Reopen Closed Tab" is offered on. Only a count is
+    /// kept here; the closed tabs themselves belong to the window strips.
+    closed_tabs: usize,
 }
 
 /// The title of the repository manager window.
@@ -91,6 +96,7 @@ impl AppState {
             drafts: Drafts::open().ok(),
             manager,
             manager_window: None,
+            closed_tabs: 0,
         }
     }
 
@@ -98,6 +104,11 @@ impl AppState {
     /// windows to record into.
     pub(crate) fn manager(&self) -> Entity<Manager> {
         self.manager.clone()
+    }
+
+    /// Whether a closed tab is waiting to be reopened in some window.
+    pub(crate) fn can_reopen(&self) -> bool {
+        self.closed_tabs > 0
     }
 
     /// Opens the repository manager, or brings it forward when it is open.
@@ -199,7 +210,18 @@ impl AppState {
                 self.watchers.remove(&tab.id);
             }
         }
+        let tabs = self
+            .windows
+            .window(window)
+            .map_or(0, |strip| strip.tabs().len());
         self.windows.window_closed(window);
+        // The tabs of the closed window are reopenable in its successor, as
+        // long as one is left to hold them.
+        if self.windows.focused_id().is_some() {
+            self.closed_tabs += tabs;
+        } else {
+            self.closed_tabs = 0;
+        }
         self.native.remove(&window);
         if self
             .open_failure
@@ -487,6 +509,7 @@ impl AppState {
             self.scroll.remove(&tab);
             self.diff_scrolls.remove(&tab);
             self.watchers.remove(&tab);
+            self.closed_tabs += 1;
             cx.notify();
         }
     }
@@ -496,6 +519,7 @@ impl AppState {
         let Some(tab) = self.windows.reopen_closed() else {
             return;
         };
+        self.closed_tabs = self.closed_tabs.saturating_sub(1);
         self.scroll.insert(tab, UniformListScrollHandle::new());
         self.diff_scrolls.insert(tab, DiffScrolls::default());
         self.load(tab, cx);
@@ -677,9 +701,266 @@ impl AppState {
         };
         if session.pane != pane {
             session.show_pane(pane);
+            // The pane shows another commit now — a hit's details in place of
+            // the history row's, or the other way round — so it asks for them.
+            self.sync_details(tab, cx);
             self.sync_patch(tab, cx);
             cx.notify();
         }
+    }
+
+    /// Starts the search the form describes, unless it was refused; the answer
+    /// lands through [`Self::run_search`]. A refusal is a failure line on the
+    /// pane, so the view re-renders either way.
+    pub(crate) fn search(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(request) = session.begin_search() else {
+            cx.notify();
+            return;
+        };
+        self.run_search(tab, request, cx);
+    }
+
+    /// Stops the search in flight; its answer is dropped when it comes.
+    pub(crate) fn cancel_search(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if let Some(session) = self.session_mut(tab) {
+            session.cancel_search();
+        }
+        cx.notify();
+    }
+
+    /// Runs one search request; a late answer is dropped by the session. The
+    /// query is built by the state layer from the text the user typed, and
+    /// nothing here adds a revision, an option or a pathspec to it.
+    fn run_search(&mut self, tab: TabId, request: SearchRequest, cx: &mut Context<Self>) {
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let query = request.terms.to_git_query(SEARCH_LIMIT);
+        let task = cx.background_spawn(git_io::search(root, query));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                let Some(session) = app.session_mut(tab) else {
+                    return;
+                };
+                if session.apply_search(&request, outcome.map_err(|error| error.to_string())) {
+                    app.sync_details(tab, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Moves the selection among the hits of the search pane and loads the
+    /// details of the hit landed on.
+    pub(crate) fn select_search_hit(
+        &mut self,
+        window: WindowId,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if session.pane != Pane::Search || !session.select_search_hit(delta) {
+            return;
+        }
+        self.sync_details(tab, cx);
+        cx.notify();
+    }
+
+    /// Selects the hit at `index` of the list and shows its details; a click
+    /// or a double-click on a row starts here.
+    pub(crate) fn select_search_index(
+        &mut self,
+        window: WindowId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if !session.select_search_index(index) {
+            return;
+        }
+        self.sync_details(tab, cx);
+        cx.notify();
+    }
+
+    /// Removes the selected hit from the list and shows the details of the
+    /// hit that takes its place.
+    pub(crate) fn remove_search_hit(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if session.pane != Pane::Search || !session.remove_search_hit() {
+            return;
+        }
+        self.sync_details(tab, cx);
+        cx.notify();
+    }
+
+    /// Switches the search between the history of HEAD and every branch; the
+    /// next search walks the other scope.
+    pub(crate) fn set_search_all_branches(
+        &mut self,
+        window: WindowId,
+        all_branches: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self
+            .active_tab(window)
+            .and_then(|tab| self.session_mut(tab))
+        else {
+            return;
+        };
+        session.set_search_all_branches(all_branches);
+        cx.notify();
+    }
+
+    /// Puts the recent search at `index` back into the form.
+    pub(crate) fn use_recent_search(
+        &mut self,
+        window: WindowId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self
+            .active_tab(window)
+            .and_then(|tab| self.session_mut(tab))
+        else {
+            return;
+        };
+        if session.use_recent_search(index) {
+            cx.notify();
+        }
+    }
+
+    /// One key for the search field the platform focused; the form keeps its
+    /// own field focus in step with it, so Tab steps on from the field that
+    /// was clicked.
+    pub(crate) fn search_field_key(
+        &mut self,
+        window: WindowId,
+        field: SearchField,
+        key: Key,
+        cx: &mut Context<Self>,
+    ) -> SearchEdit {
+        let Some(session) = self
+            .active_tab(window)
+            .and_then(|tab| self.session_mut(tab))
+        else {
+            return SearchEdit::None;
+        };
+        session.focus_search_field(field);
+        let edit = session.search_field_key(key);
+        cx.notify();
+        edit
+    }
+
+    /// Steps the search form's field focus the way Tab does; the view focuses
+    /// the field that follows.
+    pub(crate) fn move_search_focus(
+        &mut self,
+        window: WindowId,
+        backward: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self
+            .active_tab(window)
+            .and_then(|tab| self.session_mut(tab))
+        else {
+            return;
+        };
+        session.move_search_focus(backward);
+        cx.notify();
+    }
+
+    /// One key for the filter field of the sidebar's refs; see
+    /// [`Session::ref_filter_key`].
+    pub(crate) fn ref_filter_key(
+        &mut self,
+        window: WindowId,
+        key: Key,
+        cx: &mut Context<Self>,
+    ) -> FindEdit {
+        let Some(session) = self
+            .active_tab(window)
+            .and_then(|tab| self.session_mut(tab))
+        else {
+            return FindEdit::Ignored;
+        };
+        let edit = session.ref_filter_key(key);
+        cx.notify();
+        edit
+    }
+
+    /// Shows `message` in the banner of the window, as a notice to dismiss.
+    pub(crate) fn notify(&mut self, window: WindowId, message: &str, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .active_tab(window)
+            .and_then(|tab| self.session_mut(tab))
+        else {
+            return;
+        };
+        session.set_notice(Some(message.to_string()));
+        cx.notify();
+    }
+
+    /// Reveals the selected hit in the history: selects it when it is loaded,
+    /// else offers to start the history from it.
+    pub(crate) fn locate_hit(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(oid) = self.session(window).and_then(|session| {
+            session
+                .search()
+                .selected_hit()
+                .map(|hit| CommitHash(hit.oid.clone()))
+        }) else {
+            return;
+        };
+        self.locate_commit(window, &oid, "The commit", cx);
+    }
+
+    /// Starts the history from the commit the notice offered: the walk is
+    /// limited to it and the history pane shows its commits.
+    pub(crate) fn show_history_from_offer(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(oid) = self
+            .session_mut(tab)
+            .and_then(|session| session.take_scope_offer())
+        else {
+            return;
+        };
+        // A complete object id is a legal starting point: `pitui_git` accepts
+        // one like a ref name, and it names exactly the commit located.
+        self.set_scope(window, Some(vec![oid.0]), cx);
+        self.show_pane(window, Pane::History, cx);
+        cx.notify();
     }
 
     /// `position` is a row of the list as drawn, folded rows not counted.
@@ -811,8 +1092,10 @@ impl AppState {
         }
     }
 
-    /// Reveals a branch tip inside the loaded snapshot. This only moves the
-    /// selection: the desktop client never checks out a branch.
+    /// Reveals a branch tip or a search hit inside the loaded snapshot. This
+    /// only moves the selection: the desktop client never checks out a branch.
+    /// A commit outside the loaded history is offered as the starting point of
+    /// the walk instead.
     pub(crate) fn locate_commit(
         &mut self,
         window: WindowId,
@@ -832,10 +1115,13 @@ impl AppState {
             Some(_) => session.set_notice(None),
             None => {
                 let loaded = session.history().len();
-                session.set_notice(Some(format!(
-                    "{branch} points at {}, which is outside the {loaded} loaded commits. Load more history to reach it.",
-                    tip.short()
-                )));
+                session.offer_scope(
+                    tip.clone(),
+                    format!(
+                        "{branch} is at {}, which is outside the {loaded} loaded commits.",
+                        tip.short()
+                    ),
+                );
             }
         }
         if let Some(index) = index {
@@ -854,12 +1140,22 @@ impl AppState {
         cx.notify();
     }
 
+    /// Moves the selection by rows of the list on screen: the history, or the
+    /// hits of the search pane.
     pub(crate) fn move_selection(
         &mut self,
         window: WindowId,
         delta: isize,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .session(window)
+            .is_some_and(|session| session.pane() == Pane::Search)
+        {
+            let step = delta.clamp(i32::MIN as isize, i32::MAX as isize) as i32;
+            self.select_search_hit(window, step, cx);
+            return;
+        }
         let Some(tab) = self.active_tab(window) else {
             return;
         };
@@ -880,19 +1176,21 @@ impl AppState {
         cx.notify();
     }
 
+    /// The four copy actions name the commit the pane shows: the selected
+    /// history row, or the selected hit while the search pane is on screen.
     pub(crate) fn copy_oid(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let oid = self
             .session(window)
-            .and_then(|session| session.selected_oid())
-            .map(|oid| oid.0.clone());
+            .and_then(Session::commit_text)
+            .map(|commit| commit.oid.0);
         self.copy_text(window, oid, Copied::Oid, cx);
     }
 
     pub(crate) fn copy_subject(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let subject = self
             .session(window)
-            .and_then(|session| session.selected_row())
-            .map(|row| row.subject.clone());
+            .and_then(Session::commit_text)
+            .map(|commit| commit.subject);
         self.copy_text(window, subject, Copied::Subject, cx);
     }
 
@@ -900,11 +1198,13 @@ impl AppState {
     /// subject and body the history row carries.
     pub(crate) fn copy_message(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let message = self.session(window).and_then(|session| {
-            let row = session.selected_row()?;
+            let commit = session.commit_text()?;
             Some(match session.details() {
-                Some(details) if details.oid == row.oid => details.message.clone(),
-                _ if row.has_body() => format!("{}\n\n{}", row.subject, row.body),
-                _ => row.subject.clone(),
+                Some(details) if details.oid == commit.oid => details.message.clone(),
+                _ if !commit.body.trim().is_empty() => {
+                    format!("{}\n\n{}", commit.subject, commit.body)
+                }
+                _ => commit.subject.clone(),
             })
         });
         self.copy_text(window, message, Copied::Message, cx);
@@ -913,8 +1213,8 @@ impl AppState {
     pub(crate) fn copy_author(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let author = self
             .session(window)
-            .and_then(|session| session.selected_row())
-            .map(|row| format!("{} <{}>", row.author, row.author_email));
+            .and_then(Session::commit_text)
+            .map(|commit| format!("{} <{}>", commit.author, commit.author_email));
         self.copy_text(window, author, Copied::Author, cx);
     }
 
@@ -1217,13 +1517,14 @@ impl AppState {
         cx.notify();
     }
 
-    /// Requests the details of the selected commit unless they are already on
+    /// Requests the details of the commit the pane shows — the selected row,
+    /// or the selected hit of the search pane — unless they are already on
     /// screen or already in flight for it.
     fn sync_details(&mut self, tab: TabId, cx: &mut Context<Self>) {
         let Some(session) = self.session_mut(tab) else {
             return;
         };
-        let Some(oid) = session.selected_oid().cloned() else {
+        let Some(oid) = session.details_target() else {
             session.clear_details();
             return;
         };

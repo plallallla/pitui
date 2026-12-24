@@ -18,13 +18,14 @@ use pitui_git::GitFailure;
 use pitui_git::desktop::{
     ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead, CommitReport, CommitRequest,
     Comparison, Details, DiffEnd, HistoryPage, HistoryRow, IgnoreRule, PatchText, SigningConfig,
-    Snapshot, StatusOptions, UntrackedMode, WriteReport, WriteRequest,
+    Snapshot, StatusOptions, UntrackedMode, WriteReport, WriteRequest, search::SearchOutcome,
 };
 
 use crate::commit_editor::Editor;
 use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
 use crate::file_tree::{FileEntry, FileGroup, FileTree};
 use crate::ref_tree::RefTree;
+use crate::search_state::{SearchEdit, SearchRequest, SearchState};
 use crate::text_input::TextInput;
 
 /// Rows fetched per history request.
@@ -52,6 +53,9 @@ pub enum Pane {
     #[default]
     History,
     Changes,
+    /// The commit search: its form, the hits and the details of the one
+    /// selected.
+    Search,
 }
 
 /// Which page the details pane of a commit shows: the commit itself, or the
@@ -71,6 +75,18 @@ pub enum FindEdit {
     Changed,
     Submitted { backward: bool },
     Escape,
+}
+
+/// The commit a copy action names: enough of a history row or of a search hit
+/// to copy its id, subject, message or author. A hit carries no body until
+/// Git loaded its details.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommitText {
+    pub oid: CommitHash,
+    pub subject: String,
+    pub author: String,
+    pub author_email: String,
+    pub body: String,
 }
 
 /// What a file is listed by in the working-tree column: its section, path and
@@ -242,6 +258,14 @@ pub struct CommitState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Generation(u64);
 
+impl Generation {
+    /// The generation every session starts with; each load asks for the one
+    /// after it, and a search the session begins carries the current one.
+    pub const fn first() -> Self {
+        Self(0)
+    }
+}
+
 /// The load a refresh or a switch starts, for the caller to run against Git.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadRequest {
@@ -361,6 +385,8 @@ pub struct Session {
     file_filter_open: bool,
     /// The filter field's text; the query the column's paths are matched by.
     file_filter: TextInput,
+    /// The sidebar's ref filter field; the query the ref tree narrows by.
+    ref_filter: TextInput,
     /// Whether untracked files are listed in the local changes column.
     show_untracked: bool,
     /// Whether ignored files are listed too, in a section of their own.
@@ -392,6 +418,11 @@ pub struct Session {
     graph: Vec<GraphRow>,
     /// Sidebar ref tree: pinning, grouping and narrowing of this repository.
     ref_tree: RefTree,
+    /// The commit search pane: its form, the hits and the one selected.
+    search: SearchState,
+    /// The commit the notice offers to make the starting point of the history:
+    /// one a search or a branch located outside the loaded commits.
+    scope_offer: Option<CommitHash>,
     /// The commit message and everything that travels with it.
     commit: CommitState,
 }
@@ -399,7 +430,7 @@ pub struct Session {
 impl Session {
     pub fn initial(target: PathBuf) -> Self {
         Self {
-            generation: Generation(0),
+            generation: Generation::first(),
             target,
             loaded: None,
             loading: false,
@@ -436,6 +467,7 @@ impl Session {
             find: TextInput::default(),
             file_filter_open: false,
             file_filter: TextInput::default(),
+            ref_filter: TextInput::default(),
             show_untracked: true,
             show_ignored: false,
             marks: HashSet::new(),
@@ -453,6 +485,8 @@ impl Session {
             frontier: Frontier::new(),
             graph: Vec::new(),
             ref_tree: RefTree::default(),
+            search: SearchState::default(),
+            scope_offer: None,
             commit: CommitState::default(),
         }
     }
@@ -477,6 +511,7 @@ impl Session {
         self.target = target.clone();
         self.loading = true;
         self.notice = None;
+        self.scope_offer = None;
         self.copied = None;
         self.details_request = None;
         self.page_request = None;
@@ -527,6 +562,11 @@ impl Session {
         // The column's own filter survives `set_groups`, so the switch lifts
         // it here; the next repository lists everything it changed.
         self.files.set_filter("");
+        // Hits name commits of the repository they were found in, and so does
+        // the search in flight; the form goes with them.
+        self.search = SearchState::default();
+        self.ref_filter.clear();
+        self.scope_offer = None;
         self.clear_details();
         // The message belongs to the repository it was written in, and so do
         // the commit it would amend and the reasons of the last failure. The
@@ -689,6 +729,67 @@ impl Session {
 
     pub fn ref_tree_mut(&mut self) -> &mut RefTree {
         &mut self.ref_tree
+    }
+
+    // Ref filter ---------------------------------------------------------------
+
+    pub fn ref_filter_input(&self) -> &TextInput {
+        &self.ref_filter
+    }
+
+    /// Narrows the ref tree to the names holding `query`, ignoring case, and
+    /// puts the text into the field as well; reports whether the query changed.
+    pub fn set_ref_filter(&mut self, query: &str) -> bool {
+        self.ref_filter.set_text(query);
+        let changed = self.ref_tree.filter() != query;
+        self.ref_tree.set_filter(query);
+        changed
+    }
+
+    /// Applies a key to the ref filter field. New text narrows the tree at
+    /// once, Enter locates the first ref listed and Escape empties the field —
+    /// leaving it once it is empty — and anything the field does not edit stays
+    /// free for the workspace.
+    pub fn ref_filter_key(&mut self, key: crate::text_input::Key) -> FindEdit {
+        let before = self.ref_filter.text().to_string();
+        match self.ref_filter.key(key) {
+            crate::text_input::Outcome::Submitted { .. } => FindEdit::Submitted { backward: false },
+            crate::text_input::Outcome::Escape if before.is_empty() => FindEdit::Escape,
+            crate::text_input::Outcome::Escape => {
+                self.set_ref_filter("");
+                FindEdit::Changed
+            }
+            crate::text_input::Outcome::Ignored | crate::text_input::Outcome::Copied(_) => {
+                FindEdit::Ignored
+            }
+            crate::text_input::Outcome::Changed => {
+                if self.ref_filter.text() != before {
+                    let query = self.ref_filter.text().to_string();
+                    self.ref_tree.set_filter(&query);
+                }
+                FindEdit::Changed
+            }
+        }
+    }
+
+    /// The first branch or tag the ref tree lists under its filter, as the
+    /// name a click locates and the commit it points at; `None` while the tree
+    /// lists nothing.
+    pub fn first_ref(&self) -> Option<(CommitHash, String)> {
+        self.ref_tree
+            .rows(self.branches(), self.tags())
+            .into_iter()
+            .find_map(|row| match row {
+                crate::ref_tree::RefRow::Branch { index, .. } => self
+                    .branches()
+                    .get(index)
+                    .map(|branch| (branch.head.clone(), branch.name.0.to_string())),
+                crate::ref_tree::RefRow::Tag { index, .. } => self
+                    .tags()
+                    .get(index)
+                    .map(|tag| (tag.target.clone(), tag.name.clone())),
+                crate::ref_tree::RefRow::Section(_) | crate::ref_tree::RefRow::Group { .. } => None,
+            })
     }
 
     /// Starting points the history is walked from; `None` walks every ref.
@@ -1243,7 +1344,8 @@ impl Session {
     }
 
     /// Returns whether the response was applied; responses to superseded
-    /// requests and for a commit that is no longer selected are dropped.
+    /// requests and for a commit that is no longer the one the pane shows —
+    /// the selected row, or the selected hit of the search pane — are dropped.
     pub fn apply_details(
         &mut self,
         request: &DetailsRequest,
@@ -1251,7 +1353,7 @@ impl Session {
     ) -> bool {
         if self.details_request.as_ref() != Some(request)
             || request.generation != self.generation
-            || self.selected_oid() != Some(&request.oid)
+            || self.details_target().as_ref() != Some(&request.oid)
         {
             return false;
         }
@@ -1419,6 +1521,9 @@ impl Session {
     pub fn diff_ends(&self) -> Option<(DiffEnd, DiffEnd)> {
         match self.pane {
             Pane::Changes => self.worktree_ends(),
+            // A hit shows its own patch, never a comparison's: the comparison
+            // belongs to the history pane it was picked in.
+            Pane::Search => self.commit_ends(),
             Pane::History => {
                 if let Some(comparison) = &self.comparison {
                     return Some((comparison.base.clone(), comparison.target.clone()));
@@ -1466,6 +1571,9 @@ impl Session {
     fn file_groups(&self) -> Vec<FileGroup> {
         match self.pane {
             Pane::Changes => self.worktree_groups(),
+            // The details on screen are the hit's own; a comparison picked in
+            // the history pane lists nothing here.
+            Pane::Search => self.commit_groups(),
             Pane::History => {
                 if let Some(comparison) = &self.comparison {
                     return vec![FileGroup {
@@ -1485,32 +1593,38 @@ impl Session {
                             .collect(),
                     }];
                 }
-                let Some(details) = &self.details else {
-                    return Vec::new();
-                };
-                let label = match details.parents.get(self.details_parent) {
-                    Some(parent) => format!("vs {}", parent.short()),
-                    // Out of range cannot happen through the UI; the first
-                    // parent still beats labelling a parented commit a root.
-                    None if !details.parents.is_empty() => {
-                        format!("vs {}", details.parents[0].short())
-                    }
-                    None => "root commit".to_string(),
-                };
-                vec![FileGroup {
-                    label,
-                    entries: details
-                        .files
-                        .iter()
-                        .map(|file| FileEntry {
-                            path: file.path.clone(),
-                            old_path: file.old_path.clone(),
-                            kind: file.kind,
-                        })
-                        .collect(),
-                }]
+                self.commit_groups()
             }
         }
+    }
+
+    /// One section for the files of the commit the details describe, against
+    /// the parent they are diffed to.
+    fn commit_groups(&self) -> Vec<FileGroup> {
+        let Some(details) = &self.details else {
+            return Vec::new();
+        };
+        let label = match details.parents.get(self.details_parent) {
+            Some(parent) => format!("vs {}", parent.short()),
+            // Out of range cannot happen through the UI; the first
+            // parent still beats labelling a parented commit a root.
+            None if !details.parents.is_empty() => {
+                format!("vs {}", details.parents[0].short())
+            }
+            None => "root commit".to_string(),
+        };
+        vec![FileGroup {
+            label,
+            entries: details
+                .files
+                .iter()
+                .map(|file| FileEntry {
+                    path: file.path.clone(),
+                    old_path: file.old_path.clone(),
+                    kind: file.kind,
+                })
+                .collect(),
+        }]
     }
 
     /// The working-tree sections in display order, the ignored files last,
@@ -1758,6 +1872,144 @@ impl Session {
                 FindEdit::Changed
             }
         }
+    }
+
+    // Commit search ------------------------------------------------------------
+
+    pub fn search(&self) -> &SearchState {
+        &self.search
+    }
+
+    /// The commit the details describe: the selected hit while the search
+    /// pane is on screen, the selected history row otherwise; `None` while
+    /// the pane has nothing under its selection.
+    pub fn details_target(&self) -> Option<CommitHash> {
+        match self.pane {
+            Pane::Search => self
+                .search
+                .selected_oid()
+                .map(|oid| CommitHash(oid.to_string())),
+            Pane::History | Pane::Changes => self.selected_oid().cloned(),
+        }
+    }
+
+    /// Validates the form and describes the search to run; `None` when the
+    /// form was refused — the pane says why — or the same search is already
+    /// running. The hits on screen stay until the answer lands.
+    pub fn begin_search(&mut self) -> Option<SearchRequest> {
+        self.search.begin_search(self.generation)
+    }
+
+    /// Returns whether the answer was applied; one to a superseded request, a
+    /// stopped search or another repository's generation is dropped. A new
+    /// list selects its first hit, so the details of the hit selected before
+    /// go with it.
+    pub fn apply_search(
+        &mut self,
+        request: &SearchRequest,
+        outcome: Result<SearchOutcome, String>,
+    ) -> bool {
+        if request.generation != self.generation {
+            return false;
+        }
+        let before = self.details_target();
+        if !self.search.apply_search(request, outcome) {
+            return false;
+        }
+        self.search_selection_moved(before != self.details_target());
+        true
+    }
+
+    pub fn cancel_search(&mut self) {
+        self.search.cancel_search();
+    }
+
+    /// Switches the scope of the next search between the loaded history and
+    /// every branch; a search running is left to finish, and the toggle shows
+    /// the scope the next one will have.
+    pub fn set_search_all_branches(&mut self, all_branches: bool) {
+        self.search.set_all_branches(all_branches);
+    }
+
+    /// Drops what belonged to the hit selected before once `moved` says the
+    /// selection is another hit now.
+    fn search_selection_moved(&mut self, moved: bool) -> bool {
+        if !moved {
+            return false;
+        }
+        self.details_parent = 0;
+        self.clear_details();
+        self.refresh_files();
+        true
+    }
+
+    /// Moves the selection among the hits by `delta` rows, stopping at the
+    /// ends; the details of the hit selected before are dropped with it.
+    pub fn select_search_hit(&mut self, delta: i32) -> bool {
+        let moved = self.search.select(delta);
+        self.search_selection_moved(moved)
+    }
+
+    /// Selects the hit at `index` of the list, or the last one past the end.
+    pub fn select_search_index(&mut self, index: usize) -> bool {
+        let moved = self.search.select_index(index);
+        self.search_selection_moved(moved)
+    }
+
+    /// Removes the selected hit from the list; `false` when none was selected.
+    pub fn remove_search_hit(&mut self) -> bool {
+        let moved = self.search.remove_selected();
+        self.search_selection_moved(moved)
+    }
+
+    /// Moves the field focus the way Tab does, or shift-tab with `backward`;
+    /// the view focuses the field that follows.
+    pub fn move_search_focus(&mut self, backward: bool) {
+        self.search.move_focus(backward);
+    }
+
+    /// Moves the field focus to `field`, as a click on the field does.
+    pub fn focus_search_field(&mut self, field: crate::search_state::SearchField) {
+        self.search.focus_field(field);
+    }
+
+    /// One key for the focused search field; see [`SearchState::field_key`].
+    /// The paste shortcut arrives as text, read by the view.
+    pub fn search_field_key(&mut self, key: crate::text_input::Key) -> SearchEdit {
+        self.search.field_key(key)
+    }
+
+    /// Puts the recent search at `index` back into the form; `false` when
+    /// there is no such search.
+    pub fn use_recent_search(&mut self, index: usize) -> bool {
+        let Some(terms) = self.search.recent().get(index).cloned() else {
+            return false;
+        };
+        self.search.use_recent(&terms);
+        true
+    }
+
+    /// What the copy actions name: the selected hit while the search pane is
+    /// on screen, the selected history row otherwise.
+    pub fn commit_text(&self) -> Option<CommitText> {
+        if self.pane == Pane::Search {
+            let hit = self.search.selected_hit()?;
+            return Some(CommitText {
+                oid: CommitHash(hit.oid.clone()),
+                subject: hit.subject.clone(),
+                author: hit.author.clone(),
+                author_email: hit.author_email.clone(),
+                body: String::new(),
+            });
+        }
+        let row = self.selected_row()?;
+        Some(CommitText {
+            oid: row.oid.clone(),
+            subject: row.subject.clone(),
+            author: row.author.clone(),
+            author_email: row.author_email.clone(),
+            body: row.body.clone(),
+        })
     }
 
     // Local changes: marks, write actions and the Ignore menu ---------------
@@ -2591,8 +2843,31 @@ impl Session {
         self.notice.as_deref()
     }
 
+    /// Sets the notice; an offer to start the history from a commit belongs to
+    /// the notice it came with, so it goes with the message it replaced.
     pub fn set_notice(&mut self, notice: Option<String>) {
         self.notice = notice;
+        self.scope_offer = None;
+    }
+
+    /// The commit the notice offers to start the history from: one that was
+    /// located outside the loaded commits.
+    pub fn scope_offer(&self) -> Option<&CommitHash> {
+        self.scope_offer.as_ref()
+    }
+
+    /// Shows `notice` with the offer to start the history from `oid`.
+    pub fn offer_scope(&mut self, oid: CommitHash, notice: String) {
+        self.scope_offer = Some(oid);
+        self.notice = Some(notice);
+    }
+
+    /// Takes the offer: the history is to start from the commit it named, and
+    /// the notice goes with it. `None` when nothing was offered.
+    pub fn take_scope_offer(&mut self) -> Option<CommitHash> {
+        let oid = self.scope_offer.take()?;
+        self.notice = None;
+        Some(oid)
     }
 
     pub fn copied(&self) -> Option<Copied> {
@@ -2605,6 +2880,13 @@ impl Session {
 
     pub fn show_pane(&mut self, pane: Pane) {
         self.pane = pane;
+        // The details describe the commit the pane shows: those of another
+        // commit — the history row's, once a hit is the one selected — would
+        // label the column with the wrong commit's files.
+        if self.details_oid.as_ref() != self.details_target().as_ref() {
+            self.details_parent = 0;
+            self.clear_details();
+        }
         // The column lists another source now: the working tree instead of the
         // commit's or the comparison's files.
         self.refresh_files();
@@ -5416,6 +5698,208 @@ mod tests {
         assert_eq!(labels, ["Staged"], "the next repository lists its own");
     }
 
+    // --- the search pane ---
+
+    fn hit(oid: &str, subject: &str) -> pitui_git::desktop::search::SearchHit {
+        pitui_git::desktop::search::SearchHit {
+            oid: oid.to_string(),
+            parents: Vec::new(),
+            subject: subject.to_string(),
+            author: "Ada Lovelace".into(),
+            author_email: "ada@example.com".into(),
+            date_iso: "2026-12-20T10:00:00+00:00".into(),
+            refs: Vec::new(),
+        }
+    }
+
+    fn outcome(hits: &[pitui_git::desktop::search::SearchHit]) -> Result<SearchOutcome, String> {
+        Ok(SearchOutcome {
+            hits: hits.to_vec(),
+            truncated: false,
+        })
+    }
+
+    /// A loaded session on the search pane whose search for `message`
+    /// answered with `hits`.
+    fn searched(message: &str, hits: &[pitui_git::desktop::search::SearchHit]) -> Session {
+        let (mut session, _) = loaded(chain());
+        session.show_pane(Pane::Search);
+        session.search_field_key(Key::Paste(message.to_owned()));
+        let request = session.begin_search().expect("a search to run");
+        assert!(session.apply_search(&request, outcome(hits)));
+        session
+    }
+
+    #[test]
+    fn the_details_and_the_copy_actions_follow_the_selected_hit() {
+        let mut session = searched(
+            "engine",
+            &[
+                hit("c", "Add the analysis engine"),
+                hit("b", "Fix the engine"),
+            ],
+        );
+        assert_eq!(session.details_target(), Some(CommitHash("c".into())));
+        let text = session.commit_text().expect("a hit is selected");
+        assert_eq!(text.oid, CommitHash("c".into()));
+        assert_eq!(text.subject, "Add the analysis engine");
+        assert_eq!(text.author, "Ada Lovelace");
+        assert_eq!(text.body, "", "a hit carries its subject alone");
+
+        // The selection moves to the next hit; the details follow.
+        assert!(session.select_search_hit(1));
+        assert_eq!(session.details_target(), Some(CommitHash("b".into())));
+
+        // Back on the history pane, the selected row is the one described.
+        session.show_pane(Pane::History);
+        assert_eq!(session.details_target(), Some(CommitHash("c".into())));
+        assert_eq!(
+            session.commit_text().map(|text| text.subject),
+            Some("Add the analysis engine".into())
+        );
+    }
+
+    #[test]
+    fn showing_the_search_pane_drops_the_details_of_the_history_row() {
+        let mut session = detailed_commit();
+        assert_eq!(
+            session.details().map(|details| details.oid.0.as_str()),
+            Some("c")
+        );
+
+        // Nothing is selected among the hits yet, so nothing is described.
+        session.show_pane(Pane::Search);
+        assert_eq!(session.details_target(), None);
+        assert!(session.details().is_none());
+        assert!(session.diff().target().is_none());
+        assert!(session.files().rows().is_empty());
+    }
+
+    #[test]
+    fn an_answer_to_a_superseded_search_is_dropped() {
+        let (mut session, _) = loaded(chain());
+        session.show_pane(Pane::Search);
+        session.search_field_key(Key::Paste("kit".into()));
+        let first = session.begin_search().expect("a search to run");
+        session.search_field_key(Key::Char('t'));
+        let second = session.begin_search().expect("another search to run");
+        assert_ne!(first, second);
+
+        assert!(!session.apply_search(&first, outcome(&[hit("a", "kit")])));
+        assert!(session.search().visible().is_empty());
+        assert!(session.search().is_running(), "the newer search still runs");
+        assert!(session.apply_search(&second, outcome(&[hit("b", "kitt")])));
+        assert_eq!(session.search().selected_oid(), Some("b"));
+
+        // A search started before the repository changed belongs to it.
+        session.search_field_key(Key::Char('e'));
+        let stale = session.begin_search().expect("a search to run");
+        session.begin_load(PathBuf::from("/elsewhere"));
+        assert!(!session.apply_search(&stale, outcome(&[hit("a", "kitte")])));
+        assert!(session.search().visible().is_empty());
+    }
+
+    #[test]
+    fn a_switch_to_another_repository_forgets_the_search() {
+        let mut session = searched("engine", &[hit("c", "Add the analysis engine")]);
+        assert_eq!(session.search().recent().len(), 1);
+
+        session.begin_load(PathBuf::from("/elsewhere"));
+        assert!(session.search().visible().is_empty());
+        assert_eq!(session.search().last_terms(), None);
+        assert!(session.search().recent().is_empty());
+        assert_eq!(
+            session
+                .search()
+                .form()
+                .input(crate::search_state::SearchField::Message)
+                .text(),
+            ""
+        );
+        assert_eq!(session.details_target(), None);
+    }
+
+    #[test]
+    fn a_scope_offer_is_taken_once() {
+        let (mut session, _) = loaded(chain());
+        assert_eq!(session.scope_offer(), None);
+        session.offer_scope(
+            CommitHash("z".into()),
+            "z is outside the loaded commits.".into(),
+        );
+        assert_eq!(session.scope_offer(), Some(&CommitHash("z".into())));
+        assert_eq!(session.notice(), Some("z is outside the loaded commits."));
+        assert_eq!(session.take_scope_offer(), Some(CommitHash("z".into())));
+        assert_eq!(session.scope_offer(), None);
+        assert_eq!(session.notice(), None);
+        assert_eq!(session.take_scope_offer(), None);
+    }
+
+    #[test]
+    fn the_ref_filter_narrows_the_tree_and_is_forgotten_with_the_repository() {
+        let (mut session, _) = loaded(chain());
+        let with_refs = Snapshot {
+            branches: vec![
+                pitui_core::Branch {
+                    name: BranchName("main".into()),
+                    full_ref: "refs/heads/main".into(),
+                    kind: BranchKind::Local,
+                    head: CommitHash("c".into()),
+                    short_head: "c".into(),
+                    commit_date: String::new(),
+                    subject: String::new(),
+                    is_current: true,
+                },
+                pitui_core::Branch {
+                    name: BranchName("feature/one".into()),
+                    full_ref: "refs/heads/feature/one".into(),
+                    kind: BranchKind::Local,
+                    head: CommitHash("b".into()),
+                    short_head: "b".into(),
+                    commit_date: String::new(),
+                    subject: String::new(),
+                    is_current: false,
+                },
+            ],
+            ..snapshot(chain())
+        };
+        let load = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(load.generation, Ok(with_refs));
+        let branches = |session: &Session| {
+            session
+                .ref_tree()
+                .rows(session.branches(), session.tags())
+                .into_iter()
+                .filter(|row| matches!(row, crate::ref_tree::RefRow::Branch { .. }))
+                .count()
+        };
+        assert_eq!(branches(&session), 2);
+
+        assert_eq!(
+            session.ref_filter_key(Key::Paste("feat".into())),
+            FindEdit::Changed
+        );
+        assert_eq!(branches(&session), 1);
+        assert_eq!(
+            session.first_ref().map(|(tip, name)| (tip.0, name)),
+            Some(("b".into(), "feature/one".into()))
+        );
+        // Enter locates the first ref left; Escape on a filter with text
+        // clears it, and leaves the field once it is empty.
+        assert_eq!(
+            session.ref_filter_key(Key::Enter),
+            FindEdit::Submitted { backward: false }
+        );
+        assert_eq!(session.ref_filter_key(Key::Escape), FindEdit::Changed);
+        assert_eq!(session.ref_filter_input().text(), "");
+        assert_eq!(branches(&session), 2);
+        assert_eq!(session.ref_filter_key(Key::Escape), FindEdit::Escape);
+
+        session.ref_filter_key(Key::Paste("main".into()));
+        session.begin_load(PathBuf::from("/elsewhere"));
+        assert_eq!(session.ref_filter_input().text(), "");
+        assert_eq!(session.ref_tree().filter(), "");
+    }
     #[test]
     fn opening_the_find_bar_selects_the_whole_query() {
         let mut session = detailed_commit();

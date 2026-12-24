@@ -39,147 +39,124 @@ actions!(
         Find,
         FindNext,
         FindPrev,
-        HunkNext
+        HunkNext,
+        QuickLaunch,
+        QuickBranch,
+        ShowSearch,
+        RemoveSearchHit
     ]
 );
+
+/// Every global binding — the action, its keys on macOS and its keys
+/// everywhere else — in one table: [`install`] binds these keys and
+/// [`shortcut`] labels them, so the palette never shows a key nothing is
+/// bound to. The two contextual bindings, Space under `FileColumn` and Delete
+/// under `SearchList`, are bound by [`install`] directly.
+const BINDINGS: &[(&str, &str, &str)] = &[
+    ("OpenRepository", "cmd-o", "ctrl-o"),
+    ("NewTab", "cmd-t", "ctrl-t"),
+    ("NewWindow", "cmd-n", "ctrl-n"),
+    ("CloseTab", "cmd-w", "ctrl-w"),
+    ("ReopenTab", "cmd-shift-t", "ctrl-shift-t"),
+    ("PreviousTab", "cmd-shift-[", "ctrl-shift-tab"),
+    ("NextTab", "cmd-shift-]", "ctrl-tab"),
+    ("Refresh", "cmd-r", "ctrl-r"),
+    ("Quit", "cmd-q", "ctrl-q"),
+    ("SelectPrev", "up", "up"),
+    ("SelectNext", "down", "down"),
+    ("FoldMerge", "left", "left"),
+    ("UnfoldMerge", "right", "right"),
+    ("FoldAll", "cmd-shift-left", "ctrl-shift-left"),
+    ("UnfoldAll", "cmd-shift-right", "ctrl-shift-right"),
+    ("ToggleDetails", "cmd-d", "ctrl-shift-d"),
+    ("GoToParent", "cmd-up", "ctrl-up"),
+    ("GoBack", "cmd-[", "alt-left"),
+    ("GoForward", "cmd-]", "alt-right"),
+    ("SwapCompareEnds", "cmd-shift-r", "ctrl-shift-r"),
+    ("Escape", "escape", "escape"),
+    ("CopyOid", "cmd-c", "ctrl-c"),
+    ("CopySubject", "cmd-shift-s", "ctrl-shift-s"),
+    ("CopyMessage", "cmd-shift-c", "ctrl-shift-c"),
+    ("CopyAuthor", "cmd-shift-a", "ctrl-shift-a"),
+    ("OpenReviewWindow", "cmd-shift-o", "ctrl-shift-o"),
+    ("OpenManager", "cmd-shift-m", "ctrl-shift-m"),
+    ("CycleLayout", "cmd-shift-l", "ctrl-shift-l"),
+    ("CycleFocus", "tab", "tab"),
+    ("CycleFocusBack", "shift-tab", "shift-tab"),
+    ("Find", "cmd-f", "ctrl-f"),
+    ("FindNext", "cmd-g", "f3"),
+    ("FindPrev", "cmd-shift-g", "shift-f3"),
+    ("HunkNext", "cmd-down", "ctrl-down"),
+    ("QuickLaunch", "cmd-p", "ctrl-p"),
+    ("QuickBranch", "cmd-b", "ctrl-b"),
+    ("ShowSearch", "cmd-shift-f", "ctrl-shift-f"),
+];
+
+/// The keys `action` of [`BINDINGS`] is bound to on this platform; `""` for a
+/// name the table does not hold, which binds nothing.
+fn keys(action: &str) -> &'static str {
+    let found = BINDINGS
+        .iter()
+        .find(|(name, ..)| *name == action)
+        .map(|(_, macos, other)| {
+            if cfg!(target_os = "macos") {
+                *macos
+            } else {
+                *other
+            }
+        });
+    found.unwrap_or("")
+}
 
 /// `cmd` on macOS and `ctrl` elsewhere, bound globally so the workspace root
 /// only has to stay focused.
 pub fn install(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    let (open, new_tab, new_window, close_tab, reopen, previous, next, refresh, quit) = (
-        "cmd-o",
-        "cmd-t",
-        "cmd-n",
-        "cmd-w",
-        "cmd-shift-t",
-        "cmd-shift-[",
-        "cmd-shift-]",
-        "cmd-r",
-        "cmd-q",
-    );
-    #[cfg(not(target_os = "macos"))]
-    let (open, new_tab, new_window, close_tab, reopen, previous, next, refresh, quit) = (
-        "ctrl-o",
-        "ctrl-t",
-        "ctrl-n",
-        "ctrl-w",
-        "ctrl-shift-t",
-        "ctrl-shift-tab",
-        "ctrl-tab",
-        "ctrl-r",
-        "ctrl-q",
-    );
-    #[cfg(target_os = "macos")]
-    let (fold_all, unfold_all) = ("cmd-shift-left", "cmd-shift-right");
-    #[cfg(not(target_os = "macos"))]
-    let (fold_all, unfold_all) = ("ctrl-shift-left", "ctrl-shift-right");
-    // Fork folds or opens the details with ⌘D on macOS and Ctrl+Shift+D on
-    // Windows; everything below follows the same split.
-    #[cfg(target_os = "macos")]
-    let (
-        toggle_details,
-        go_to_parent,
-        back,
-        forward,
-        swap,
-        copy_oid,
-        copy_subject,
-        copy_message,
-        copy_author,
-        review,
-        manager,
-        layout,
-    ) = (
-        "cmd-d",
-        "cmd-up",
-        "cmd-[",
-        "cmd-]",
-        "cmd-shift-r",
-        "cmd-c",
-        "cmd-shift-s",
-        "cmd-shift-c",
-        "cmd-shift-a",
-        "cmd-shift-o",
-        "cmd-shift-m",
-        "cmd-shift-l",
-    );
-    #[cfg(not(target_os = "macos"))]
-    let (
-        toggle_details,
-        go_to_parent,
-        back,
-        forward,
-        swap,
-        copy_oid,
-        copy_subject,
-        copy_message,
-        copy_author,
-        review,
-        manager,
-        layout,
-    ) = (
-        "ctrl-shift-d",
-        "ctrl-up",
-        "alt-left",
-        "alt-right",
-        "ctrl-shift-r",
-        "ctrl-c",
-        "ctrl-shift-s",
-        "ctrl-shift-c",
-        "ctrl-shift-a",
-        "ctrl-shift-o",
-        "ctrl-shift-m",
-        "ctrl-shift-l",
-    );
-    // Fork finds in the diff with ⌘F and steps through matches with ⌘G; the
-    // next hunk is ⌘↓. ⌘↑ stays "go to parent" and doubles as the previous
-    // hunk while the patch has the focus.
-    #[cfg(target_os = "macos")]
-    let (find, find_next, find_prev, hunk_next) = ("cmd-f", "cmd-g", "cmd-shift-g", "cmd-down");
-    #[cfg(not(target_os = "macos"))]
-    let (find, find_next, find_prev, hunk_next) = ("ctrl-f", "f3", "shift-f3", "ctrl-down");
-
     let mut bindings = vec![
-        KeyBinding::new(open, OpenRepository, None),
-        KeyBinding::new(new_tab, NewTab, None),
-        KeyBinding::new(new_window, NewWindow, None),
-        KeyBinding::new(close_tab, CloseTab, None),
-        KeyBinding::new(reopen, ReopenTab, None),
-        KeyBinding::new(previous, PreviousTab, None),
-        KeyBinding::new(next, NextTab, None),
-        KeyBinding::new(refresh, Refresh, None),
-        KeyBinding::new(quit, Quit, None),
-        KeyBinding::new("up", SelectPrev, None),
-        KeyBinding::new("down", SelectNext, None),
-        KeyBinding::new("left", FoldMerge, None),
-        KeyBinding::new("right", UnfoldMerge, None),
-        KeyBinding::new(fold_all, FoldAll, None),
-        KeyBinding::new(unfold_all, UnfoldAll, None),
-        KeyBinding::new(toggle_details, ToggleDetails, None),
-        KeyBinding::new(go_to_parent, GoToParent, None),
-        KeyBinding::new(back, GoBack, None),
-        KeyBinding::new(forward, GoForward, None),
-        KeyBinding::new(swap, SwapCompareEnds, None),
-        KeyBinding::new("escape", Escape, None),
-        KeyBinding::new(copy_oid, CopyOid, None),
-        KeyBinding::new(copy_subject, CopySubject, None),
-        KeyBinding::new(copy_message, CopyMessage, None),
-        KeyBinding::new(copy_author, CopyAuthor, None),
-        KeyBinding::new(review, OpenReviewWindow, None),
-        KeyBinding::new(manager, OpenManager, None),
-        KeyBinding::new(layout, CycleLayout, None),
-        KeyBinding::new("tab", CycleFocus, None),
-        KeyBinding::new("shift-tab", CycleFocusBack, None),
-        KeyBinding::new(find, Find, None),
-        KeyBinding::new(find_next, FindNext, None),
-        KeyBinding::new(find_prev, FindPrev, None),
-        KeyBinding::new(hunk_next, HunkNext, None),
+        KeyBinding::new(keys("OpenRepository"), OpenRepository, None),
+        KeyBinding::new(keys("NewTab"), NewTab, None),
+        KeyBinding::new(keys("NewWindow"), NewWindow, None),
+        KeyBinding::new(keys("CloseTab"), CloseTab, None),
+        KeyBinding::new(keys("ReopenTab"), ReopenTab, None),
+        KeyBinding::new(keys("PreviousTab"), PreviousTab, None),
+        KeyBinding::new(keys("NextTab"), NextTab, None),
+        KeyBinding::new(keys("Refresh"), Refresh, None),
+        KeyBinding::new(keys("Quit"), Quit, None),
+        KeyBinding::new(keys("SelectPrev"), SelectPrev, None),
+        KeyBinding::new(keys("SelectNext"), SelectNext, None),
+        KeyBinding::new(keys("FoldMerge"), FoldMerge, None),
+        KeyBinding::new(keys("UnfoldMerge"), UnfoldMerge, None),
+        KeyBinding::new(keys("FoldAll"), FoldAll, None),
+        KeyBinding::new(keys("UnfoldAll"), UnfoldAll, None),
+        KeyBinding::new(keys("ToggleDetails"), ToggleDetails, None),
+        KeyBinding::new(keys("GoToParent"), GoToParent, None),
+        KeyBinding::new(keys("GoBack"), GoBack, None),
+        KeyBinding::new(keys("GoForward"), GoForward, None),
+        KeyBinding::new(keys("SwapCompareEnds"), SwapCompareEnds, None),
+        KeyBinding::new(keys("Escape"), Escape, None),
+        KeyBinding::new(keys("CopyOid"), CopyOid, None),
+        KeyBinding::new(keys("CopySubject"), CopySubject, None),
+        KeyBinding::new(keys("CopyMessage"), CopyMessage, None),
+        KeyBinding::new(keys("CopyAuthor"), CopyAuthor, None),
+        KeyBinding::new(keys("OpenReviewWindow"), OpenReviewWindow, None),
+        KeyBinding::new(keys("OpenManager"), OpenManager, None),
+        KeyBinding::new(keys("CycleLayout"), CycleLayout, None),
+        KeyBinding::new(keys("CycleFocus"), CycleFocus, None),
+        KeyBinding::new(keys("CycleFocusBack"), CycleFocusBack, None),
+        KeyBinding::new(keys("Find"), Find, None),
+        KeyBinding::new(keys("FindNext"), FindNext, None),
+        KeyBinding::new(keys("FindPrev"), FindPrev, None),
+        KeyBinding::new(keys("HunkNext"), HunkNext, None),
+        KeyBinding::new(keys("QuickLaunch"), QuickLaunch, None),
+        KeyBinding::new(keys("QuickBranch"), QuickBranch, None),
+        KeyBinding::new(keys("ShowSearch"), ShowSearch, None),
         // Space stages or unstages the selected files where the file column of
         // the Local Changes pane has the focus — the only element that carries
         // the `FileColumn` context. Everywhere else the key stays free for the
         // quick look, which listens for it directly.
         KeyBinding::new("space", ToggleStage, Some("FileColumn")),
+        // Delete removes the selected hit from the results list, and only
+        // there: the `SearchList` context is the list's alone.
+        KeyBinding::new("delete", RemoveSearchHit, Some("SearchList")),
     ];
     // A text field edits through a key-down listener, but gpui runs the
     // bindings before any listener and a handled action keeps the key from
@@ -187,27 +164,30 @@ pub fn install(cx: &mut App) {
     // to the field instead: same depth as the global ones, added later. Space
     // is among them because the file column's own filter field sits inside the
     // `FileColumn` context, where the key would otherwise stage; the deeper
-    // `TextInput` context outranks it.
+    // `TextInput` context outranks it. Delete is among them for the same
+    // reason, for the search form beside the results list.
     #[cfg(target_os = "macos")]
-    let field_keys: [&str; 9] = [
+    let field_keys: [&str; 10] = [
         "escape",
         "left",
         "right",
         "up",
         "down",
         "space",
+        "delete",
         "cmd-c",
         "cmd-left",
         "cmd-right",
     ];
     #[cfg(not(target_os = "macos"))]
-    let field_keys: [&str; 9] = [
+    let field_keys: [&str; 10] = [
         "escape",
         "left",
         "right",
         "up",
         "down",
         "space",
+        "delete",
         "ctrl-c",
         "alt-left",
         "alt-right",
@@ -217,5 +197,111 @@ pub fn install(cx: &mut App) {
             .into_iter()
             .map(|keys| KeyBinding::new(keys, NoAction {}, Some("TextInput"))),
     );
+    // Tab steps through the fields of the search form and reaches nothing in
+    // the palette, instead of cycling the focus out of either. The context of
+    // the form and of the panel outranks the global binding; the fields
+    // inside still carry `TextInput` and read the key themselves.
+    for keys in ["tab", "shift-tab"] {
+        bindings.push(KeyBinding::new(keys, NoAction {}, Some("SearchForm")));
+        bindings.push(KeyBinding::new(keys, NoAction {}, Some("Palette")));
+    }
     cx.bind_keys(bindings);
+}
+
+/// The label of the keys `action` is bound to on this platform, as the palette
+/// shows it, or `None` for an action without a global shortcut.
+pub fn shortcut(action: &str) -> Option<String> {
+    let bound = keys(action);
+    (!bound.is_empty()).then(|| label(bound))
+}
+
+/// `keys` as a label: the macOS glyphs run together (`⌘⇧O`, `⌘[`), and
+/// elsewhere the names are capitalized and joined with `+` (`Ctrl+Shift+O`).
+fn label(keys: &str) -> String {
+    let macos = cfg!(target_os = "macos");
+    keys.split('-')
+        .map(|part| {
+            match part {
+                "cmd" if macos => "⌘",
+                "cmd" => "Cmd",
+                "shift" if macos => "⇧",
+                "shift" => "Shift",
+                "alt" if macos => "⌥",
+                "alt" => "Alt",
+                "ctrl" if macos => "⌃",
+                "ctrl" => "Ctrl",
+                "up" if macos => "↑",
+                "down" if macos => "↓",
+                "left" if macos => "←",
+                "right" if macos => "→",
+                "tab" if macos => "⇥",
+                "up" => "Up",
+                "down" => "Down",
+                "left" => "Left",
+                "right" => "Right",
+                "escape" => "Esc",
+                other => return other.to_uppercase(),
+            }
+            .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(if macos { "" } else { "+" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_palette_action_has_a_shortcut_or_is_reached_without_one() {
+        // The two panes the sidebar already lists.
+        let global_less = ["AllCommits", "LocalChanges"];
+        for (action, ..) in crate::palette::ACTIONS {
+            let listed = global_less.contains(action);
+            assert!(
+                shortcut(action).is_some() || listed,
+                "{action} has no shortcut and is not listed as one without"
+            );
+        }
+    }
+
+    #[test]
+    fn the_labels_come_from_the_bound_keys() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(shortcut("ShowSearch").as_deref(), Some("⌘⇧F"));
+            assert_eq!(shortcut("GoBack").as_deref(), Some("⌘["));
+            // Review is ⌘⇧O and the manager ⌘⇧M, as `install` binds them.
+            assert_eq!(shortcut("OpenReviewWindow").as_deref(), Some("⌘⇧O"));
+            assert_eq!(shortcut("OpenManager").as_deref(), Some("⌘⇧M"));
+            assert_eq!(shortcut("FoldAll").as_deref(), Some("⌘⇧←"));
+        } else {
+            assert_eq!(shortcut("ShowSearch").as_deref(), Some("Ctrl+Shift+F"));
+            assert_eq!(shortcut("GoBack").as_deref(), Some("Alt+Left"));
+            assert_eq!(
+                shortcut("OpenReviewWindow").as_deref(),
+                Some("Ctrl+Shift+O")
+            );
+            assert_eq!(shortcut("OpenManager").as_deref(), Some("Ctrl+Shift+M"));
+        }
+        assert_eq!(shortcut("Nope"), None);
+        assert_eq!(shortcut("AllCommits"), None);
+    }
+
+    #[test]
+    fn no_two_actions_share_a_shortcut() {
+        for platform in ["macOS", "Windows"] {
+            let mut seen: Vec<&str> = BINDINGS
+                .iter()
+                .map(|(_, macos, other)| if platform == "macOS" { *macos } else { *other })
+                .collect();
+            seen.sort_unstable();
+            let before = seen.len();
+            seen.dedup();
+            assert_eq!(
+                seen.len(),
+                before,
+                "{platform} binds one key to two actions"
+            );
+        }
+    }
 }
