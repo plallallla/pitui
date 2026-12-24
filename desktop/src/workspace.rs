@@ -22,11 +22,11 @@ use crate::keys::{
     CycleLayout, Escape, Find, FindNext, FindPrev, FoldAll, FoldMerge, GoBack, GoForward,
     GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenRepository, OpenReviewWindow,
     PreviousTab, Quit, Refresh, ReopenTab, SelectNext, SelectPrev, SwapCompareEnds, ToggleDetails,
-    UnfoldAll, UnfoldMerge,
+    ToggleStage, UnfoldAll, UnfoldMerge,
 };
 use crate::ref_tree::Sort;
 use crate::sidebar::render_sidebar;
-use crate::state::{DetailsPage, Pane, Session};
+use crate::state::{DetailsPage, IgnoreEdit, IgnoreKind, Pane, Session};
 use crate::tabs::{TabId, WindowId};
 use crate::text_input::{Key, is_paste, key_from_keystroke};
 use crate::theme;
@@ -41,6 +41,7 @@ pub struct Workspace {
     diff_focus: FocusHandle,
     find_focus: FocusHandle,
     file_filter_focus: FocusHandle,
+    ignore_focus: FocusHandle,
     /// Bounds of the history column, measured at paint time: the layout
     /// decision needs its width before the details are arranged.
     column_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -48,6 +49,9 @@ pub struct Workspace {
     split_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Bounds of the patch column as last painted, for the wrap budget.
     diff_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Bounds of the Ignore button as last painted, so the menu it opens can
+    /// leave a press on it alone.
+    ignore_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The patch the column drew last, per tab: its scroll offset belongs to
     /// it until another patch is drawn.
     rendered_diff: Option<(TabId, DiffTarget)>,
@@ -79,9 +83,11 @@ impl Workspace {
             diff_focus: cx.focus_handle(),
             find_focus: cx.focus_handle(),
             file_filter_focus: cx.focus_handle(),
+            ignore_focus: cx.focus_handle(),
             column_bounds: Rc::new(Cell::new(None)),
             split_bounds: Rc::new(Cell::new(None)),
             diff_bounds: Rc::new(Cell::new(None)),
+            ignore_button_bounds: Rc::new(Cell::new(None)),
             rendered_diff: None,
             file_scroll: gpui::UniformListScrollHandle::new(),
             window,
@@ -123,9 +129,23 @@ impl Workspace {
         self.file_filter_focus.clone()
     }
 
+    pub(crate) fn ignore_focus(&self) -> FocusHandle {
+        self.ignore_focus.clone()
+    }
+
     /// Cell the patch column writes its bounds into at paint time.
     pub(crate) fn diff_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
         self.diff_bounds.clone()
+    }
+
+    /// Bounds of the Ignore button as last painted, if it was.
+    pub(crate) fn ignore_button_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.ignore_button_bounds.get()
+    }
+
+    /// Cell the Ignore button writes its bounds into at paint time.
+    pub(crate) fn ignore_button_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.ignore_button_bounds.clone()
     }
 
     /// Scroll handles of the active tab's patch column.
@@ -350,7 +370,7 @@ impl Workspace {
     }
 
     fn render_banner(&self, cx: &Context<Self>) -> Option<Div> {
-        let (failure, notice, open_failure) = {
+        let (failure, notice, open_failure, write_failure) = {
             let app = self.app.read(cx);
             let session = app.session(self.window);
             (
@@ -361,6 +381,9 @@ impl Workspace {
                     .and_then(|session| session.notice())
                     .map(str::to_string),
                 app.open_failure(self.window).map(str::to_string),
+                session
+                    .and_then(|session| session.write_failure())
+                    .map(str::to_string),
             )
         };
         if let Some(message) = failure {
@@ -393,6 +416,41 @@ impl Workspace {
                         "Try Again",
                         false,
                         cx.listener(|view, _, _, cx| view.refresh(cx)),
+                    )),
+            );
+        }
+        if let Some(message) = write_failure {
+            return Some(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .bg(theme::danger_soft())
+                    .border_b_1()
+                    .border_color(rgb(0xecd9d6))
+                    .child(theme::caption("COULD NOT WRITE").text_color(theme::danger()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(theme::danger())
+                            .child(message),
+                    )
+                    // What Git refused is not retried from here: the working
+                    // tree it would write to may have changed under it.
+                    .child(theme::button(
+                        "dismiss-write-failure",
+                        "Dismiss",
+                        false,
+                        cx.listener(|view, _, _, cx| view.dismiss_write_failure(cx)),
                     )),
             );
         }
@@ -1109,6 +1167,158 @@ impl Workspace {
         self.files_focus.focus(window, cx);
     }
 
+    /// Lists or hides the untracked files of the local changes.
+    pub(crate) fn set_show_untracked(&mut self, show: bool, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_show_untracked(window, show, cx));
+    }
+
+    /// Lists or hides the ignored files of the local changes.
+    pub(crate) fn set_show_ignored(&mut self, show: bool, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_show_ignored(window, show, cx));
+    }
+
+    /// Stages the marked or selected files that are not staged, and unstages
+    /// the others.
+    pub(crate) fn toggle_stage_selected(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_stage_selected(window, cx));
+    }
+
+    /// Stages the marked or selected files.
+    pub(crate) fn stage_selected(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.stage_selected(window, cx));
+    }
+
+    /// Unstages the marked or selected files.
+    pub(crate) fn unstage_selected(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.unstage_selected(window, cx));
+    }
+
+    /// Stages every change of the working tree.
+    pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.stage_all(window, cx));
+    }
+
+    /// Unstages every staged change.
+    pub(crate) fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.unstage_all(window, cx));
+    }
+
+    /// Untracks the marked or selected files, keeping them on disk.
+    pub(crate) fn untrack_selected(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.untrack_selected(window, cx));
+    }
+
+    /// Stages or unstages the file at `row` alone; the selection stays.
+    pub(crate) fn toggle_stage_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_stage_row(window, row, cx));
+    }
+
+    /// Marks the file at `row` for the next write action, or unmarks it.
+    pub(crate) fn toggle_file_mark(&mut self, row: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.toggle_file_mark(window, row, cx));
+    }
+
+    /// Marks every file from the selected one to `row`.
+    pub(crate) fn extend_file_mark(&mut self, row: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.extend_file_mark(window, row, cx));
+    }
+
+    /// Drops every mark; the selection stays.
+    pub(crate) fn clear_marks(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.clear_marks(window, cx));
+    }
+
+    /// Opens the Ignore menu with its pattern field focused, or closes it.
+    pub(crate) fn toggle_ignore_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .session(cx)
+            .is_some_and(|session| session.ignore_open())
+        {
+            self.close_ignore_menu(window, cx);
+            return;
+        }
+        {
+            let id = self.window;
+            self.with_app(cx, |app, cx| app.set_ignore_open(id, true, cx));
+        }
+        self.ignore_focus.focus(window, cx);
+    }
+
+    /// Closes the Ignore menu and hands the focus back to the file column.
+    pub(crate) fn close_ignore_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        {
+            let id = self.window;
+            self.with_app(cx, |app, cx| app.set_ignore_open(id, false, cx));
+        }
+        self.files_focus.focus(window, cx);
+    }
+
+    /// Queues a rule of `kind` for the marked or selected files; the menu it
+    /// was chosen from closes, so the focus goes back to the column.
+    pub(crate) fn choose_ignore(
+        &mut self,
+        kind: IgnoreKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let id = self.window;
+            self.with_app(cx, |app, cx| app.ignore_selected(id, kind, cx));
+        }
+        self.files_focus.focus(window, cx);
+    }
+
+    /// A key typed while the Ignore menu's pattern field has the focus. The
+    /// field consumes every key it knows; shortcuts such as Tab pass through.
+    pub(crate) fn ignore_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> IgnoreEdit {
+        let Some(key) = self.field_key(keystroke, cx) else {
+            return IgnoreEdit::Ignored;
+        };
+        let edit = {
+            let id = self.window;
+            self.with_app(cx, |app, cx| app.ignore_key(id, key, cx))
+        };
+        cx.notify();
+        if matches!(edit, IgnoreEdit::Escape) {
+            self.close_ignore_menu(window, cx);
+        }
+        cx.stop_propagation();
+        edit
+    }
+
+    /// Dismisses the banner of a write Git refused.
+    pub(crate) fn dismiss_write_failure(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.dismiss_write_failure(window, cx));
+    }
+
+    /// Whether Space stages or unstages here rather than showing the preview:
+    /// the file column of the Local Changes pane has the focus, which is where
+    /// the `FileColumn` key context — and with it the binding — lives.
+    fn stages_on_space(&self, window: &Window, cx: &App) -> bool {
+        self.files_focus.is_focused(window)
+            && self
+                .session(cx)
+                .is_some_and(|session| session.pane() == Pane::Changes)
+    }
+
     pub(crate) fn retry_patch(&mut self, cx: &mut Context<Self>) {
         let window = self.window;
         self.with_app(cx, |app, cx| app.retry_patch(window, cx));
@@ -1319,6 +1529,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &FoldAll, window, cx| view.fold_all(window, cx)))
             .on_action(cx.listener(|view, _: &UnfoldAll, window, cx| view.unfold_all(window, cx)))
             .on_action(cx.listener(|view, _: &ToggleDetails, _, cx| view.toggle_details(cx)))
+            .on_action(cx.listener(|view, _: &ToggleStage, _, cx| view.toggle_stage_selected(cx)))
             .on_action(cx.listener(|view, _: &GoToParent, window, cx| view.up(window, cx)))
             .on_action(cx.listener(|view, _: &HunkNext, _, cx| view.jump_hunk(true, cx)))
             .on_action(cx.listener(|view, _: &GoBack, _, cx| view.go_back(cx)))
@@ -1343,9 +1554,11 @@ impl Render for Workspace {
                 }),
             )
             // Quick look: the details show while Space is down, whatever else
-            // has the focus inside the window.
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
-                if is_space(&event.keystroke) {
+            // has the focus inside the window. The file column of the Local
+            // Changes pane is the one exception: there Space stages, an action
+            // the binding runs before this listener, and a stage is no preview.
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if is_space(&event.keystroke) && !view.stages_on_space(window, cx) {
                     view.set_previewing(true, cx);
                 }
             }))

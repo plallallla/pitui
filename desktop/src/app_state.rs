@@ -18,7 +18,10 @@ use crate::diff_state::{DiffOptions, DiffTarget, PatchRequest};
 use crate::diff_view::DiffScrolls;
 use crate::file_tree::{FileSort, FileView};
 use crate::git_io;
-use crate::state::{self, Copied, DetailsPage, FindEdit, Outcome, PageRequest, Pane, Session};
+use crate::state::{
+    self, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome, PageRequest, Pane,
+    Session,
+};
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
 use crate::text_input::Key;
 use crate::watcher::{POLL, WorktreeWatcher};
@@ -951,9 +954,9 @@ impl AppState {
         cx.notify();
     }
 
-    /// Escape closes the file filter first, then the find field, then clears
-    /// the comparison, then a held preview, then the notice, so one key steps
-    /// back through whatever is on top.
+    /// Escape closes the Ignore menu first, then the file filter, then the
+    /// find field, then clears the comparison, then a held preview, then the
+    /// notice, so one key steps back through whatever is on top.
     pub(crate) fn escape(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
             return;
@@ -963,7 +966,8 @@ impl AppState {
             return;
         };
         let mut moved = false;
-        if session.set_file_filter_open(false)
+        if session.set_ignore_open(false)
+            || session.set_file_filter_open(false)
             || session.set_find_open(false)
             || session.clear_compare()
             || session.set_previewing(false)
@@ -1413,6 +1417,271 @@ impl AppState {
             return;
         };
         self.run_patch(tab, request, cx);
+    }
+
+    // Local changes: status options, marks, write actions, Ignore menu ------
+
+    /// Lists or hides the untracked files of the active tab and loads again.
+    pub(crate) fn set_show_untracked(
+        &mut self,
+        window: WindowId,
+        show: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_show_untracked(show))
+        {
+            self.load(tab, cx);
+        }
+    }
+
+    /// Lists or hides the ignored files of the active tab and loads again.
+    pub(crate) fn set_show_ignored(
+        &mut self,
+        window: WindowId,
+        show: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_show_ignored(show))
+        {
+            self.load(tab, cx);
+        }
+    }
+
+    /// Marks or unmarks the file at `row`; the marks are what the next write
+    /// action acts on.
+    pub(crate) fn toggle_file_mark(
+        &mut self,
+        window: WindowId,
+        row: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.toggle_row_mark(row))
+        {
+            cx.notify();
+        }
+    }
+
+    /// Marks every file from the selected one to `row` and selects `row`; the
+    /// patch follows the selection.
+    pub(crate) fn extend_file_mark(
+        &mut self,
+        window: WindowId,
+        row: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let selected = self.selected_file_of(tab);
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.extend_file_mark(row));
+        if !changed {
+            return;
+        }
+        if self.selected_file_of(tab) != selected {
+            self.sync_patch(tab, cx);
+        }
+        cx.notify();
+    }
+
+    /// Drops every mark; the selection stays.
+    pub(crate) fn clear_marks(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.clear_marks())
+        {
+            cx.notify();
+        }
+    }
+
+    /// Unstages the marked or selected files that are staged and stages the
+    /// others.
+    pub(crate) fn toggle_stage_selected(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::toggle_stage_selected, cx);
+    }
+
+    /// Stages the marked or selected files.
+    pub(crate) fn stage_selected(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::stage_selected, cx);
+    }
+
+    /// Unstages the marked or selected files.
+    pub(crate) fn unstage_selected(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::unstage_selected, cx);
+    }
+
+    /// Stages every change of the working tree, marks or not.
+    pub(crate) fn stage_all(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::stage_all, cx);
+    }
+
+    /// Unstages every staged change, marks or not.
+    pub(crate) fn unstage_all(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::unstage_all, cx);
+    }
+
+    /// Untracks the marked or selected files, keeping them on disk.
+    pub(crate) fn untrack_selected(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::untrack_selected, cx);
+    }
+
+    /// Stages or unstages the file at `row` alone; the selection stays.
+    pub(crate) fn toggle_stage_row(
+        &mut self,
+        window: WindowId,
+        row: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_write_action(window, |session| session.toggle_stage_row(row), cx);
+    }
+
+    /// Adds a rule of `kind` to `.gitignore` for the marked or selected files
+    /// and closes the Ignore menu it was chosen from.
+    pub(crate) fn ignore_selected(
+        &mut self,
+        window: WindowId,
+        kind: IgnoreKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_write_action(window, |session| session.ignore_selected(kind), cx);
+        self.set_ignore_open(window, false, cx);
+    }
+
+    /// Runs one of the session's write actions on the active tab; when it
+    /// queued a request the queue starts draining.
+    fn run_write_action(
+        &mut self,
+        window: WindowId,
+        action: impl FnOnce(&mut Session) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if !self.session_mut(tab).is_some_and(action) {
+            return;
+        }
+        self.pump_writes(tab, cx);
+        cx.notify();
+    }
+
+    /// Runs the queued write requests strictly one at a time, so Git never
+    /// sees two at once and the second runs against what the first left. Once
+    /// the last one settled the working tree is loaded again and what the
+    /// write did is shown as a notice; a failure keeps the banner up and
+    /// nothing further runs. A tab closed meanwhile drops everything.
+    fn pump_writes(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        let Some(request) = session.begin_write() else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::write(root, request.clone()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                if !app
+                    .session_mut(tab)
+                    .is_some_and(|session| session.finish_write(&request, outcome))
+                {
+                    return;
+                }
+                let settled = app.windows.tab(tab).is_some_and(|tab| {
+                    !tab.session.write_in_flight() && tab.session.writes_pending() == 0
+                });
+                if settled {
+                    // `load` clears the notice on its way, so the sentence
+                    // saying what the write did is set after it.
+                    app.load(tab, cx);
+                    let notice = app
+                        .session_mut(tab)
+                        .and_then(|session| session.take_write_notice());
+                    if let Some(session) = app.session_mut(tab)
+                        && let Some(notice) = notice
+                    {
+                        session.set_notice(Some(notice));
+                    }
+                } else {
+                    app.pump_writes(tab, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens or closes the Ignore menu over the local changes column.
+    pub(crate) fn set_ignore_open(&mut self, window: WindowId, open: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_ignore_open(open))
+        {
+            cx.notify();
+        }
+    }
+
+    /// A key typed into the Ignore menu's pattern field; a submitted pattern
+    /// queues a rule for `.gitignore`, and the menu closes either way.
+    pub(crate) fn ignore_key(
+        &mut self,
+        window: WindowId,
+        key: Key,
+        cx: &mut Context<Self>,
+    ) -> IgnoreEdit {
+        let Some(tab) = self.active_tab(window) else {
+            return IgnoreEdit::Ignored;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return IgnoreEdit::Ignored;
+        };
+        let edit = session.ignore_key(key);
+        if edit != IgnoreEdit::Ignored {
+            if edit == IgnoreEdit::Submitted {
+                self.pump_writes(tab, cx);
+            }
+            cx.notify();
+        }
+        edit
+    }
+
+    /// Dismisses the banner of a failed write.
+    pub(crate) fn dismiss_write_failure(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.dismiss_write_failure())
+        {
+            cx.notify();
+        }
     }
 
     fn session_mut(&mut self, tab: TabId) -> Option<&mut Session> {

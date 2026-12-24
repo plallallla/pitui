@@ -21,6 +21,7 @@ actions!(
         FoldAll,
         UnfoldAll,
         ToggleDetails,
+        ToggleStage,
         GoToParent,
         GoBack,
         GoForward,
@@ -168,29 +169,39 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(find_next, FindNext, None),
         KeyBinding::new(find_prev, FindPrev, None),
         KeyBinding::new(hunk_next, HunkNext, None),
+        // Space stages or unstages the selected files where the file column of
+        // the Local Changes pane has the focus — the only element that carries
+        // the `FileColumn` context. Everywhere else the key stays free for the
+        // quick look, which listens for it directly.
+        KeyBinding::new("space", ToggleStage, Some("FileColumn")),
     ];
     // A text field edits through a key-down listener, but gpui runs the
     // bindings before any listener and a handled action keeps the key from
     // reaching it. Bound to no action inside a field, these keys fall through
-    // to the field instead: same depth as the global ones, added later.
+    // to the field instead: same depth as the global ones, added later. Space
+    // is among them because the file column's own filter field sits inside the
+    // `FileColumn` context, where the key would otherwise stage; the deeper
+    // `TextInput` context outranks it.
     #[cfg(target_os = "macos")]
-    let field_keys: [&str; 8] = [
+    let field_keys: [&str; 9] = [
         "escape",
         "left",
         "right",
         "up",
         "down",
+        "space",
         "cmd-c",
         "cmd-left",
         "cmd-right",
     ];
     #[cfg(not(target_os = "macos"))]
-    let field_keys: [&str; 8] = [
+    let field_keys: [&str; 9] = [
         "escape",
         "left",
         "right",
         "up",
         "down",
+        "space",
         "ctrl-c",
         "alt-left",
         "alt-right",

@@ -13,6 +13,7 @@ mod file_column;
 mod file_tree;
 mod git_io;
 mod history;
+mod ignore_menu;
 mod keys;
 mod ref_tree;
 mod review;

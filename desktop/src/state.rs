@@ -5,7 +5,7 @@
 //! stay testable without a GPUI context.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -16,7 +16,8 @@ use pitui_core::{
 };
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
-    ChangeKind, Comparison, Details, DiffEnd, HistoryPage, HistoryRow, PatchText, Snapshot,
+    ChangeKind, Comparison, Details, DiffEnd, HistoryPage, HistoryRow, IgnoreRule, PatchText,
+    Snapshot, StatusOptions, UntrackedMode, WriteReport, WriteRequest,
 };
 
 use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
@@ -67,6 +68,38 @@ pub enum FindEdit {
     Ignored,
     Changed,
     Submitted { backward: bool },
+    Escape,
+}
+
+/// What a file is listed by in the working-tree column: its section, path and
+/// old path. A file staged and unstaged is listed under two sections, so the
+/// section is part of which entry is meant.
+pub type FileKey = (String, GitPath, Option<GitPath>);
+
+/// A rule the Ignore menu offers for the selected files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IgnoreKind {
+    /// The file itself, every pattern character in its name escaped.
+    File,
+    /// The folder holding it, and everything below.
+    Directory,
+    /// Every file ending in the same extension.
+    Extension,
+    /// Text the user typed, kept as the pattern it is.
+    Pattern(String),
+}
+
+/// What the Ignore menu did with a key, for the caller to react to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgnoreEdit {
+    /// The key was not the menu's to edit, or the pattern had nothing to
+    /// ignore; the keystroke stays free.
+    Ignored,
+    /// The pattern text moved; the menu re-renders.
+    Changed,
+    /// A rule was queued for `.gitignore` and the menu closed.
+    Submitted,
+    /// The menu closed, the text untouched.
     Escape,
 }
 
@@ -139,6 +172,8 @@ pub struct LoadRequest {
     pub first_parent: bool,
     /// Rows to fetch at once: a refresh keeps what the user already paged in.
     pub limit: usize,
+    /// How the working tree is listed: untracked and ignored files on or off.
+    pub status: StatusOptions,
 }
 
 /// Identifies one page request of the history chain on screen. The chain is
@@ -245,6 +280,25 @@ pub struct Session {
     file_filter_open: bool,
     /// The filter field's text; the query the column's paths are matched by.
     file_filter: TextInput,
+    /// Whether untracked files are listed in the local changes column.
+    show_untracked: bool,
+    /// Whether ignored files are listed too, in a section of their own.
+    show_ignored: bool,
+    /// The files marked for the next write action, by what the column lists
+    /// them as.
+    marks: HashSet<FileKey>,
+    /// Write requests waiting for their turn; Git runs one at a time.
+    writes: VecDeque<WriteRequest>,
+    /// The request Git is running, so only its own answer is applied.
+    write_in_flight: Option<WriteRequest>,
+    /// What Git said when the last write failed, for a banner.
+    write_failure: Option<String>,
+    /// What the last write did, shown as a notice once the reload landed.
+    write_notice: Option<String>,
+    /// Whether the Ignore menu over the local changes column is open.
+    ignore_open: bool,
+    /// The Ignore menu's pattern field.
+    ignore_draft: TextInput,
     layout: Layout,
     /// Selections left behind by `navigate_to`, newest last.
     back: Vec<CommitHash>,
@@ -299,6 +353,15 @@ impl Session {
             find: TextInput::default(),
             file_filter_open: false,
             file_filter: TextInput::default(),
+            show_untracked: true,
+            show_ignored: false,
+            marks: HashSet::new(),
+            writes: VecDeque::new(),
+            write_in_flight: None,
+            write_failure: None,
+            write_notice: None,
+            ignore_open: false,
+            ignore_draft: TextInput::default(),
             layout: Layout::Auto,
             back: Vec::new(),
             forward: Vec::new(),
@@ -340,6 +403,7 @@ impl Session {
             scope: self.scope.clone(),
             first_parent: self.first_parent,
             limit: self.history().len().max(HISTORY_PAGE),
+            status: self.status_options(),
         }
     }
 
@@ -365,6 +429,17 @@ impl Session {
         self.find.clear();
         self.file_filter_open = false;
         self.file_filter.clear();
+        // Marks name files of this repository, and a queued request names
+        // paths of it too: neither may reach the next one, which loads under
+        // another root. A write already running finishes on its own, and its
+        // answer is dropped as the one in flight is forgotten here.
+        self.marks.clear();
+        self.writes.clear();
+        self.write_in_flight = None;
+        self.write_failure = None;
+        self.write_notice = None;
+        self.ignore_open = false;
+        self.ignore_draft.clear();
         // The column's own filter survives `set_groups`, so the switch lifts
         // it here; the next repository lists everything it changed.
         self.files.set_filter("");
@@ -548,6 +623,61 @@ impl Session {
     /// reloads. Folding is untouched: the two never mix.
     pub fn toggle_first_parent(&mut self) -> bool {
         self.first_parent = !self.first_parent;
+        true
+    }
+
+    /// The column on screen: the history with its details, or the local
+    /// changes.
+    pub fn pane(&self) -> Pane {
+        self.pane
+    }
+
+    /// How Git lists the working tree on the next load: every untracked file
+    /// or none of them, with the ignored ones only when asked for.
+    pub fn status_options(&self) -> StatusOptions {
+        StatusOptions {
+            untracked: if self.show_untracked {
+                UntrackedMode::All
+            } else {
+                UntrackedMode::None
+            },
+            ignored: self.show_ignored,
+        }
+    }
+
+    /// Whether untracked files are listed in the local changes column.
+    pub fn show_untracked(&self) -> bool {
+        self.show_untracked
+    }
+
+    /// Whether ignored files are listed too, in a section of their own.
+    pub fn show_ignored(&self) -> bool {
+        self.show_ignored
+    }
+
+    /// Lists or hides the untracked files; the caller reloads. Git lists
+    /// ignored files only together with untracked ones, so hiding the latter
+    /// hides the former too. Returns whether the options changed.
+    pub fn set_show_untracked(&mut self, show: bool) -> bool {
+        let show_ignored = self.show_ignored && show;
+        if self.show_untracked == show && self.show_ignored == show_ignored {
+            return false;
+        }
+        self.show_untracked = show;
+        self.show_ignored = show_ignored;
+        true
+    }
+
+    /// Lists or hides the ignored files; the caller reloads. Git lists them
+    /// only together with untracked ones, so showing them turns those on too.
+    /// Returns whether the options changed.
+    pub fn set_show_ignored(&mut self, show: bool) -> bool {
+        let show_untracked = self.show_untracked || show;
+        if self.show_ignored == show && self.show_untracked == show_untracked {
+            return false;
+        }
+        self.show_ignored = show;
+        self.show_untracked = show_untracked;
         true
     }
 
@@ -766,10 +896,17 @@ impl Session {
             .is_some_and(|snapshot| snapshot.branch.is_none() && snapshot.head.is_some())
     }
 
+    /// Changes the local changes badge counts: everything Git listed except
+    /// the ignored files, which are only shown on request and are nothing to
+    /// do.
     pub fn working_tree_count(&self) -> usize {
-        self.loaded
-            .as_ref()
-            .map_or(0, |snapshot| snapshot.changes.len())
+        self.loaded.as_ref().map_or(0, |snapshot| {
+            snapshot
+                .changes
+                .iter()
+                .filter(|change| !change.is_ignored())
+                .count()
+        })
     }
 
     pub fn has_more(&self) -> bool {
@@ -1170,8 +1307,13 @@ impl Session {
     /// [`Self::refresh_files`] with the selection to keep spelled out, for the
     /// refresh a new snapshot triggers: the clearing it runs before the rebuild
     /// would otherwise lose the selection before the column is read again.
-    fn refresh_files_with(&mut self, selected: Option<(String, GitPath, Option<GitPath>)>) -> bool {
+    fn refresh_files_with(&mut self, selected: Option<FileKey>) -> bool {
         let listed = self.files.set_groups(self.file_groups());
+        // A mark survives the rebuild only while the column still lists its
+        // file: a file Git no longer reports is nothing to act on.
+        let mut marks = std::mem::take(&mut self.marks);
+        marks.retain(|key| self.row_of_key(key).is_some());
+        self.marks = marks;
         let selection = match selected.as_ref().and_then(|key| self.row_of_key(key)) {
             Some(row) => self.select_file_row(Some(row)),
             None => self.sync_file_selection(true),
@@ -1209,7 +1351,8 @@ impl Session {
     }
 
     /// Ends for the section the selected working-tree entry sits in. A
-    /// conflicted path has no single patch to show.
+    /// conflicted path has no single patch to show; an ignored file shows
+    /// like an untracked one, as what it holds against nothing.
     fn worktree_ends(&self) -> Option<(DiffEnd, DiffEnd)> {
         let (group, _) = self.selected_entry()?;
         match change_group_of(&group.label)? {
@@ -1220,12 +1363,14 @@ impl Session {
                 DiffEnd::Index,
             )),
             ChangeGroup::Unstaged => Some((DiffEnd::Index, DiffEnd::Worktree)),
-            ChangeGroup::Untracked => Some((DiffEnd::EmptyTree, DiffEnd::Worktree)),
+            ChangeGroup::Untracked | ChangeGroup::Ignored => {
+                Some((DiffEnd::EmptyTree, DiffEnd::Worktree))
+            }
             ChangeGroup::Conflicted => None,
         }
     }
 
-    /// The sections the column lists for whatever is on screen: the four
+    /// The sections the column lists for whatever is on screen: the five
     /// working-tree groups, or one section for the comparison or the commit.
     fn file_groups(&self) -> Vec<FileGroup> {
         match self.pane {
@@ -1277,8 +1422,8 @@ impl Session {
         }
     }
 
-    /// The working-tree sections in display order, keeping the paths so the
-    /// column can hand entries back to Git.
+    /// The working-tree sections in display order, the ignored files last,
+    /// keeping the paths so the column can hand entries back to Git.
     fn worktree_groups(&self) -> Vec<FileGroup> {
         let Some(snapshot) = self.loaded.as_ref() else {
             return Vec::new();
@@ -1288,6 +1433,7 @@ impl Session {
             ChangeGroup::Staged,
             ChangeGroup::Unstaged,
             ChangeGroup::Untracked,
+            ChangeGroup::Ignored,
         ]
         .into_iter()
         .filter_map(|group| {
@@ -1315,17 +1461,12 @@ impl Session {
 
     /// What names the selected file: its section label, path and old path, the
     /// same triple a rebuilt section lists it under.
-    fn selected_file_key(&self) -> Option<(String, GitPath, Option<GitPath>)> {
-        let (group, entry) = self.selected_entry()?;
-        Some((
-            group.label.clone(),
-            entry.path.clone(),
-            entry.old_path.clone(),
-        ))
+    fn selected_file_key(&self) -> Option<FileKey> {
+        self.file_key_at(self.file_row?)
     }
 
     /// The row a rebuilt column lists a file under, found by its key.
-    fn row_of_key(&self, key: &(String, GitPath, Option<GitPath>)) -> Option<usize> {
+    fn row_of_key(&self, key: &FileKey) -> Option<usize> {
         let (label, path, old_path) = (&key.0, &key.1, &key.2);
         let group = self
             .files
@@ -1524,6 +1665,382 @@ impl Session {
                     self.set_file_filter(&query);
                 }
                 FindEdit::Changed
+            }
+        }
+    }
+
+    // Local changes: marks, write actions and the Ignore menu ---------------
+
+    /// Whether the file at `row` is marked for the next write action.
+    pub fn is_row_marked(&self, row: usize) -> bool {
+        self.file_key_at(row)
+            .is_some_and(|key| self.marks.contains(&key))
+    }
+
+    /// Marks or unmarks the file at `row`; `false` when the row shows no file.
+    pub fn toggle_row_mark(&mut self, row: usize) -> bool {
+        let Some(key) = self.file_key_at(row) else {
+            return false;
+        };
+        if !self.marks.remove(&key) {
+            self.marks.insert(key);
+        }
+        true
+    }
+
+    /// Marks every file row from the selected one — or the first when nothing
+    /// is selected — to `row`, in column order, then selects `row`. Returns
+    /// whether the marks or the selection changed.
+    pub fn extend_file_mark(&mut self, row: usize) -> bool {
+        if self.files.file_at(row).is_none() {
+            return false;
+        }
+        let Some(start) = self.file_row.or_else(|| self.files.next_file(None)) else {
+            return false;
+        };
+        let (from, to) = if start <= row {
+            (start, row)
+        } else {
+            (row, start)
+        };
+        let mut marked = false;
+        for index in from..=to {
+            if let Some(key) = self.file_key_at(index)
+                && self.marks.insert(key)
+            {
+                marked = true;
+            }
+        }
+        let selected = self.select_file_row(Some(row));
+        marked || selected
+    }
+
+    pub fn marked_count(&self) -> usize {
+        self.marks.len()
+    }
+
+    /// Unmarks every file; `false` when none was marked.
+    pub fn clear_marks(&mut self) -> bool {
+        if self.marks.is_empty() {
+            return false;
+        }
+        self.marks.clear();
+        true
+    }
+
+    /// The key of the file a row lists; `None` for a header, a folder or a row
+    /// past the end.
+    fn file_key_at(&self, row: usize) -> Option<FileKey> {
+        let (group, _, entry) = self.files.file_at(row)?;
+        Some((
+            group.label.clone(),
+            entry.path.clone(),
+            entry.old_path.clone(),
+        ))
+    }
+
+    /// The files the next write acts on: the marked ones in column order, or
+    /// the selected file when none is marked. A mark counts while a filter
+    /// hides its row, as the file is still listed.
+    fn write_targets(&self) -> Vec<FileKey> {
+        if self.marks.is_empty() {
+            return self.selected_file_key().into_iter().collect();
+        }
+        self.files
+            .groups()
+            .iter()
+            .flat_map(|group| {
+                group.entries.iter().map(move |entry| {
+                    (
+                        group.label.clone(),
+                        entry.path.clone(),
+                        entry.old_path.clone(),
+                    )
+                })
+            })
+            .filter(|key| self.marks.contains(key))
+            .collect()
+    }
+
+    /// The paths an entry is acted on at: the old path of a rename first, then
+    /// its own, so a staged rename is acted on at both ends.
+    fn entry_paths(entry: &FileEntry) -> Vec<GitPath> {
+        entry
+            .old_path
+            .iter()
+            .cloned()
+            .chain(Some(entry.path.clone()))
+            .collect()
+    }
+
+    /// Paths of every target listed under one of `groups`, each once.
+    fn write_paths(&self, groups: &[ChangeGroup]) -> Vec<GitPath> {
+        let mut seen = HashSet::new();
+        self.write_targets()
+            .into_iter()
+            .filter(|(label, _, _)| in_groups(label, groups))
+            .flat_map(|(_, path, old_path)| old_path.into_iter().chain(Some(path)))
+            .filter(|path| seen.insert(path.clone()))
+            .collect()
+    }
+
+    /// Paths of every entry of the sections in `groups`, marked or not, each
+    /// once.
+    fn section_paths(&self, groups: &[ChangeGroup]) -> Vec<GitPath> {
+        let mut seen = HashSet::new();
+        self.files
+            .groups()
+            .iter()
+            .filter(|group| in_groups(&group.label, groups))
+            .flat_map(|group| group.entries.iter().flat_map(Self::entry_paths))
+            .filter(|path| seen.insert(path.clone()))
+            .collect()
+    }
+
+    /// Whether any of `groups` lists an entry.
+    fn has_entries_in(&self, groups: &[ChangeGroup]) -> bool {
+        self.files
+            .groups()
+            .iter()
+            .any(|group| in_groups(&group.label, groups) && !group.entries.is_empty())
+    }
+
+    /// The targets outside the Ignored section: the files the Ignore menu
+    /// offers a rule for. The files of a comparison or a commit are no write's
+    /// to make.
+    fn ignorable_paths(&self) -> Vec<GitPath> {
+        self.write_targets()
+            .into_iter()
+            .filter(|(label, _, _)| {
+                change_group_of(label).is_some_and(|group| group != ChangeGroup::Ignored)
+            })
+            .map(|(_, path, _)| path)
+            .collect()
+    }
+
+    /// Stages the targets listed as conflicted, unstaged or untracked; staging
+    /// a conflicted file marks it resolved, as in Fork. Returns whether a
+    /// request was enqueued.
+    pub fn stage_selected(&mut self) -> bool {
+        self.enqueue_unless_empty(WriteRequest::Stage(self.write_paths(STAGE_GROUPS)))
+    }
+
+    /// Unstages the targets listed as staged; the working tree stays.
+    pub fn unstage_selected(&mut self) -> bool {
+        self.enqueue_unless_empty(WriteRequest::Unstage(
+            self.write_paths(&[ChangeGroup::Staged]),
+        ))
+    }
+
+    /// Unstages the targets listed as staged and stages the others, the two
+    /// requests in that order and each only when it has a path.
+    pub fn toggle_stage_selected(&mut self) -> bool {
+        let unstaged = self.enqueue_unless_empty(WriteRequest::Unstage(
+            self.write_paths(&[ChangeGroup::Staged]),
+        ));
+        let staged = self.enqueue_unless_empty(WriteRequest::Stage(self.write_paths(STAGE_GROUPS)));
+        unstaged || staged
+    }
+
+    /// The decision of [`Self::toggle_stage_selected`] for the file at `row`
+    /// alone, whatever is marked; the selection stays where it is.
+    pub fn toggle_stage_row(&mut self, row: usize) -> bool {
+        let request = match self.files.file_at(row) {
+            Some((group, _, entry))
+                if change_group_of(&group.label) == Some(ChangeGroup::Staged) =>
+            {
+                WriteRequest::Unstage(Self::entry_paths(entry))
+            }
+            Some((group, _, entry)) if in_groups(&group.label, STAGE_GROUPS) => {
+                WriteRequest::Stage(Self::entry_paths(entry))
+            }
+            _ => return false,
+        };
+        self.enqueue_unless_empty(request)
+    }
+
+    /// Stages every conflicted, unstaged and untracked entry, marked or not.
+    pub fn stage_all(&mut self) -> bool {
+        self.enqueue_unless_empty(WriteRequest::Stage(self.section_paths(STAGE_GROUPS)))
+    }
+
+    /// Unstages every staged entry, marked or not.
+    pub fn unstage_all(&mut self) -> bool {
+        self.enqueue_unless_empty(WriteRequest::Unstage(
+            self.section_paths(&[ChangeGroup::Staged]),
+        ))
+    }
+
+    /// Untracks the targets listed as staged or unstaged, keeping the files on
+    /// disk; an untracked file already is out of the index.
+    pub fn untrack_selected(&mut self) -> bool {
+        self.enqueue_unless_empty(WriteRequest::Untrack(self.write_paths(UNTRACK_GROUPS)))
+    }
+
+    /// Adds one rule per target for `kind` to `.gitignore`, each once; a file
+    /// already listed as ignored gets none. Returns whether a request was
+    /// enqueued.
+    pub fn ignore_selected(&mut self, kind: IgnoreKind) -> bool {
+        let mut rules: Vec<IgnoreRule> = Vec::new();
+        for path in self.ignorable_paths() {
+            if let Some(rule) = ignore_rule_of(&path, &kind)
+                && !rules.contains(&rule)
+            {
+                rules.push(rule);
+            }
+        }
+        self.enqueue_unless_empty(WriteRequest::Ignore(rules))
+    }
+
+    /// Whether anything is staged, for the Unstage All button.
+    pub fn has_staged(&self) -> bool {
+        self.has_entries_in(&[ChangeGroup::Staged])
+    }
+
+    /// Whether [`Self::stage_all`] has anything to act on.
+    pub fn has_unstaged(&self) -> bool {
+        self.has_entries_in(STAGE_GROUPS)
+    }
+
+    /// Whether [`Self::stage_selected`] has a file to act on.
+    pub fn can_stage_selected(&self) -> bool {
+        !self.write_paths(STAGE_GROUPS).is_empty()
+    }
+
+    /// Whether [`Self::unstage_selected`] has a file to act on.
+    pub fn can_unstage_selected(&self) -> bool {
+        !self.write_paths(&[ChangeGroup::Staged]).is_empty()
+    }
+
+    /// Whether [`Self::untrack_selected`] has a file to act on.
+    pub fn can_untrack_selected(&self) -> bool {
+        !self.write_paths(UNTRACK_GROUPS).is_empty()
+    }
+
+    /// Whether the Ignore menu has a file to offer a rule for.
+    pub fn can_ignore_selected(&self) -> bool {
+        !self.ignorable_paths().is_empty()
+    }
+
+    /// Queues `request` behind the ones waiting; a failure shown from the
+    /// previous run goes with it.
+    pub fn enqueue_write(&mut self, request: WriteRequest) {
+        self.writes.push_back(request);
+        self.write_failure = None;
+    }
+
+    /// Queues `request` unless it names nothing, which Git would refuse.
+    fn enqueue_unless_empty(&mut self, request: WriteRequest) -> bool {
+        if request_count(&request) == 0 {
+            return false;
+        }
+        self.enqueue_write(request);
+        true
+    }
+
+    /// Hands the next request to the caller to run. Git runs one request at a
+    /// time, so `None` while one is in flight or nothing is waiting.
+    pub fn begin_write(&mut self) -> Option<WriteRequest> {
+        if self.write_in_flight.is_some() {
+            return None;
+        }
+        let request = self.writes.pop_front()?;
+        self.write_in_flight = Some(request.clone());
+        Some(request)
+    }
+
+    /// Returns whether the answer was applied; one to a request that is not
+    /// the one in flight is dropped. A failure is shown and drops whatever was
+    /// queued behind it, so nothing runs after a failure.
+    pub fn finish_write(
+        &mut self,
+        request: &WriteRequest,
+        outcome: Result<WriteReport, GitFailure>,
+    ) -> bool {
+        if self.write_in_flight.as_ref() != Some(request) {
+            return false;
+        }
+        self.write_in_flight = None;
+        match outcome {
+            Ok(report) => self.write_notice = Some(report.message),
+            Err(failure) => {
+                self.write_failure = Some(sanitize_failure(&failure.stderr));
+                self.writes.clear();
+            }
+        }
+        true
+    }
+
+    /// Whether Git is running a write request.
+    pub fn write_in_flight(&self) -> bool {
+        self.write_in_flight.is_some()
+    }
+
+    /// How many requests are waiting for their turn.
+    pub fn writes_pending(&self) -> usize {
+        self.writes.len()
+    }
+
+    /// What Git said when the last write failed.
+    pub fn write_failure(&self) -> Option<&str> {
+        self.write_failure.as_deref()
+    }
+
+    /// Dismisses the failure banner; `false` when there was none.
+    pub fn dismiss_write_failure(&mut self) -> bool {
+        self.write_failure.take().is_some()
+    }
+
+    /// Takes the sentence saying what the last write did, for the notice
+    /// shown once the reload landed.
+    pub fn take_write_notice(&mut self) -> Option<String> {
+        self.write_notice.take()
+    }
+
+    /// Whether the Ignore menu over the local changes column is open.
+    pub fn ignore_open(&self) -> bool {
+        self.ignore_open
+    }
+
+    /// Opens or closes the Ignore menu. Opening selects the whole pattern, so
+    /// the first keystroke replaces it; closing keeps the text for the next
+    /// time.
+    pub fn set_ignore_open(&mut self, open: bool) -> bool {
+        if self.ignore_open == open {
+            return false;
+        }
+        self.ignore_open = open;
+        if open {
+            self.ignore_draft.key(crate::text_input::Key::SelectAll);
+        }
+        true
+    }
+
+    pub fn ignore_draft(&self) -> &TextInput {
+        &self.ignore_draft
+    }
+
+    /// Applies a key to the pattern field. Enter queues a rule for the typed
+    /// pattern and closes the menu, Escape closes it without a rule, and
+    /// anything the field does not edit stays free.
+    pub fn ignore_key(&mut self, key: crate::text_input::Key) -> IgnoreEdit {
+        match self.ignore_draft.key(key) {
+            crate::text_input::Outcome::Submitted { .. } => {
+                let pattern = self.ignore_draft.text().to_string();
+                self.set_ignore_open(false);
+                if self.ignore_selected(IgnoreKind::Pattern(pattern)) {
+                    IgnoreEdit::Submitted
+                } else {
+                    IgnoreEdit::Ignored
+                }
+            }
+            crate::text_input::Outcome::Escape => {
+                self.set_ignore_open(false);
+                IgnoreEdit::Escape
+            }
+            crate::text_input::Outcome::Changed => IgnoreEdit::Changed,
+            crate::text_input::Outcome::Ignored | crate::text_input::Outcome::Copied(_) => {
+                IgnoreEdit::Ignored
             }
         }
     }
@@ -1934,6 +2451,8 @@ pub enum ChangeGroup {
     Staged,
     Unstaged,
     Untracked,
+    /// Files an ignore rule hides from the changes; listed only on request.
+    Ignored,
 }
 
 impl ChangeGroup {
@@ -1943,6 +2462,7 @@ impl ChangeGroup {
             Self::Staged => "Staged",
             Self::Unstaged => "Unstaged",
             Self::Untracked => "Untracked",
+            Self::Ignored => "Ignored",
         }
     }
 }
@@ -1955,19 +2475,85 @@ fn belongs_to(change: &WorkingTreeChange, group: ChangeGroup) -> bool {
             !change.is_conflicted() && !change.is_untracked() && change.has_worktree_changes()
         }
         ChangeGroup::Untracked => change.is_untracked(),
+        ChangeGroup::Ignored => change.is_ignored(),
     }
 }
 
-/// The group a column section was built for, back from the label it shows.
+/// The sections whose files `git add` moves on: staging a conflicted file
+/// marks it resolved, as in Fork.
+const STAGE_GROUPS: &[ChangeGroup] = &[
+    ChangeGroup::Conflicted,
+    ChangeGroup::Unstaged,
+    ChangeGroup::Untracked,
+];
+
+/// The sections `git rm --cached` takes a file out of; an untracked file
+/// already is out of the index.
+const UNTRACK_GROUPS: &[ChangeGroup] = &[ChangeGroup::Staged, ChangeGroup::Unstaged];
+
+/// The group a column section was built for, back from the label it shows;
+/// `None` for the files of a comparison or a commit, which no write acts on.
 fn change_group_of(label: &str) -> Option<ChangeGroup> {
     [
         ChangeGroup::Conflicted,
         ChangeGroup::Staged,
         ChangeGroup::Unstaged,
         ChangeGroup::Untracked,
+        ChangeGroup::Ignored,
     ]
     .into_iter()
     .find(|group| group.label() == label)
+}
+
+/// Whether a section label names one of `groups`.
+fn in_groups(label: &str, groups: &[ChangeGroup]) -> bool {
+    change_group_of(label).is_some_and(|group| groups.contains(&group))
+}
+
+/// The rule `kind` makes for `path`: the file itself, the folder holding it (a
+/// top-level file has none, so it gets the file rule), every file of its
+/// extension (a file without one falls back to the file rule too), or the
+/// typed pattern, which is nothing when empty.
+fn ignore_rule_of(path: &GitPath, kind: &IgnoreKind) -> Option<IgnoreRule> {
+    let file = || IgnoreRule::File(path.clone());
+    match kind {
+        IgnoreKind::File => Some(file()),
+        IgnoreKind::Directory => Some(match path.as_str().rsplit_once('/') {
+            Some((parent, _)) => IgnoreRule::Directory(GitPath::from(parent)),
+            None => file(),
+        }),
+        IgnoreKind::Extension => Some(match extension_of(path.as_str()) {
+            Some(extension) => IgnoreRule::Pattern(format!("*.{extension}")),
+            None => file(),
+        }),
+        IgnoreKind::Pattern(text) => {
+            let pattern = text.trim();
+            (!pattern.is_empty()).then(|| IgnoreRule::Pattern(pattern.to_string()))
+        }
+    }
+}
+
+/// The extension of a file name: what follows its last dot, `None` for a
+/// dotfile (`.gitignore` is a name, not an extension), a trailing dot or a
+/// name without one.
+fn extension_of(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next()?;
+    if name.starts_with('.') {
+        return None;
+    }
+    let (_, extension) = name.rsplit_once('.')?;
+    (!extension.is_empty()).then_some(extension)
+}
+
+/// How many paths or rules `request` names; a request without any is refused
+/// before Git runs, so the queue never holds one.
+fn request_count(request: &WriteRequest) -> usize {
+    match request {
+        WriteRequest::Stage(paths)
+        | WriteRequest::Unstage(paths)
+        | WriteRequest::Untrack(paths) => paths.len(),
+        WriteRequest::Ignore(rules) => rules.len(),
+    }
 }
 
 /// Status letter of a working-tree entry as the column shows it: `staged`
@@ -2115,7 +2701,7 @@ mod tests {
     use crate::file_tree::{FileRow, FileView};
     use crate::text_input::Key;
     use pitui_core::{BranchKind, BranchName, GitPath};
-    use pitui_git::desktop::{ChangeKind, DiffEnd, FileChange, PatchContext};
+    use pitui_git::desktop::{ChangeKind, DiffEnd, FileChange, PatchContext, WriteReport};
     use std::time::Duration;
 
     fn row(oid: &str, parents: &[&str]) -> HistoryRow {
@@ -4713,5 +5299,949 @@ mod tests {
             Some(3),
             "the first file keeps its place"
         );
+    }
+
+    // Local changes: status options ------------------------------------------
+
+    #[test]
+    fn status_options_default_to_every_untracked_file_and_no_ignored_ones() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert_eq!(session.pane(), Pane::History);
+        assert_eq!(session.status_options(), StatusOptions::default());
+        assert!(session.show_untracked());
+        assert!(!session.show_ignored());
+
+        // Showing ignored files turns the untracked ones on: Git lists the
+        // former only together with the latter.
+        assert!(session.set_show_ignored(true));
+        assert!(session.show_ignored() && session.show_untracked());
+        assert_eq!(
+            session.status_options(),
+            StatusOptions {
+                untracked: UntrackedMode::All,
+                ignored: true
+            }
+        );
+        assert!(!session.set_show_ignored(true), "already shown");
+        assert!(!session.set_show_untracked(true), "already shown");
+
+        // Hiding the untracked files hides the ignored ones with them.
+        assert!(session.set_show_untracked(false));
+        assert!(!session.show_untracked() && !session.show_ignored());
+        assert_eq!(
+            session.status_options(),
+            StatusOptions {
+                untracked: UntrackedMode::None,
+                ignored: false
+            }
+        );
+        assert!(!session.set_show_untracked(false), "already hidden");
+        assert!(!session.set_show_ignored(false), "already hidden");
+
+        // Showing the ignored files brings the untracked ones back.
+        assert!(session.set_show_ignored(true));
+        assert_eq!(
+            session.status_options(),
+            StatusOptions {
+                untracked: UntrackedMode::All,
+                ignored: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_load_request_carries_the_status_options() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let request = session.begin_load(PathBuf::from("/repo"));
+        assert_eq!(request.status, StatusOptions::default());
+
+        session.set_show_ignored(true);
+        let request = session.begin_load(PathBuf::from("/repo"));
+        assert_eq!(
+            request.status,
+            StatusOptions {
+                untracked: UntrackedMode::All,
+                ignored: true
+            }
+        );
+
+        session.set_show_untracked(false);
+        let request = session.begin_load(PathBuf::from("/repo"));
+        assert_eq!(
+            request.status,
+            StatusOptions {
+                untracked: UntrackedMode::None,
+                ignored: false
+            }
+        );
+        // A listing option is a way of reading, like the diff options: it
+        // travels to the next repository too.
+        let request = session.begin_load(PathBuf::from("/elsewhere"));
+        assert_eq!(
+            request.status,
+            StatusOptions {
+                untracked: UntrackedMode::None,
+                ignored: false
+            }
+        );
+    }
+
+    #[test]
+    fn ignored_files_are_listed_last_under_their_own_section_and_not_counted() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        let mut changes = working_changes();
+        changes.push(change('!', '!', ".env"));
+        changes.push(change('!', '!', "target/debug"));
+        session.apply_snapshot(generation, Ok(working(chain(), changes)));
+        session.show_pane(Pane::Changes);
+
+        let labels: Vec<&str> = session
+            .files()
+            .groups()
+            .iter()
+            .map(|group| group.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            ["Conflicted", "Staged", "Unstaged", "Untracked", "Ignored"]
+        );
+        let paths = |label: &str| -> Vec<String> {
+            session
+                .files()
+                .groups()
+                .iter()
+                .find(|group| group.label == label)
+                .map(|group| {
+                    group
+                        .entries
+                        .iter()
+                        .map(|entry| entry.path.as_str().to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(paths("Ignored"), [".env", "target/debug"]);
+        // An ignored file is in no other section.
+        assert_eq!(paths("Staged"), ["src/both.rs", "src/staged.rs"]);
+        assert_eq!(paths("Unstaged"), ["src/both.rs", "src/unstaged.rs"]);
+        assert_eq!(paths("Untracked"), ["notes.txt"]);
+        let (_, _, ignored) = session
+            .files()
+            .file_at(row_of(&session, "Ignored", ".env").unwrap())
+            .expect("an ignored entry");
+        assert_eq!(ignored.kind, ChangeKind::Ignored);
+        // The badge counts what there is to do; an ignored file is not.
+        assert_eq!(session.working_tree_count(), 5);
+
+        // An ignored file shows like an untracked one: its content against
+        // nothing.
+        assert!(session.select_file_row(row_of(&session, "Ignored", ".env")));
+        assert_eq!(
+            session.diff_ends(),
+            Some((DiffEnd::EmptyTree, DiffEnd::Worktree))
+        );
+    }
+
+    // Local changes: marks ----------------------------------------------------
+
+    fn paths(list: &[&str]) -> Vec<GitPath> {
+        list.iter().map(|path| GitPath::from(*path)).collect()
+    }
+
+    fn path(text: &str) -> GitPath {
+        GitPath::from(text)
+    }
+
+    fn renamed(index: char, worktree: char, old: &str, new: &str) -> WorkingTreeChange {
+        WorkingTreeChange {
+            index_status: index,
+            worktree_status: worktree,
+            path: GitPath::from(new),
+            old_path: Some(GitPath::from(old)),
+        }
+    }
+
+    fn report(request: &WriteRequest) -> Result<WriteReport, GitFailure> {
+        Ok(WriteReport {
+            request: request.clone(),
+            paths: request_count(request),
+            message: format!("Did {}", request_count(request)),
+        })
+    }
+
+    fn refused() -> Result<WriteReport, GitFailure> {
+        Err(GitFailure::new(
+            "git add --all",
+            "fatal: not a git repository",
+        ))
+    }
+
+    /// The request Git would run next, answered at once so the one behind it
+    /// can start; `None` when nothing is queued or another one is in flight.
+    fn take_request(session: &mut Session) -> Option<WriteRequest> {
+        let request = session.begin_write();
+        if let Some(request) = &request {
+            assert!(session.finish_write(request, report(request)));
+        }
+        request
+    }
+
+    /// The first row that is no file row: a section header.
+    fn header_row(session: &Session) -> usize {
+        (0..session.files().rows().len())
+            .find(|row| session.files().file_at(*row).is_none())
+            .expect("a header")
+    }
+
+    /// File rows between `from` and `to`, inclusive.
+    fn files_between(session: &Session, from: usize, to: usize) -> usize {
+        (from..=to)
+            .filter(|row| session.files().file_at(*row).is_some())
+            .count()
+    }
+
+    #[test]
+    fn marks_toggle_clear_and_stay_on_file_rows() {
+        let mut session = loaded_working();
+        let staged = row_of(&session, "Staged", "src/staged.rs").unwrap();
+        let unstaged = row_of(&session, "Unstaged", "src/unstaged.rs").unwrap();
+        assert_eq!(session.marked_count(), 0);
+        assert!(!session.is_row_marked(staged));
+
+        assert!(session.toggle_row_mark(staged));
+        assert!(session.is_row_marked(staged));
+        assert_eq!(session.marked_count(), 1);
+        // A header is no file to mark.
+        let header = header_row(&session);
+        assert!(!session.toggle_row_mark(header));
+        assert!(!session.toggle_row_mark(session.files().rows().len()));
+        assert_eq!(session.marked_count(), 1);
+
+        assert!(session.toggle_row_mark(unstaged));
+        assert_eq!(session.marked_count(), 2);
+        assert!(session.toggle_row_mark(staged), "a second toggle unmarks");
+        assert!(!session.is_row_marked(staged));
+        assert_eq!(session.marked_count(), 1);
+
+        assert!(session.toggle_row_mark(staged));
+        assert!(session.clear_marks());
+        assert_eq!(session.marked_count(), 0);
+        assert!(!session.clear_marks(), "nothing was marked");
+        // Marking moves nothing: the selection is the user's.
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("src/clash.rs")
+        );
+    }
+
+    #[test]
+    fn marks_extend_from_the_selection_in_either_direction() {
+        let mut session = loaded_working();
+        let clash = row_of(&session, "Conflicted", "src/clash.rs").unwrap();
+        let staged = row_of(&session, "Staged", "src/staged.rs").unwrap();
+        let both_unstaged = row_of(&session, "Unstaged", "src/both.rs").unwrap();
+        let unstaged = row_of(&session, "Unstaged", "src/unstaged.rs").unwrap();
+        let notes = row_of(&session, "Untracked", "notes.txt").unwrap();
+
+        // Nothing selected: the range starts at the first file row.
+        session.select_file_row(None);
+        assert!(session.extend_file_mark(unstaged));
+        assert_eq!(
+            session.marked_count(),
+            files_between(&session, clash, unstaged)
+        );
+        assert!(session.is_row_marked(clash) && session.is_row_marked(both_unstaged));
+        assert!(!session.is_row_marked(notes));
+        assert_eq!(session.file_row(), Some(unstaged), "the row is selected");
+
+        // Downward from a selection: everything from it to the row is marked,
+        // and the marks before it stay.
+        assert!(session.select_file_row(Some(staged)));
+        assert!(session.extend_file_mark(notes));
+        assert!(session.is_row_marked(notes));
+        assert!(session.is_row_marked(unstaged));
+        assert_eq!(
+            session.marked_count(),
+            files_between(&session, clash, notes)
+        );
+        assert_eq!(session.file_row(), Some(notes));
+
+        // Upward to a row above the selection.
+        assert!(session.clear_marks());
+        assert!(session.select_file_row(Some(unstaged)));
+        assert!(session.extend_file_mark(staged));
+        assert!(session.is_row_marked(staged) && session.is_row_marked(both_unstaged));
+        assert!(!session.is_row_marked(clash), "above the range");
+        assert!(!session.is_row_marked(notes), "below the range");
+        assert_eq!(
+            session.marked_count(),
+            files_between(&session, staged, unstaged)
+        );
+        assert_eq!(session.file_row(), Some(staged));
+
+        // Nothing to change: the range is marked and the row selected.
+        assert!(!session.extend_file_mark(staged));
+        // A header is no end of a range.
+        let header = header_row(&session);
+        assert!(!session.extend_file_mark(header));
+        assert_eq!(session.file_row(), Some(staged));
+    }
+
+    #[test]
+    fn a_mark_counts_while_a_filter_hides_its_row() {
+        let mut session = loaded_working();
+        let unstaged = row_of(&session, "Unstaged", "src/unstaged.rs").unwrap();
+        let notes = row_of(&session, "Untracked", "notes.txt").unwrap();
+        session.toggle_row_mark(unstaged);
+        session.toggle_row_mark(notes);
+        assert!(session.set_file_filter("notes"));
+        assert_eq!(session.marked_count(), 2, "the files are still listed");
+
+        assert!(session.stage_selected());
+        assert_eq!(
+            session.begin_write(),
+            Some(WriteRequest::Stage(paths(&[
+                "src/unstaged.rs",
+                "notes.txt"
+            ])))
+        );
+    }
+
+    #[test]
+    fn marks_are_dropped_when_a_rebuild_no_longer_lists_their_file() {
+        let mut session = loaded_working();
+        let staged = row_of(&session, "Staged", "src/staged.rs").unwrap();
+        let unstaged = row_of(&session, "Unstaged", "src/unstaged.rs").unwrap();
+        session.toggle_row_mark(staged);
+        session.toggle_row_mark(unstaged);
+        assert_eq!(session.marked_count(), 2);
+
+        // The file is gone from the working tree; its mark goes with it. The
+        // other one survives the rebuild, wherever its row moved to.
+        let load = session.begin_load(PathBuf::from("/repo"));
+        let mut changes = working_changes();
+        changes.retain(|change| change.path.as_str() != "src/unstaged.rs");
+        changes.push(change('A', ' ', "aaa.rs"));
+        session.apply_snapshot(load.generation, Ok(working(chain(), changes)));
+        assert_eq!(session.marked_count(), 1);
+        assert!(session.is_row_marked(row_of(&session, "Staged", "src/staged.rs").unwrap()));
+    }
+
+    #[test]
+    fn a_switch_to_another_repository_drops_the_marks_the_queue_and_the_ignore_menu() {
+        let mut session = loaded_working();
+        session.toggle_row_mark(row_of(&session, "Unstaged", "src/unstaged.rs").unwrap());
+        assert!(session.stage_selected());
+        assert!(session.set_ignore_open(true));
+        assert_eq!(session.ignore_key(Key::Char('x')), IgnoreEdit::Changed);
+        let running = session.begin_write().unwrap();
+        assert!(session.stage_all());
+        assert_eq!(session.writes_pending(), 1);
+
+        let load = session.begin_load(PathBuf::from("/elsewhere"));
+        assert_eq!(session.marked_count(), 0);
+        assert!(!session.ignore_open());
+        assert_eq!(session.ignore_draft().text(), "");
+        assert_eq!(session.writes_pending(), 0);
+        assert!(!session.write_in_flight());
+        // The answer of the write that was running is nobody's now.
+        assert!(!session.finish_write(&running, report(&running)));
+        assert!(session.take_write_notice().is_none());
+
+        let mut other = working(vec![row("x", &[])], vec![change('M', ' ', "kept.rs")]);
+        other.root = PathBuf::from("/elsewhere");
+        session.apply_snapshot(load.generation, Ok(other));
+        session.show_pane(Pane::Changes);
+        // The switch selected the first file of the new listing already.
+        assert_eq!(
+            session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.as_str()),
+            Some("kept.rs")
+        );
+        assert!(session.unstage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&["kept.rs"]))),
+            "the next repository's files are the next repository's"
+        );
+    }
+
+    // Local changes: write actions --------------------------------------------
+
+    #[test]
+    fn stage_and_unstage_act_on_the_selected_file_by_its_section() {
+        let mut session = loaded_working();
+        let unstaged = row_of(&session, "Unstaged", "src/unstaged.rs").unwrap();
+        let staged = row_of(&session, "Staged", "src/staged.rs").unwrap();
+        let notes = row_of(&session, "Untracked", "notes.txt").unwrap();
+
+        // A file only unstaged: stage it, untrack it, nothing to unstage.
+        assert!(session.select_file_row(Some(unstaged)));
+        assert!(session.can_stage_selected());
+        assert!(!session.can_unstage_selected());
+        assert!(session.can_untrack_selected());
+        assert!(session.can_ignore_selected());
+        assert!(!session.unstage_selected());
+        assert_eq!(session.writes_pending(), 0);
+        assert!(session.stage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&["src/unstaged.rs"])))
+        );
+        assert_eq!(session.take_write_notice().as_deref(), Some("Did 1"));
+        assert_eq!(session.take_write_notice(), None, "taken once");
+
+        // A file only staged: unstage it, untrack it, nothing to stage.
+        assert!(session.select_file_row(Some(staged)));
+        assert!(session.can_unstage_selected());
+        assert!(!session.can_stage_selected());
+        assert!(session.can_untrack_selected());
+        assert!(!session.stage_selected());
+        assert!(session.unstage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&["src/staged.rs"])))
+        );
+
+        // An untracked file: stage it; it is out of the index already.
+        assert!(session.select_file_row(Some(notes)));
+        assert!(!session.can_untrack_selected());
+        assert!(!session.untrack_selected());
+        assert!(session.stage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&["notes.txt"])))
+        );
+
+        // A conflicted file is staged, which marks it resolved.
+        let clash = row_of(&session, "Conflicted", "src/clash.rs").unwrap();
+        assert!(session.select_file_row(Some(clash)));
+        assert!(session.stage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&["src/clash.rs"])))
+        );
+
+        // A path staged and unstaged is unstaged by its Staged entry and
+        // staged by its Unstaged one.
+        assert!(session.select_file_row(row_of(&session, "Staged", "src/both.rs")));
+        assert!(session.unstage_selected());
+        assert!(
+            !session.stage_selected(),
+            "the staged entry has nothing to stage"
+        );
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&["src/both.rs"])))
+        );
+        assert!(session.select_file_row(row_of(&session, "Unstaged", "src/both.rs")));
+        assert!(session.stage_selected());
+        assert!(
+            !session.unstage_selected(),
+            "the unstaged entry has nothing to unstage"
+        );
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&["src/both.rs"])))
+        );
+    }
+
+    #[test]
+    fn a_staged_rename_is_acted_on_at_both_ends() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        let mut changes = working_changes();
+        changes.push(renamed('R', ' ', "src/old.rs", "src/new.rs"));
+        session.apply_snapshot(generation, Ok(working(chain(), changes)));
+        session.show_pane(Pane::Changes);
+        let new = row_of(&session, "Staged", "src/new.rs").unwrap();
+        assert!(session.select_file_row(Some(new)));
+        assert!(session.unstage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&["src/old.rs", "src/new.rs"]))),
+            "the old end first, then the new one"
+        );
+        // Marked, the rename is still one entry: both ends once.
+        assert!(session.toggle_row_mark(new));
+        assert!(session.unstage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&["src/old.rs", "src/new.rs"])))
+        );
+
+        // Stage All leaves the staged rename alone; Unstage All takes both ends.
+        assert!(session.stage_all());
+        let Some(WriteRequest::Stage(staged)) = take_request(&mut session) else {
+            panic!("a stage request");
+        };
+        assert!(!staged.contains(&path("src/old.rs")) && !staged.contains(&path("src/new.rs")));
+        assert!(session.unstage_all());
+        let Some(WriteRequest::Unstage(all)) = take_request(&mut session) else {
+            panic!("an unstage request");
+        };
+        assert!(all.contains(&path("src/old.rs")) && all.contains(&path("src/new.rs")));
+    }
+
+    #[test]
+    fn marked_files_decide_what_an_action_acts_on_in_column_order() {
+        let mut session = loaded_working();
+        let clash = row_of(&session, "Conflicted", "src/clash.rs").unwrap();
+        let both_staged = row_of(&session, "Staged", "src/both.rs").unwrap();
+        let unstaged = row_of(&session, "Unstaged", "src/unstaged.rs").unwrap();
+        let notes = row_of(&session, "Untracked", "notes.txt").unwrap();
+        // The selection sits on notes.txt; marks win over it.
+        session.select_file_row(Some(notes));
+        session.toggle_row_mark(unstaged);
+        session.toggle_row_mark(clash);
+        session.toggle_row_mark(both_staged);
+
+        assert!(session.stage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&[
+                "src/clash.rs",
+                "src/unstaged.rs"
+            ]))),
+            "the marked files in column order; the staged entry and the selected file stay"
+        );
+        assert!(session.unstage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&["src/both.rs"])))
+        );
+        // Untrack takes the marked staged and unstaged entries; a conflicted
+        // file is neither.
+        assert!(session.untrack_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Untrack(paths(&[
+                "src/both.rs",
+                "src/unstaged.rs"
+            ])))
+        );
+        // With the marks gone, the selection is what counts again.
+        assert!(session.clear_marks());
+        assert!(session.stage_selected());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&["notes.txt"])))
+        );
+    }
+
+    #[test]
+    fn toggle_stage_unstages_the_staged_marks_then_stages_the_rest() {
+        let mut session = loaded_working();
+        let clash = row_of(&session, "Conflicted", "src/clash.rs").unwrap();
+        let both_staged = row_of(&session, "Staged", "src/both.rs").unwrap();
+        let unstaged = row_of(&session, "Unstaged", "src/unstaged.rs").unwrap();
+        let notes = row_of(&session, "Untracked", "notes.txt").unwrap();
+        for row in [clash, both_staged, unstaged, notes] {
+            session.toggle_row_mark(row);
+        }
+        assert!(session.toggle_stage_selected());
+        assert_eq!(session.writes_pending(), 2);
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&["src/both.rs"]))),
+            "the staged entry is unstaged first"
+        );
+        assert_eq!(session.writes_pending(), 1);
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&[
+                "src/clash.rs",
+                "src/unstaged.rs",
+                "notes.txt"
+            ])))
+        );
+
+        // Nothing staged among the marks: no unstage request at all.
+        assert!(session.clear_marks());
+        session.toggle_row_mark(unstaged);
+        session.toggle_row_mark(notes);
+        assert!(session.toggle_stage_selected());
+        assert_eq!(session.writes_pending(), 1);
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&[
+                "src/unstaged.rs",
+                "notes.txt"
+            ])))
+        );
+
+        // Nothing to act on: no request either.
+        assert!(session.clear_marks());
+        session.select_file_row(None);
+        assert!(!session.toggle_stage_selected());
+    }
+
+    #[test]
+    fn toggling_a_row_decides_by_its_section_and_leaves_the_selection_alone() {
+        let mut session = loaded_working();
+        let selected = session.file_row();
+        let staged = row_of(&session, "Staged", "src/staged.rs").unwrap();
+        assert!(session.toggle_stage_row(staged));
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&["src/staged.rs"])))
+        );
+        assert_eq!(session.file_row(), selected, "the selection stays");
+
+        // Marks are not the row's business.
+        session.toggle_row_mark(row_of(&session, "Untracked", "notes.txt").unwrap());
+        let unstaged = row_of(&session, "Unstaged", "src/unstaged.rs").unwrap();
+        assert!(session.toggle_stage_row(unstaged));
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&["src/unstaged.rs"])))
+        );
+        assert_eq!(session.file_row(), selected);
+
+        assert!(!session.toggle_stage_row(header_row(&session)), "a header");
+        assert!(!session.toggle_stage_row(session.files().rows().len()));
+        assert_eq!(session.writes_pending(), 0);
+    }
+
+    #[test]
+    fn stage_all_and_unstage_all_take_every_entry_and_ignore_the_marks() {
+        let mut session = loaded_working();
+        session.select_file_row(row_of(&session, "Unstaged", "src/unstaged.rs"));
+        session.toggle_row_mark(row_of(&session, "Unstaged", "src/unstaged.rs").unwrap());
+        assert!(session.has_staged() && session.has_unstaged());
+
+        assert!(session.stage_all());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Stage(paths(&[
+                "src/clash.rs",
+                "src/both.rs",
+                "src/unstaged.rs",
+                "notes.txt"
+            ]))),
+            "every conflicted, unstaged and untracked entry, the staged ones alone"
+        );
+        assert!(session.unstage_all());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&[
+                "src/both.rs",
+                "src/staged.rs"
+            ])))
+        );
+        assert_eq!(
+            session.marked_count(),
+            1,
+            "the marks are not the actions' to clear"
+        );
+
+        // Only staged changes: nothing to stage all.
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        session.apply_snapshot(
+            generation,
+            Ok(working(
+                chain(),
+                vec![change('M', ' ', "a.rs"), change('A', ' ', "b.rs")],
+            )),
+        );
+        session.show_pane(Pane::Changes);
+        assert!(session.has_staged());
+        assert!(!session.has_unstaged());
+        assert!(!session.stage_all());
+        assert!(session.unstage_all());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Unstage(paths(&["a.rs", "b.rs"])))
+        );
+    }
+
+    #[test]
+    fn no_write_reaches_the_files_of_a_commit() {
+        let mut session = detailed_commit();
+        assert!(session.show_details_page(DetailsPage::Changes));
+        let row = session.file_row().unwrap();
+        assert!(!session.stage_selected());
+        assert!(!session.unstage_selected());
+        assert!(!session.untrack_selected());
+        assert!(!session.stage_all() && !session.unstage_all());
+        assert!(!session.toggle_stage_row(row));
+        assert!(!session.ignore_selected(IgnoreKind::File));
+        assert!(
+            !session.can_stage_selected()
+                && !session.can_unstage_selected()
+                && !session.can_untrack_selected()
+                && !session.can_ignore_selected()
+        );
+        assert!(!session.has_staged() && !session.has_unstaged());
+    }
+
+    // Local changes: Ignore ---------------------------------------------------
+
+    #[test]
+    fn ignoring_offers_one_rule_per_kind_with_its_fallbacks() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        session.apply_snapshot(
+            generation,
+            Ok(working(
+                chain(),
+                vec![
+                    change('?', '?', "src/main.rs"),
+                    change('?', '?', "notes.txt"),
+                    change('?', '?', ".env"),
+                    change('?', '?', "LICENSE"),
+                    change('?', '?', "archive."),
+                ],
+            )),
+        );
+        session.show_pane(Pane::Changes);
+
+        let ignore =
+            |session: &mut Session, file: &str, kind: IgnoreKind| -> Option<WriteRequest> {
+                let row = row_of(session, "Untracked", file).expect("the file is listed");
+                session.select_file_row(Some(row));
+                assert_eq!(
+                    session
+                        .selected_entry()
+                        .map(|(_, entry)| entry.path.as_str()),
+                    Some(file)
+                );
+                if !session.ignore_selected(kind) {
+                    return None;
+                }
+                take_request(session)
+            };
+        assert_eq!(
+            ignore(&mut session, "src/main.rs", IgnoreKind::File),
+            Some(WriteRequest::Ignore(vec![IgnoreRule::File(path(
+                "src/main.rs"
+            ))]))
+        );
+        assert_eq!(
+            ignore(&mut session, "src/main.rs", IgnoreKind::Directory),
+            Some(WriteRequest::Ignore(vec![IgnoreRule::Directory(path(
+                "src"
+            ))]))
+        );
+        // A top-level file has no folder: the file rule stands in.
+        assert_eq!(
+            ignore(&mut session, "notes.txt", IgnoreKind::Directory),
+            Some(WriteRequest::Ignore(vec![IgnoreRule::File(path(
+                "notes.txt"
+            ))]))
+        );
+        assert_eq!(
+            ignore(&mut session, "src/main.rs", IgnoreKind::Extension),
+            Some(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
+                "*.rs".into()
+            )]))
+        );
+        assert_eq!(
+            ignore(&mut session, "notes.txt", IgnoreKind::Extension),
+            Some(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
+                "*.txt".into()
+            )]))
+        );
+        // A dotfile, a name without a dot and a trailing dot have no
+        // extension: the file rule stands in.
+        for file in [".env", "LICENSE", "archive."] {
+            assert_eq!(
+                ignore(&mut session, file, IgnoreKind::Extension),
+                Some(WriteRequest::Ignore(vec![IgnoreRule::File(path(file))]))
+            );
+        }
+        // The typed pattern is trimmed, and an empty one is nothing.
+        assert_eq!(
+            ignore(
+                &mut session,
+                "notes.txt",
+                IgnoreKind::Pattern("  *.log  ".into())
+            ),
+            Some(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
+                "*.log".into()
+            )]))
+        );
+        assert_eq!(
+            ignore(&mut session, "notes.txt", IgnoreKind::Pattern("   ".into())),
+            None
+        );
+        assert_eq!(session.writes_pending(), 0);
+    }
+
+    #[test]
+    fn ignoring_the_marks_names_each_file_once_and_skips_ignored_ones() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let generation = session.begin_load(PathBuf::from("/repo")).generation;
+        let mut changes = working_changes();
+        changes.push(change('!', '!', "target/debug"));
+        session.apply_snapshot(generation, Ok(working(chain(), changes)));
+        session.show_pane(Pane::Changes);
+        session.toggle_row_mark(row_of(&session, "Staged", "src/both.rs").unwrap());
+        session.toggle_row_mark(row_of(&session, "Unstaged", "src/both.rs").unwrap());
+        session.toggle_row_mark(row_of(&session, "Unstaged", "src/unstaged.rs").unwrap());
+        assert!(session.ignore_selected(IgnoreKind::File));
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Ignore(vec![
+                IgnoreRule::File(path("src/both.rs")),
+                IgnoreRule::File(path("src/unstaged.rs")),
+            ])),
+            "a path staged and unstaged is one file to ignore"
+        );
+
+        // A file already listed as ignored gets no rule.
+        let ignored = row_of(&session, "Ignored", "target/debug").unwrap();
+        assert!(session.select_file_row(Some(ignored)));
+        session.clear_marks();
+        assert!(!session.can_ignore_selected());
+        assert!(!session.ignore_selected(IgnoreKind::Directory));
+        assert_eq!(session.writes_pending(), 0);
+    }
+
+    #[test]
+    fn the_ignore_menu_opens_on_the_whole_pattern_and_keeps_its_text() {
+        let mut session = loaded_working();
+        assert!(!session.ignore_open());
+        assert!(session.set_ignore_open(true));
+        assert!(session.ignore_open());
+        assert!(!session.set_ignore_open(true), "already open");
+        for character in ['*', '.', 'l', 'o', 'g'] {
+            assert_eq!(
+                session.ignore_key(Key::Char(character)),
+                IgnoreEdit::Changed
+            );
+        }
+        assert_eq!(session.ignore_draft().text(), "*.log");
+        assert_eq!(session.ignore_key(Key::Unknown), IgnoreEdit::Ignored);
+        assert_eq!(
+            session.ignore_key(Key::Left),
+            IgnoreEdit::Changed,
+            "a moved caret reports change too"
+        );
+        assert_eq!(session.ignore_key(Key::Escape), IgnoreEdit::Escape);
+        assert!(!session.ignore_open());
+        assert!(!session.set_ignore_open(false), "already closed");
+        assert_eq!(
+            session.ignore_draft().text(),
+            "*.log",
+            "the text stays for the next time"
+        );
+
+        // Opened again, the whole pattern is selected so typing replaces it.
+        assert!(session.set_ignore_open(true));
+        assert_eq!(session.ignore_draft().selection(), Some((0, 5)));
+        assert_eq!(session.ignore_draft().selected_text(), Some("*.log"));
+        for character in ['b', 'u', 'i', 'l', 'd'] {
+            session.ignore_key(Key::Char(character));
+        }
+        assert_eq!(session.ignore_draft().text(), "build");
+        assert_eq!(session.writes_pending(), 0, "typing queues nothing");
+
+        // Enter queues the typed pattern for the selected file and closes
+        // the menu.
+        assert_eq!(
+            session.ignore_key(Key::Submit { backward: false }),
+            IgnoreEdit::Submitted
+        );
+        assert!(!session.ignore_open());
+        assert_eq!(
+            take_request(&mut session),
+            Some(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
+                "build".into()
+            )]))
+        );
+        assert_eq!(
+            session.ignore_draft().text(),
+            "build",
+            "the pattern stays for the next time too"
+        );
+
+        // An empty pattern closes the menu and queues nothing.
+        assert!(session.set_ignore_open(true));
+        session.ignore_draft.set_text("   ");
+        assert_eq!(
+            session.ignore_key(Key::Submit { backward: true }),
+            IgnoreEdit::Ignored
+        );
+        assert!(!session.ignore_open());
+        assert_eq!(session.writes_pending(), 0);
+    }
+
+    // Local changes: the write queue ------------------------------------------
+
+    #[test]
+    fn writes_run_strictly_one_at_a_time_and_a_stale_answer_is_ignored() {
+        let mut session = loaded_working();
+        assert!(!session.write_in_flight());
+        assert!(session.begin_write().is_none(), "nothing queued");
+        assert!(session.stage_selected());
+        let first = session.begin_write().unwrap();
+        assert!(session.write_in_flight());
+        assert_eq!(session.writes_pending(), 0);
+        assert!(session.begin_write().is_none(), "one at a time");
+
+        // Another request queues behind it.
+        assert!(session.select_file_row(row_of(&session, "Staged", "src/staged.rs")));
+        assert!(session.unstage_selected());
+        assert_eq!(session.writes_pending(), 1);
+        assert!(session.begin_write().is_none(), "still one at a time");
+
+        // An answer for a request that is not in flight changes nothing.
+        let other = WriteRequest::Stage(paths(&["elsewhere.rs"]));
+        assert!(!session.finish_write(&other, report(&other)));
+        assert!(session.write_in_flight());
+        assert!(session.take_write_notice().is_none());
+        assert_eq!(session.writes_pending(), 1);
+
+        // The answer to the one in flight lets the next one start.
+        assert!(session.finish_write(&first, report(&first)));
+        assert!(!session.write_in_flight());
+        assert_eq!(session.take_write_notice().as_deref(), Some("Did 1"));
+        let second = session.begin_write().unwrap();
+        assert_eq!(second, WriteRequest::Unstage(paths(&["src/staged.rs"])));
+        assert!(session.begin_write().is_none());
+        assert!(session.finish_write(&second, report(&second)));
+        assert!(session.begin_write().is_none(), "nothing left");
+        assert_eq!(session.writes_pending(), 0);
+        // The same answer twice is the second time nobody's.
+        assert!(!session.finish_write(&second, report(&second)));
+    }
+
+    #[test]
+    fn a_failed_write_shows_the_failure_and_drops_the_queued_rest() {
+        let mut session = loaded_working();
+        assert!(session.stage_selected());
+        assert!(session.select_file_row(row_of(&session, "Staged", "src/staged.rs")));
+        assert!(session.unstage_selected());
+        assert!(session.select_file_row(row_of(&session, "Untracked", "notes.txt")));
+        assert!(session.stage_selected());
+        assert_eq!(session.writes_pending(), 3);
+        assert!(session.write_failure().is_none());
+
+        let first = session.begin_write().unwrap();
+        assert_eq!(session.writes_pending(), 2);
+        assert!(session.finish_write(&first, refused()));
+        assert_eq!(session.write_failure(), Some("fatal: not a git repository"));
+        assert_eq!(session.writes_pending(), 0, "nothing runs after a failure");
+        assert!(session.begin_write().is_none());
+        assert!(!session.write_in_flight());
+        assert!(session.take_write_notice().is_none());
+
+        // A new request clears the banner of the old failure.
+        assert!(session.stage_selected());
+        assert!(session.write_failure().is_none());
+        assert_eq!(session.writes_pending(), 1);
+
+        // So does dismissing it.
+        let again = session.begin_write().unwrap();
+        assert!(session.finish_write(&again, refused()));
+        assert!(session.dismiss_write_failure());
+        assert!(session.write_failure().is_none());
+        assert!(!session.dismiss_write_failure(), "no banner left");
     }
 }

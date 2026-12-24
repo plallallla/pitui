@@ -4,14 +4,21 @@
 //!
 //! Clicking a file shows its patch; clicking a directory folds or unfolds it.
 //! The rows come from the state layer, so this module only draws them.
+//!
+//! In the Local Changes pane the column also carries the write actions: every
+//! file row has a checkbox that stages or unstages it alone, ⌘/Ctrl-click marks
+//! a file for the next action, Shift-click marks a range, and Space stages or
+//! unstages what is marked or selected.
 
 use std::ops::Range;
 
-use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, uniform_list};
+use gpui::{
+    ClickEvent, Context, Div, Modifiers, Stateful, Window, div, prelude::*, px, uniform_list,
+};
 
 use crate::details;
 use crate::file_tree::{FileEntry, FileGroup, FileRow, FileSort, FileTree, FileView};
-use crate::state::Session;
+use crate::state::{Pane, Session};
 use crate::text_input;
 use crate::theme;
 use crate::workspace::Workspace;
@@ -42,6 +49,12 @@ pub(crate) fn render_file_column(
         .border_r_1()
         .border_color(theme::border())
         .track_focus(&files_focus)
+        // Space stages and unstages here, and only here: the context is what
+        // the binding in `crate::keys` names, so the quick look keeps the key
+        // everywhere else.
+        .when(session.pane() == Pane::Changes, |this| {
+            this.key_context("FileColumn")
+        })
         .child(strip(session, cx))
         .when(session.file_filter_open(), |this| {
             this.child(filter_field(view, session, window, cx))
@@ -165,13 +178,22 @@ fn rows(view: &Workspace, cx: &Context<Workspace>) -> Div {
                 };
                 let files = session.files();
                 let selected = session.file_row();
+                let changes = session.pane() == Pane::Changes;
                 let mut rows: Vec<Stateful<Div>> =
                     Vec::with_capacity(range.end.saturating_sub(range.start));
                 for row in range {
                     let Some(item) = files.rows().get(row) else {
                         continue;
                     };
-                    rows.push(column_row(files, row, item, selected == Some(row), cx));
+                    rows.push(column_row(
+                        files,
+                        row,
+                        item,
+                        selected == Some(row),
+                        changes && session.is_row_marked(row),
+                        changes,
+                        cx,
+                    ));
                 }
                 rows
             }),
@@ -186,6 +208,8 @@ fn column_row(
     row: usize,
     item: &FileRow,
     selected: bool,
+    marked: bool,
+    changes: bool,
     cx: &Context<Workspace>,
 ) -> Stateful<Div> {
     let base = div()
@@ -197,11 +221,16 @@ fn column_row(
         .flex_row()
         .items_center()
         .px_2()
-        .when(selected, |this| this.bg(theme::selection()))
-        .when(!selected, |this| {
+        // A marked row keeps its amber over the selection and the hover, so the
+        // files the next write acts on stay tellable from the one on screen.
+        .when(marked, |this| this.bg(theme::mark()))
+        .when(!marked && selected, |this| this.bg(theme::selection()))
+        .when(!marked && !selected, |this| {
             this.hover(|style| style.bg(theme::hover()))
         })
-        .on_click(cx.listener(move |view, _, _, cx| view.toggle_file_row(row, cx)));
+        .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+            click_row(view, event, row, changes, cx);
+        }));
     match item {
         FileRow::Header { group } => header_row(base, files.groups().get(*group)),
         FileRow::Directory {
@@ -214,16 +243,96 @@ fn column_row(
             group,
             entry,
             depth,
-        } => file_row(
-            base,
-            files
-                .groups()
-                .get(*group)
-                .and_then(|group| group.entries.get(*entry)),
-            files.view(),
-            *depth,
-        ),
+        } => {
+            // Only the working tree stages anything: the sections of a commit
+            // or a comparison get no checkbox.
+            let glyph = changes
+                .then(|| files.groups().get(*group))
+                .flatten()
+                .and_then(|group| stage_glyph(&group.label));
+            file_row(
+                base,
+                files
+                    .groups()
+                    .get(*group)
+                    .and_then(|group| group.entries.get(*entry)),
+                files.view(),
+                *depth,
+                glyph.map(|glyph| (glyph, row)),
+                cx,
+            )
+        }
     }
+}
+
+/// What a click on `row` does. In the Local Changes pane the multi-select
+/// modifier marks the file instead — the mark is what the next write acts on —
+/// and Shift marks every file from the selected one to it; a plain click
+/// selects the row everywhere, and is all the History pane knows.
+fn click_row(
+    view: &mut Workspace,
+    event: &ClickEvent,
+    row: usize,
+    changes: bool,
+    cx: &mut Context<Workspace>,
+) {
+    if changes {
+        // The modifiers are read off the press, since a release can already be
+        // unmodified.
+        let modifiers = match event {
+            ClickEvent::Mouse(click) => click.down.modifiers,
+            _ => Modifiers::default(),
+        };
+        if mark_modifier(&modifiers) {
+            view.toggle_file_mark(row, cx);
+            return;
+        }
+        if modifiers.shift {
+            view.extend_file_mark(row, cx);
+            return;
+        }
+    }
+    view.toggle_file_row(row, cx);
+}
+
+/// The modifier that marks a row: ⌘ on macOS, Ctrl elsewhere, like the paste
+/// shortcut.
+#[cfg(target_os = "macos")]
+fn mark_modifier(modifiers: &Modifiers) -> bool {
+    modifiers.platform
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mark_modifier(modifiers: &Modifiers) -> bool {
+    modifiers.control
+}
+
+/// The checkbox a file row of the working tree shows: ticked while its section
+/// is the staged one, empty in every other working-tree section, and nothing
+/// for the sections of a commit or a comparison, which no write acts on.
+fn stage_glyph(section: &str) -> Option<&'static str> {
+    match section {
+        "Staged" => Some("\u{2611}"),
+        "Conflicted" | "Unstaged" | "Untracked" | "Ignored" => Some("\u{2610}"),
+        _ => None,
+    }
+}
+
+/// The checkbox itself: it takes the click alone, so staging a file never also
+/// selects its row.
+fn stage_box(glyph: &'static str, row: usize, cx: &Context<Workspace>) -> Stateful<Div> {
+    div()
+        .id(("stage-box", row))
+        .flex_none()
+        .w(px(DISCLOSURE_WIDTH))
+        .text_size(px(11.0))
+        .text_color(theme::text_muted())
+        .cursor_pointer()
+        .on_click(cx.listener(move |view, _, _, cx| {
+            cx.stop_propagation();
+            view.toggle_stage_row(row, cx);
+        }))
+        .child(glyph)
 }
 
 fn header_row(base: Stateful<Div>, group: Option<&FileGroup>) -> Stateful<Div> {
@@ -282,6 +391,8 @@ fn file_row(
     entry: Option<&FileEntry>,
     view: FileView,
     depth: usize,
+    stage: Option<(&'static str, usize)>,
+    cx: &Context<Workspace>,
 ) -> Stateful<Div> {
     let Some(entry) = entry else {
         return base;
@@ -303,8 +414,16 @@ fn file_row(
         (Some(old), _) => format!("{} → {}", old.as_str(), name),
         (None, _) => name.to_string(),
     };
+    // The checkbox sits in the room the disclosure arrow of a directory row
+    // takes, so the badges of every arrangement still line up.
+    let room = if stage.is_some() {
+        0.0
+    } else {
+        DISCLOSURE_WIDTH
+    };
     base.cursor_pointer()
-        .pl(px(INDENT * depth as f32 + DISCLOSURE_WIDTH))
+        .pl(px(INDENT * depth as f32 + room))
+        .children(stage.map(|(glyph, row)| stage_box(glyph, row, cx)))
         .child(theme::badge(
             entry.kind.letter().to_string(),
             details::status_color(entry.kind),
@@ -320,4 +439,33 @@ fn file_row(
                 .text_color(theme::text())
                 .child(label),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stage_glyph;
+    use crate::state::ChangeGroup;
+
+    #[test]
+    fn staged_is_the_only_ticked_section() {
+        assert_eq!(stage_glyph(ChangeGroup::Staged.label()), Some("\u{2611}"));
+    }
+
+    #[test]
+    fn every_other_working_tree_section_is_empty_but_shown() {
+        for group in [
+            ChangeGroup::Conflicted,
+            ChangeGroup::Unstaged,
+            ChangeGroup::Untracked,
+            ChangeGroup::Ignored,
+        ] {
+            assert_eq!(stage_glyph(group.label()), Some("\u{2610}"));
+        }
+    }
+
+    #[test]
+    fn the_sections_of_a_commit_have_no_checkbox() {
+        assert_eq!(stage_glyph("vs abc1234"), None);
+        assert_eq!(stage_glyph(""), None);
+    }
 }

@@ -45,6 +45,12 @@ pub fn selection() -> Hsla {
     rgb(0xdde8fa).into()
 }
 
+/// Soft amber of a row marked for the next write action: warm, so a mark never
+/// reads as the blue selection, and pale enough for the dark text to stay.
+pub fn mark() -> Hsla {
+    rgb(0xfbe7c6).into()
+}
+
 pub fn text() -> Hsla {
     rgb(0x22262b).into()
 }
