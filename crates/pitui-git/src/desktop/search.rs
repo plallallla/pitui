@@ -409,15 +409,22 @@ fn escape_regex(text: &str) -> String {
     escaped
 }
 
-/// `text` as a `(glob)` pathspec that matches exactly itself: `*`, `?`, `[`, `]`
-/// and `\` are the metacharacters such a pathspec reads.
+/// `text` as a `(glob)` pathspec that matches exactly itself: `*`, `?`, `[`,
+/// `]` and `\` are the metacharacters such a pathspec reads, and each becomes
+/// the bracket expression that holds only it. A backslash would escape them
+/// too, but Git reads a backslash in a pathspec as a directory separator on
+/// Windows, so no spec carries one.
 fn escape_glob(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
-        if "*?[]\\".contains(character) {
-            escaped.push('\\');
+        match character {
+            '*' => escaped.push_str("[*]"),
+            '?' => escaped.push_str("[?]"),
+            '[' => escaped.push_str("[[]"),
+            ']' => escaped.push_str("[]]"),
+            '\\' => escaped.push_str("[\\]"),
+            other => escaped.push(other),
         }
-        escaped.push(character);
     }
     escaped
 }
@@ -635,12 +642,14 @@ mod tests {
                 ":(glob,icase)foo/**",
             ]
         );
-        // The metacharacters of a glob are escaped, so a name is a name.
-        assert_eq!(escape_glob("a[b].txt"), "a\\[b\\].txt");
-        assert_eq!(escape_glob("we*rd?.txt"), "we\\*rd\\?.txt");
-        assert_eq!(escape_glob("a\\b"), "a\\\\b");
-        assert_eq!(pathspecs("a[b].txt")[0], ":(glob,icase)**/a\\[b\\].txt**");
+        // The metacharacters of a glob become bracket expressions of one
+        // character, so a name is a name on every platform.
+        assert_eq!(escape_glob("a[b].txt"), "a[[]b[]].txt");
+        assert_eq!(escape_glob("we*rd?.txt"), "we[*]rd[?].txt");
+        assert_eq!(escape_glob("a\\b"), "a[\\]b");
+        assert_eq!(pathspecs("a[b].txt")[0], ":(glob,icase)**/a[[]b[]].txt**");
         assert_eq!(pathspecs("team/foo")[3], ":(glob,icase)team/foo/**");
+        assert_eq!(escape_glob("plain-hyphen.txt"), "plain-hyphen.txt");
     }
 
     #[test]
@@ -716,10 +725,10 @@ mod tests {
                 "-z",
                 SEARCH_FORMAT,
                 "--",
-                ":(glob,icase)**/a\\[b\\].txt**",
-                ":(glob,icase)**/a\\[b\\].txt/**",
-                ":(glob,icase)a\\[b\\].txt**",
-                ":(glob,icase)a\\[b\\].txt/**",
+                ":(glob,icase)**/a[[]b[]].txt**",
+                ":(glob,icase)**/a[[]b[]].txt/**",
+                ":(glob,icase)a[[]b[]].txt**",
+                ":(glob,icase)a[[]b[]].txt/**",
             ]
         );
 

@@ -408,9 +408,13 @@ fn a_hit_carries_the_commit_the_way_the_history_does() {
         hit.refs,
         vec!["HEAD -> main".to_string(), "tag: v1".to_string()]
     );
-    // A strict ISO 8601 date, with the offset the commit was made in.
+    // A strict ISO 8601 date, exactly as Git prints it: the clock after a
+    // `T`, then the offset the commit was made in — `+00:00`, or `Z` where
+    // Git writes UTC that way, as the CI runners do.
+    assert_eq!(hit.date_iso, worktree.git(&["log", "-1", "--format=%aI"]));
+    let offset = &hit.date_iso[19..];
     assert!(
-        hit.date_iso.contains('T') && hit.date_iso.contains('+'),
+        offset == "Z" || (offset.len() == 6 && offset.starts_with(['+', '-'])),
         "{}",
         hit.date_iso
     );
