@@ -220,6 +220,11 @@ impl WorkingTreeChange {
         self.index_status == '?' && self.worktree_status == '?'
     }
 
+    /// Listed only when status was asked for ignored files (`!!`).
+    pub fn is_ignored(&self) -> bool {
+        self.index_status == '!' && self.worktree_status == '!'
+    }
+
     pub fn is_conflicted(&self) -> bool {
         matches!(
             (self.index_status, self.worktree_status),

@@ -745,6 +745,6 @@ pub(crate) fn status_color(kind: ChangeKind) -> Hsla {
         ChangeKind::Deleted | ChangeKind::Unmerged => theme::danger(),
         ChangeKind::Modified | ChangeKind::TypeChanged => theme::warning(),
         ChangeKind::Renamed | ChangeKind::Copied => theme::accent(),
-        ChangeKind::Unknown => theme::text_muted(),
+        ChangeKind::Ignored | ChangeKind::Unknown => theme::text_muted(),
     }
 }

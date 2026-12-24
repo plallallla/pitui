@@ -168,6 +168,9 @@ pub enum ChangeKind {
     TypeChanged,
     /// Both sides of a merge left the path conflicted.
     Unmerged,
+    /// A file an ignore rule hides from status, listed only when the client
+    /// asks for ignored files.
+    Ignored,
     /// A status letter this client does not know; shown rather than dropped.
     Unknown,
 }
@@ -182,6 +185,7 @@ impl ChangeKind {
             Self::Renamed => 'R',
             Self::TypeChanged => 'T',
             Self::Unmerged => 'U',
+            Self::Ignored => '!',
             Self::Unknown => '?',
         }
     }
@@ -270,10 +274,21 @@ pub fn scoped_snapshot(
     first_parent: bool,
     limit: usize,
 ) -> Result<Snapshot, GitFailure> {
+    scoped_snapshot_with(cwd, tips, first_parent, limit, &StatusOptions::default())
+}
+
+/// [`scoped_snapshot`] with the working-tree changes read under `status`.
+pub fn scoped_snapshot_with(
+    cwd: &Path,
+    tips: &[String],
+    first_parent: bool,
+    limit: usize,
+    status: &StatusOptions,
+) -> Result<Snapshot, GitFailure> {
     validate_tips(tips)?;
     let root = worktree_root(cwd)?;
     let refs = refs(&root)?;
-    let changes = status(&root)?;
+    let changes = status_with(&root, status)?;
     let page = if tips.is_empty() {
         HistoryPage {
             rows: Vec::new(),

@@ -507,7 +507,8 @@ fn rank(kind: ChangeKind) -> u8 {
         ChangeKind::TypeChanged => 4,
         ChangeKind::Deleted => 5,
         ChangeKind::Unmerged => 6,
-        ChangeKind::Unknown => 7,
+        ChangeKind::Ignored => 7,
+        ChangeKind::Unknown => 8,
     }
 }
 

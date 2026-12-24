@@ -20,15 +20,25 @@ fn git(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-#[test]
-fn synchronous_write_commands_stage_unstage_and_commit_only_the_index() {
+/// A fresh repository with an identity and line endings pinned: Git for
+/// Windows converts on checkout by default, which the executor would apply
+/// while this module's `git` helper (with the system config ignored) compares
+/// the raw bytes.
+fn repository() -> tempfile::TempDir {
     let repository = tempfile::tempdir().unwrap();
     git(repository.path(), &["init", "-b", "main"]);
+    git(repository.path(), &["config", "core.autocrlf", "false"]);
     git(repository.path(), &["config", "user.name", "Pitui Test"]);
     git(
         repository.path(),
         &["config", "user.email", "pitui@example.invalid"],
     );
+    repository
+}
+
+#[test]
+fn synchronous_write_commands_stage_unstage_and_commit_only_the_index() {
+    let repository = repository();
     fs::write(repository.path().join("staged.txt"), "staged\n").unwrap();
     fs::write(repository.path().join("unstaged.txt"), "unstaged\n").unwrap();
 
@@ -131,13 +141,7 @@ fn commit_rejects_an_empty_message_without_mutating_the_repository() {
 
 #[test]
 fn reset_modes_preserve_the_expected_head_index_and_worktree_boundaries() {
-    let repository = tempfile::tempdir().unwrap();
-    git(repository.path(), &["init", "-b", "main"]);
-    git(repository.path(), &["config", "user.name", "Pitui Test"]);
-    git(
-        repository.path(),
-        &["config", "user.email", "pitui@example.invalid"],
-    );
+    let repository = repository();
     fs::write(repository.path().join("file.txt"), "base\n").unwrap();
     git(repository.path(), &["add", "file.txt"]);
     git(repository.path(), &["commit", "-m", "base"]);
@@ -212,13 +216,7 @@ fn reset_modes_preserve_the_expected_head_index_and_worktree_boundaries() {
 
 #[test]
 fn safe_cherry_pick_replays_an_explicit_commit_sequence() {
-    let repository = tempfile::tempdir().unwrap();
-    git(repository.path(), &["init", "-b", "main"]);
-    git(repository.path(), &["config", "user.name", "Pitui Test"]);
-    git(
-        repository.path(),
-        &["config", "user.email", "pitui@example.invalid"],
-    );
+    let repository = repository();
     fs::write(repository.path().join("base.txt"), "base\n").unwrap();
     git(repository.path(), &["add", "base.txt"]);
     git(repository.path(), &["commit", "-m", "base"]);
@@ -257,13 +255,7 @@ fn safe_cherry_pick_replays_an_explicit_commit_sequence() {
 
 #[test]
 fn safe_cherry_pick_aborts_only_the_conflict_started_by_this_request() {
-    let repository = tempfile::tempdir().unwrap();
-    git(repository.path(), &["init", "-b", "main"]);
-    git(repository.path(), &["config", "user.name", "Pitui Test"]);
-    git(
-        repository.path(),
-        &["config", "user.email", "pitui@example.invalid"],
-    );
+    let repository = repository();
     fs::write(repository.path().join("conflict.txt"), "base\n").unwrap();
     git(repository.path(), &["add", "conflict.txt"]);
     git(repository.path(), &["commit", "-m", "base"]);

@@ -1990,6 +1990,7 @@ pub fn change_kind(index_status: char, worktree_status: char, staged: bool) -> C
         'R' => ChangeKind::Renamed,
         'T' => ChangeKind::TypeChanged,
         'U' => ChangeKind::Unmerged,
+        '!' => ChangeKind::Ignored,
         _ => ChangeKind::Unknown,
     }
 }
@@ -3566,12 +3567,17 @@ mod tests {
         assert_eq!(change_kind('?', '?', true), ChangeKind::Added);
         assert_eq!(change_kind('?', '?', false), ChangeKind::Added);
         assert_eq!(
-            change_kind(' ', '!', false),
+            change_kind('!', '!', false),
+            ChangeKind::Ignored,
+            "an ignored file, listed only on request"
+        );
+        assert_eq!(
+            change_kind(' ', 'x', false),
             ChangeKind::Unknown,
             "a letter this client does not know, picked from the worktree"
         );
         assert_eq!(
-            change_kind('!', ' ', true),
+            change_kind('x', ' ', true),
             ChangeKind::Unknown,
             "or picked from the index"
         );
