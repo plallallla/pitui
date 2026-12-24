@@ -464,11 +464,13 @@ fn init_creates_a_nested_repository_with_an_unborn_head() {
     );
     let repository = discovery::discover(&target).unwrap();
     assert!(matches!(repository.head, Head::Unborn { .. }));
-    // Git reports the root it resolved, which on macOS is the link-free
-    // spelling of the same directory.
+    // Git reports the root it resolved: the link-free spelling on macOS, and
+    // on Windows the long spelling of a temp directory named by its short
+    // one, so both sides are compared after canonicalizing.
+    let root = repository.root.unwrap();
     assert_eq!(
-        repository.root,
-        Some(fs::canonicalize(&target).unwrap()),
+        fs::canonicalize(&root).unwrap(),
+        fs::canonicalize(&target).unwrap(),
         "report root: {}",
         report.root.display()
     );
