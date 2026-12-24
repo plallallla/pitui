@@ -2,17 +2,18 @@
 //! sidebar and the active pane. The Git state itself lives in [`AppState`],
 //! which every window shares; this view only reads it and forwards actions.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, ops::Range, rc::Rc};
 
 use gpui::{
-    App, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    KeyUpEvent, Keystroke, Pixels, ScrollStrategy, Subscription, Window,
-    WindowId as NativeWindowId, div, prelude::*, px, rgb,
+    App, Bounds, ClipboardItem, Context, Div, Entity, EntityInputHandler, FocusHandle, Focusable,
+    FontWeight, KeyDownEvent, KeyUpEvent, Keystroke, Pixels, Point, ScrollStrategy, Subscription,
+    UTF16Selection, Window, WindowId as NativeWindowId, div, prelude::*, px, rgb,
 };
 use pitui_core::CommitHash;
 
 use crate::app_state::{AppState, TabItem};
 use crate::changes::render_changes;
+use crate::commit_editor::Editor;
 use crate::diff_state::{DiffOptions, DiffTarget, next_context};
 use crate::diff_view::{DiffAction, DiffScrolls, wrap_columns};
 use crate::file_tree::FileRow;
@@ -28,7 +29,7 @@ use crate::ref_tree::Sort;
 use crate::sidebar::render_sidebar;
 use crate::state::{DetailsPage, IgnoreEdit, IgnoreKind, Pane, Session};
 use crate::tabs::{TabId, WindowId};
-use crate::text_input::{Key, is_paste, key_from_keystroke};
+use crate::text_input::{Key, Outcome, is_paste, key_from_keystroke};
 use crate::theme;
 
 pub struct Workspace {
@@ -42,6 +43,7 @@ pub struct Workspace {
     find_focus: FocusHandle,
     file_filter_focus: FocusHandle,
     ignore_focus: FocusHandle,
+    commit_focus: FocusHandle,
     /// Bounds of the history column, measured at paint time: the layout
     /// decision needs its width before the details are arranged.
     column_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -52,6 +54,16 @@ pub struct Workspace {
     /// Bounds of the Ignore button as last painted, so the menu it opens can
     /// leave a press on it alone.
     ignore_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Bounds of the Recent button as last painted, for the menu it opens.
+    recent_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the commit editor's caret was last painted: the window the input
+    /// method asks about when it places its candidates.
+    commit_caret_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// First line of the commit message on screen, kept between frames.
+    commit_first_line: Rc<Cell<usize>>,
+    /// Whether the Recent menu of the commit pane is open. Purely a view
+    /// concern: the messages it lists belong to the session.
+    commit_menu_open: bool,
     /// The patch the column drew last, per tab: its scroll offset belongs to
     /// it until another patch is drawn.
     rendered_diff: Option<(TabId, DiffTarget)>,
@@ -84,10 +96,15 @@ impl Workspace {
             find_focus: cx.focus_handle(),
             file_filter_focus: cx.focus_handle(),
             ignore_focus: cx.focus_handle(),
+            commit_focus: cx.focus_handle(),
             column_bounds: Rc::new(Cell::new(None)),
             split_bounds: Rc::new(Cell::new(None)),
             diff_bounds: Rc::new(Cell::new(None)),
             ignore_button_bounds: Rc::new(Cell::new(None)),
+            recent_button_bounds: Rc::new(Cell::new(None)),
+            commit_caret_bounds: Rc::new(Cell::new(None)),
+            commit_first_line: Rc::new(Cell::new(0)),
+            commit_menu_open: false,
             rendered_diff: None,
             file_scroll: gpui::UniformListScrollHandle::new(),
             window,
@@ -131,6 +148,35 @@ impl Workspace {
 
     pub(crate) fn ignore_focus(&self) -> FocusHandle {
         self.ignore_focus.clone()
+    }
+
+    pub(crate) fn commit_focus(&self) -> FocusHandle {
+        self.commit_focus.clone()
+    }
+
+    /// Whether the Recent menu of the commit pane is open.
+    pub(crate) fn commit_menu_open(&self) -> bool {
+        self.commit_menu_open
+    }
+
+    /// Cell the commit editor writes the first line it drew into.
+    pub(crate) fn commit_first_line_cell(&self) -> Rc<Cell<usize>> {
+        self.commit_first_line.clone()
+    }
+
+    /// Cell the commit editor's caret writes its bounds into at paint time.
+    pub(crate) fn commit_caret_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.commit_caret_bounds.clone()
+    }
+
+    /// Bounds of the Recent button as last painted, if it was.
+    pub(crate) fn recent_button_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.recent_button_bounds.get()
+    }
+
+    /// Cell the Recent button writes its bounds into at paint time.
+    pub(crate) fn recent_button_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.recent_button_bounds.clone()
     }
 
     /// Cell the patch column writes its bounds into at paint time.
@@ -867,7 +913,8 @@ impl Workspace {
 
     /// Moves the keyboard focus between the panes on screen: sidebar, commit
     /// list, then the file column and the patch of the Changes page or of the
-    /// Local Changes pane, else the commit details.
+    /// Local Changes pane, else the commit details, and in the Local Changes
+    /// pane last the commit editor.
     pub(crate) fn cycle_focus(
         &mut self,
         delta: isize,
@@ -875,6 +922,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let session = self.session(cx);
+        let in_changes = session.is_some_and(|session| session.pane == Pane::Changes);
         let patch_shown = session.is_some_and(|session| {
             session.pane == Pane::Changes || session.details_page() == DetailsPage::Changes
         });
@@ -884,6 +932,9 @@ impl Workspace {
             stops.push(self.diff_focus.clone());
         } else if session.is_some_and(|session| session.details_visible()) {
             stops.push(self.details_focus.clone());
+        }
+        if in_changes {
+            stops.push(self.commit_focus.clone());
         }
         let current = stops.iter().position(|stop| stop.is_focused(window));
         let next = match current {
@@ -1382,6 +1433,299 @@ impl Workspace {
         let window = self.window;
         self.with_app(cx, |app, cx| app.dismiss_notice(window, cx));
     }
+
+    /// Hands the focus to the commit message editor.
+    pub(crate) fn focus_commit_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_focus.focus(window, cx);
+    }
+
+    /// A key typed while the commit editor has the focus. The editor consumes
+    /// every key it knows, so Space in a message never reaches the quick look
+    /// and the arrows never move the file column; anything it ignores stays
+    /// free for the workspace.
+    pub(crate) fn commit_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.field_key(keystroke, cx) else {
+            return;
+        };
+        let id = self.window;
+        let outcome = self.with_app(cx, |app, cx| app.commit_key(id, key, cx));
+        // Typing in the editor is a choice against the menu it might have
+        // picked from.
+        if self.commit_menu_open && !matches!(outcome, Outcome::Ignored) {
+            self.close_commit_menu(window, cx);
+        }
+        match &outcome {
+            Outcome::Copied(Some(text)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+            }
+            Outcome::Escape => self.files_focus.focus(window, cx),
+            _ => {}
+        }
+        cx.notify();
+        if matches!(outcome, Outcome::Changed) {
+            window.notify_text_input_changed(&self.commit_focus);
+        }
+        if !matches!(outcome, Outcome::Ignored) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Turns the next commit into an amend of `HEAD`, or back into a commit.
+    pub(crate) fn toggle_amend(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_amend(id, cx));
+    }
+
+    /// Adds or drops the `Signed-off-by` line of the message.
+    pub(crate) fn toggle_signoff(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_signoff(id, cx));
+    }
+
+    /// Creates the commit the pane describes.
+    pub(crate) fn commit(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.commit(id, cx));
+    }
+
+    /// Clears the block that says why the last commit did not happen, and with
+    /// it the message a hook proposed: dismissing the refusal declines the
+    /// offer, which only makes sense beside it.
+    pub(crate) fn dismiss_commit_failure(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.dismiss_commit_failure(id, cx);
+            app.dismiss_commit_draft_offer(id, cx);
+        });
+    }
+
+    /// Takes the message a hook proposed for the commit it refused.
+    pub(crate) fn accept_commit_draft(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.accept_commit_draft(id, cx));
+    }
+
+    /// Clears what a hook printed.
+    pub(crate) fn dismiss_commit_output(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.dismiss_commit_output(id, cx));
+    }
+
+    /// Puts an earlier message into the editor.
+    pub(crate) fn use_recent_message(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.use_recent_message(id, index, cx));
+    }
+
+    /// Adds `author` as a co-author of the commit.
+    pub(crate) fn insert_co_author(&mut self, author: &str, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.insert_co_author(id, author, cx));
+    }
+
+    /// Opens the Recent menu over the commit editor, or closes it. The editor
+    /// takes the focus either way: the menu is picked with the mouse, and
+    /// whatever is typed next belongs to the message.
+    pub(crate) fn toggle_commit_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_menu_open = !self.commit_menu_open;
+        self.commit_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the Recent menu and hands the focus back to the editor.
+    pub(crate) fn close_commit_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.commit_menu_open {
+            return;
+        }
+        self.commit_menu_open = false;
+        self.commit_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Edits the commit message of the active session through `edit`, and
+    /// tells the window the text changed. `None` when no session is open. The
+    /// edit came from the platform, so no key saw it: the draft is saved here.
+    fn edit_commit_editor<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Editor) -> R,
+    ) -> Option<R> {
+        let id = self.window;
+        let edited = self.with_app(cx, |app, cx| {
+            let session = app.window_session_mut(id)?;
+            let edited = edit(session.commit_editor_mut());
+            cx.notify();
+            Some(edited)
+        });
+        if edited.is_some() {
+            let id = self.window;
+            self.with_app(cx, |app, _| app.commit_draft_changed(id));
+        }
+        window.notify_text_input_changed(&self.commit_focus);
+        edited
+    }
+
+    /// The commit editor of the active session, while there is one and this
+    /// window's commit editor has the focus — the only case the platform is
+    /// asking about.
+    fn focused_editor<'a>(&self, window: &Window, cx: &'a Context<Self>) -> Option<&'a Editor> {
+        if !self.commit_focus.is_focused(window) {
+            return None;
+        }
+        Some(self.session(cx)?.commit_editor())
+    }
+}
+
+/// The input method's half of the commit editor: the platform reads and
+/// replaces text in UTF-16 units, the editor counts bytes, and the bridge
+/// between them is the editor's own. Every call is a no-op unless the editor
+/// has the focus, which is also the only case in which the platform makes one.
+impl EntityInputHandler for Workspace {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        // A question, not an edit: the platform asks this between keystrokes
+        // of a composition, so nothing is notified or saved.
+        let editor = self.focused_editor(window, cx)?;
+        let range = editor.range_from_utf16(range_utf16);
+        *adjusted_range = Some(editor.range_to_utf16(range.clone()));
+        Some(editor.text()[range].to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let editor = self.focused_editor(window, cx)?;
+        let (range, reversed) = match editor.selection() {
+            Some((start, end)) => (start..end, editor.cursor() == start),
+            None => (editor.cursor()..editor.cursor(), false),
+        };
+        Some(UTF16Selection {
+            range: editor.range_to_utf16(range),
+            reversed,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let editor = self.focused_editor(window, cx)?;
+        editor
+            .marked_range()
+            .map(|marked| editor.range_to_utf16(marked))
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focused_editor(window, cx).is_none() {
+            return;
+        }
+        self.edit_commit_editor(window, cx, |editor| match range_utf16 {
+            // Without a range the platform means the selection, else the caret.
+            None => editor.insert(text),
+            Some(range) => editor.replace_range(editor.range_from_utf16(range), text),
+        });
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focused_editor(window, cx).is_none() {
+            return;
+        }
+        self.edit_commit_editor(window, cx, |editor| {
+            let range = range_utf16.map(|range| editor.range_from_utf16(range));
+            // The editor counts the selection inside the new text in
+            // characters, the platform in UTF-16 units.
+            let selected = new_selected_range.map(|range| char_range(new_text, range));
+            editor.replace_and_mark(range, new_text, selected)
+        });
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focused_editor(window, cx).is_none() {
+            return;
+        }
+        self.edit_commit_editor(window, cx, |editor| editor.unmark());
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Where the caret was painted: the candidate window belongs there,
+        // whatever range the platform asks about.
+        self.commit_caret_bounds.get()
+    }
+
+    /// Click-to-caret is not part of this: the editor only takes a caret from
+    /// the keyboard.
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn text_length_utf16(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        Some(
+            self.focused_editor(window, cx)?
+                .text()
+                .encode_utf16()
+                .count(),
+        )
+    }
+}
+
+/// `range`, counted in UTF-16 units from the start of `text`, in the
+/// characters the editor counts in; an offset inside a surrogate pair counts
+/// up to the character it starts.
+fn char_range(text: &str, range: Range<usize>) -> Range<usize> {
+    chars_before_utf16(text, range.start)..chars_before_utf16(text, range.end)
+}
+
+/// How many characters of `text` stand before UTF-16 unit `units`.
+fn chars_before_utf16(text: &str, units: usize) -> usize {
+    let mut seen = 0;
+    let mut chars = 0;
+    for ch in text.chars() {
+        if seen >= units {
+            break;
+        }
+        seen += ch.len_utf16();
+        chars += 1;
+    }
+    chars
 }
 
 /// The tab body activates; the close button sits beside it as a sibling, so

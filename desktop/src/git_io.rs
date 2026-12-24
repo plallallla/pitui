@@ -2,16 +2,18 @@
 //!
 //! Every call blocks on child processes, so they are handed to
 //! [`gpui::AppContext::background_spawn`] and never run on the UI thread. Every
-//! call reads except [`write`], the one entry point that changes a repository;
-//! it runs the requests the session queued and nothing else.
+//! call reads except [`write`] and [`commit`], the two entry points that change
+//! a repository: the former runs the requests the session queued and nothing
+//! else, the latter commits the index with the message the user finished.
 
 use std::path::PathBuf;
 
 use pitui_core::CommitHash;
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
-    Comparison, Details, DiffEnd, HistoryPage, MAX_PATCH_BYTES, PatchOptions, PatchText, Snapshot,
-    WriteReport, WriteRequest, discovery::Repository,
+    CommitContext, CommitError, CommitReport, CommitRequest, Comparison, Details, DiffEnd,
+    HistoryPage, MAX_PATCH_BYTES, PatchOptions, PatchText, Snapshot, WriteReport, WriteRequest,
+    discovery::Repository,
 };
 
 /// The patch queries of `pitui_git::desktop::patch`, under a name of their
@@ -30,6 +32,7 @@ pub async fn discover(cwd: PathBuf) -> Result<Repository, GitFailure> {
 /// Loads the snapshot a refresh or a repository switch asked for, listing the
 /// working tree under the status options the request carries. A scope limits
 /// the history to the given starting points; without one every ref is walked.
+/// This is the snapshot half of [`load_with_context`].
 pub async fn load(request: LoadRequest) -> Result<Snapshot, GitFailure> {
     match &request.scope {
         Some(tips) => pitui_git::desktop::scoped_snapshot_with(
@@ -54,6 +57,44 @@ pub async fn load(request: LoadRequest) -> Result<Snapshot, GitFailure> {
 /// so no file name can act as a pattern or an option.
 pub async fn write(root: PathBuf, request: WriteRequest) -> Result<WriteReport, GitFailure> {
     pitui_git::desktop::write(&root, &request)
+}
+
+/// What [`load_with_context`] brought back: the snapshot, and the commit
+/// context of the worktree it named. `context` is `None` when the snapshot
+/// failed — there is no repository to ask then — and `Err` when the repository
+/// is there but cannot say what a commit would contain.
+pub struct Loaded {
+    pub snapshot: Result<Snapshot, GitFailure>,
+    pub context: Option<Result<CommitContext, GitFailure>>,
+}
+
+/// [`load`] followed by the commit context of the worktree the snapshot named,
+/// so one refresh brings the working tree and everything the commit editor
+/// shows: the commit an amend would replace, what the index holds, whether Git
+/// knows who is committing. The context is asked for only once the snapshot
+/// landed, and from the root it reported rather than from the directory the
+/// request named, so a repository reached through a symlink is asked once.
+pub async fn load_with_context(request: LoadRequest) -> Loaded {
+    let snapshot = load(request).await;
+    let context = match &snapshot {
+        Ok(snapshot) => Some(commit_context(snapshot.root.clone()).await),
+        Err(_) => None,
+    };
+    Loaded { snapshot, context }
+}
+
+/// Everything the commit editor shows or refuses on, read from the worktree at
+/// `root`; see [`pitui_git::desktop::commit_context`].
+pub async fn commit_context(root: PathBuf) -> Result<CommitContext, GitFailure> {
+    pitui_git::desktop::commit_context(&root)
+}
+
+/// Commits the index of the worktree at `root` with the message of `request`;
+/// see [`pitui_git::desktop::commit`]. The message goes to Git's stdin and the
+/// repository's hooks run, so what Git refused comes back with the message a
+/// hook rewrote, and the draft is never lost here.
+pub async fn commit(root: PathBuf, request: CommitRequest) -> Result<CommitReport, CommitError> {
+    pitui_git::desktop::commit(&root, &request)
 }
 
 /// Loads the next page of the history chain on screen; see

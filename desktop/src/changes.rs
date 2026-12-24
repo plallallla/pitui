@@ -1,10 +1,11 @@
 //! Local Changes pane: the working tree entries in the file column, grouped
-//! by porcelain state, beside the patch of the selected one. The header says
-//! what is listed and carries the actions that write to Git, each drawn only
-//! while it has a file to act on.
+//! by porcelain state, beside the patch of the selected one and the commit
+//! pane under it. The header says what is listed and carries the actions that
+//! write to Git, each drawn only while it has a file to act on.
 
 use gpui::{ClickEvent, Context, Div, Stateful, Window, canvas, div, prelude::*, px};
 
+use crate::commit_pane;
 use crate::details;
 use crate::ignore_menu;
 use crate::state::{ChangeGroup, Session};
@@ -40,6 +41,8 @@ pub(crate) fn render_changes(
         })
         .child(viewer::render_viewer(view, session, window, cx))
     };
+    // The commit pane sits under whatever the column shows above it.
+    let body = body.child(commit_pane::render_commit_pane(view, session, window, cx));
     div()
         .flex_1()
         .min_w(px(0.0))
@@ -174,7 +177,9 @@ fn header(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
 
 /// A header button that says whether it is on: the tick sits where the label
 /// starts, and an off button is muted, so the two read as a pair of switches.
-fn toggle(
+/// The status row of the commit pane uses the same switch for Amend and
+/// Sign-off.
+pub(crate) fn toggle(
     id: &'static str,
     label: &'static str,
     on: bool,

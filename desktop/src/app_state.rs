@@ -12,18 +12,21 @@ use gpui::{
 };
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
-use pitui_git::desktop::{DiffEnd, HistoryPage, Snapshot, discovery::Repository};
+use pitui_git::desktop::{
+    CommitContext, CommitError, CommitReport, DiffEnd, HistoryPage, discovery::Repository,
+};
 
 use crate::diff_state::{DiffOptions, DiffTarget, PatchRequest};
 use crate::diff_view::DiffScrolls;
+use crate::drafts::Drafts;
 use crate::file_tree::{FileSort, FileView};
 use crate::git_io;
 use crate::state::{
-    self, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome, PageRequest, Pane,
-    Session,
+    self, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome,
+    PageRequest, Pane, Session,
 };
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
-use crate::text_input::Key;
+use crate::text_input::{Key, Outcome as EditOutcome};
 use crate::watcher::{POLL, WorktreeWatcher};
 
 pub struct AppState {
@@ -39,6 +42,10 @@ pub struct AppState {
     open_failure: Option<(WindowId, String)>,
     /// File-system watcher per tab, alive as long as the tab.
     watchers: HashMap<TabId, WorktreeWatcher>,
+    /// The commit message drafts of the worktrees the user typed in; `None`
+    /// when there is no data directory to keep them in, and then a draft lives
+    /// only as long as its tab.
+    drafts: Option<Drafts>,
 }
 
 /// One tab of a window's strip as the strip draws it.
@@ -58,6 +65,7 @@ impl AppState {
             native: HashMap::new(),
             open_failure: None,
             watchers: HashMap::new(),
+            drafts: Drafts::open().ok(),
         }
     }
 
@@ -436,12 +444,12 @@ impl AppState {
         // `begin_load` resets the chain for a new target, so read it after.
         let request = session.begin_load(session.load_target().to_path_buf());
         let generation = request.generation;
-        let task = cx.background_spawn(git_io::load(request));
+        let task = cx.background_spawn(git_io::load_with_context(request));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let outcome = task.await;
+            let loaded = task.await;
             _ = this.update(cx, |app, cx| {
-                app.accept_snapshot(tab, generation, outcome, cx)
+                app.accept_snapshot(tab, generation, loaded, cx)
             });
         })
         .detach();
@@ -451,12 +459,15 @@ impl AppState {
         &mut self,
         tab: TabId,
         generation: crate::state::Generation,
-        outcome: Result<Snapshot, GitFailure>,
+        loaded: git_io::Loaded,
         cx: &mut Context<Self>,
     ) {
-        match self.windows.apply_snapshot(tab, generation, outcome) {
+        let git_io::Loaded { snapshot, context } = loaded;
+        match self.windows.apply_snapshot(tab, generation, snapshot) {
             Outcome::Stale => {}
             Outcome::Applied { replaced } => {
+                self.apply_commit_context(tab, context);
+                self.run_queued_commit(tab, cx);
                 let selected = self
                     .windows
                     .tab(tab)
@@ -477,11 +488,48 @@ impl AppState {
             Outcome::Failed => {
                 // A refresh that kept its snapshot also kept its selection, but
                 // the requests it interrupted are gone, so ask again.
+                self.apply_commit_context(tab, context);
+                self.run_queued_commit(tab, cx);
                 self.sync_details(tab, cx);
                 self.sync_comparison(tab, cx);
                 self.sync_patch(tab, cx);
                 cx.notify();
             }
+        }
+    }
+
+    /// Follows a snapshot into the commit editor of `tab`: the draft saved for
+    /// the worktree, when it is another one than the draft on screen — so a
+    /// refresh never reads the draft again over what was typed since — and
+    /// then the context Git reported for it, or the forgetting of the previous
+    /// context when Git could not say.
+    fn apply_commit_context(
+        &mut self,
+        tab: TabId,
+        context: Option<Result<CommitContext, GitFailure>>,
+    ) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        let same_draft = session.draft_root() == Some(root.as_path());
+        let draft = (!same_draft)
+            .then(|| self.drafts.as_ref().and_then(|drafts| drafts.load(&root)))
+            .flatten();
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if !same_draft {
+            session.set_draft_root(&root);
+            if let Some(draft) = draft {
+                session.set_commit_draft(&draft);
+            }
+        }
+        match context {
+            Some(Ok(context)) => session.apply_commit_context(context),
+            _ => session.clear_commit_context(),
         }
     }
 
@@ -1588,7 +1636,10 @@ impl AppState {
     /// sees two at once and the second runs against what the first left. Once
     /// the last one settled the working tree is loaded again and what the
     /// write did is shown as a notice; a failure keeps the banner up and
-    /// nothing further runs. A tab closed meanwhile drops everything.
+    /// nothing further runs. A commit asked for while the writes ran waits
+    /// here too, and runs once they settled and the working tree is loaded —
+    /// a commit under way holds the queue back, since both change the index.
+    /// A tab closed meanwhile drops everything.
     fn pump_writes(&mut self, tab: TabId, cx: &mut Context<Self>) {
         let Some(session) = self.session_mut(tab) else {
             return;
@@ -1611,11 +1662,16 @@ impl AppState {
                     return;
                 }
                 let settled = app.windows.tab(tab).is_some_and(|tab| {
-                    !tab.session.write_in_flight() && tab.session.writes_pending() == 0
+                    !tab.session.write_in_flight()
+                        && tab.session.writes_pending() == 0
+                        && !tab.session.committing()
                 });
                 if settled {
                     // `load` clears the notice on its way, so the sentence
-                    // saying what the write did is set after it.
+                    // saying what the write did is set after it. A commit
+                    // queued behind these waits for that load: its blocker
+                    // reads the index as the load reports it, not as it was
+                    // before the writes landed.
                     app.load(tab, cx);
                     let notice = app
                         .session_mut(tab)
@@ -1680,6 +1736,254 @@ impl AppState {
             .session_mut(tab)
             .is_some_and(|session| session.dismiss_write_failure())
         {
+            cx.notify();
+        }
+    }
+
+    // Commit ------------------------------------------------------------------
+
+    /// Commits the index of the window's active tab with the message the user
+    /// wrote. While a write is running or waiting — staging and committing in
+    /// one motion is the common case — the commit waits for it, and
+    /// [`Self::pump_writes`] loads what they staged and the snapshot's arrival
+    /// runs the commit, so it commits what they staged; a blocker then keeps
+    /// the message, and the editor says why.
+    pub(crate) fn commit(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        self.commit_in(tab, cx);
+    }
+
+    /// The commit queued behind the writes, once the load that followed them
+    /// is on screen: the index count the blocker reads is the loaded one.
+    fn run_queued_commit(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let queued = self
+            .session_mut(tab)
+            .is_some_and(|session| session.take_commit_queued());
+        if queued {
+            self.commit_in(tab, cx);
+        }
+    }
+
+    /// [`Self::commit`] on `tab`.
+    fn commit_in(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if session.write_in_flight() || session.writes_pending() > 0 {
+            if session.queue_commit() {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        let Some(request) = session.begin_commit() else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::commit(root, request));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| app.finish_commit(tab, outcome, cx));
+        })
+        .detach();
+    }
+
+    /// Applies Git's answer to the commit of `tab`. A commit that landed spends
+    /// the draft and loads the working tree again, so the history and the file
+    /// list show it, with its notice kept over the load. Either way the write
+    /// queue goes on: it waited for the commit. A tab closed meanwhile drops
+    /// the answer, and so does a commit that is not the one under way.
+    fn finish_commit(
+        &mut self,
+        tab: TabId,
+        outcome: Result<CommitReport, CommitError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if !session.committing() {
+            return;
+        }
+        let committed = session.finish_commit(outcome) == CommitOutcome::Committed;
+        // `load` clears the notice on its way, so the sentence naming the
+        // commit is set after it.
+        let notice = session.notice().map(str::to_owned);
+        self.save_draft(tab);
+        if committed {
+            self.load(tab, cx);
+            if let Some(session) = self.session_mut(tab)
+                && let Some(notice) = notice
+            {
+                session.set_notice(Some(notice));
+            }
+        }
+        self.pump_writes(tab, cx);
+        cx.notify();
+    }
+
+    /// Keeps the draft of the tab's worktree in step with the editor. Nothing
+    /// to save — while amending, the editor shows the commit being replaced —
+    /// leaves the saved draft alone, and so does having nowhere to save it.
+    fn save_draft(&mut self, tab: TabId) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(text) = session.commit_draft().map(str::to_owned) else {
+            return;
+        };
+        let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        // A draft that cannot be written is a nuisance the next refresh
+        // survives, not a failure worth a banner: the editor still has it.
+        if let Some(drafts) = &self.drafts {
+            let _ = drafts.save(&root, &text);
+        }
+    }
+
+    /// A key typed into the commit editor of the window's active tab; the draft
+    /// follows the text.
+    pub(crate) fn commit_key(
+        &mut self,
+        window: WindowId,
+        key: Key,
+        cx: &mut Context<Self>,
+    ) -> EditOutcome {
+        let Some(tab) = self.active_tab(window) else {
+            return EditOutcome::Ignored;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return EditOutcome::Ignored;
+        };
+        let before = session.commit_editor().text().to_owned();
+        let outcome = session.commit_key(key);
+        let changed = session.commit_editor().text() != before;
+        if changed {
+            self.save_draft(tab);
+        }
+        if changed || outcome != EditOutcome::Ignored {
+            cx.notify();
+        }
+        outcome
+    }
+
+    /// Saves the draft of the window's active tab after an edit the input
+    /// method made through [`Session::commit_editor_mut`], which no key saw.
+    pub(crate) fn commit_draft_changed(&mut self, window: WindowId) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        self.save_draft(tab);
+    }
+
+    /// Enters or leaves amend for the window's active tab: the editor swaps the
+    /// draft and the message of the commit being replaced.
+    pub(crate) fn toggle_amend(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self.session_mut(tab).is_some_and(Session::toggle_amend) {
+            self.save_draft(tab);
+            cx.notify();
+        }
+    }
+
+    /// Flips the sign-off switch of the window's active tab.
+    pub(crate) fn toggle_signoff(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if let Some(session) = self.session_mut(tab) {
+            session.toggle_signoff();
+            cx.notify();
+        }
+    }
+
+    /// Closes the banner of a refused commit.
+    pub(crate) fn dismiss_commit_failure(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.dismiss_in(window, Session::dismiss_commit_failure, cx);
+    }
+
+    /// Declines the message a hook rewrote.
+    pub(crate) fn dismiss_commit_draft_offer(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.dismiss_in(window, Session::dismiss_commit_draft_offer, cx);
+    }
+
+    /// Closes what the hooks printed while the commit succeeded.
+    pub(crate) fn dismiss_commit_output(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.dismiss_in(window, Session::dismiss_commit_output, cx);
+    }
+
+    /// Runs a dismissal on the window's active tab, and redraws when it closed
+    /// something.
+    fn dismiss_in(
+        &mut self,
+        window: WindowId,
+        dismiss: fn(&mut Session) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self.session_mut(tab).is_some_and(dismiss) {
+            cx.notify();
+        }
+    }
+
+    /// Takes the message a hook rewrote as the draft of the window's active tab.
+    pub(crate) fn accept_commit_draft(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(Session::accept_commit_draft)
+        {
+            self.save_draft(tab);
+            cx.notify();
+        }
+    }
+
+    /// Replaces the message of the window's active tab with the recent one at
+    /// `index`.
+    pub(crate) fn use_recent_message(
+        &mut self,
+        window: WindowId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.use_recent_message(index))
+        {
+            self.save_draft(tab);
+            cx.notify();
+        }
+    }
+
+    /// Appends `author` as a co-author of the window's active tab message.
+    pub(crate) fn insert_co_author(
+        &mut self,
+        window: WindowId,
+        author: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.insert_co_author(author))
+        {
+            self.save_draft(tab);
             cx.notify();
         }
     }

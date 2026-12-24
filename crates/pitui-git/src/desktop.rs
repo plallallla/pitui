@@ -1,5 +1,5 @@
 //! Git boundary for the GPUI desktop client, read-only unless the client calls
-//! [`writes`].
+//! [`writes`] or [`commit`].
 //!
 //! Unlike the ECS executor in the crate root this is a plain call API: [`refs`]
 //! and [`status`] read the sidebar and toolbar state, [`history`] walks one
@@ -7,14 +7,19 @@
 //! of them for a first load, [`scoped_snapshot`] does the same for a chain the
 //! caller chose the starting points of, and [`details`] lazily loads a single
 //! commit. All of them only ever run read-only Git plumbing. [`discovery`]
-//! resolves repository and worktree identity before anything is loaded, and
-//! [`writes`] is the one module that changes anything, through
-//! [`writes::write`] alone.
+//! resolves repository and worktree identity before anything is loaded, and the
+//! two modules that change anything are [`writes`], through [`writes::write`]
+//! alone, and [`commit`], which creates commits.
 
+pub mod commit;
 pub mod discovery;
 pub mod patch;
 pub mod writes;
 
+pub use commit::{
+    CommitBlock, CommitContext, CommitError, CommitFailure, CommitHead, CommitReport,
+    CommitRequest, SigningConfig, commit, commit_context,
+};
 pub use patch::{
     MAX_PATCH_BYTES, PatchContext, PatchOptions, PatchText, file_sizes, patch, patch_with_limit,
     untracked, untracked_patch,

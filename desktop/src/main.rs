@@ -2,13 +2,17 @@
 //!
 //! The app opens windows over repositories; the first one shows the path
 //! passed as the only command line argument, else the working directory.
-//! Every Git call runs off the UI thread and never writes.
+//! Every Git call runs off the UI thread; the ones that write go through the
+//! session's serial queue, one at a time.
 
 mod app_state;
 mod changes;
+mod commit_editor;
+mod commit_pane;
 mod details;
 mod diff_state;
 mod diff_view;
+mod drafts;
 mod file_column;
 mod file_tree;
 mod git_io;

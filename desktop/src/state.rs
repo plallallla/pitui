@@ -16,10 +16,12 @@ use pitui_core::{
 };
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
-    ChangeKind, Comparison, Details, DiffEnd, HistoryPage, HistoryRow, IgnoreRule, PatchText,
+    ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead, CommitReport, CommitRequest,
+    Comparison, Details, DiffEnd, HistoryPage, HistoryRow, IgnoreRule, PatchText, SigningConfig,
     Snapshot, StatusOptions, UntrackedMode, WriteReport, WriteRequest,
 };
 
+use crate::commit_editor::Editor;
 use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
 use crate::file_tree::{FileEntry, FileGroup, FileTree};
 use crate::ref_tree::RefTree;
@@ -153,6 +155,85 @@ impl Copied {
             Self::Author => "author",
         }
     }
+}
+
+/// Why a commit cannot run right now, in the order the editor refuses: a
+/// commit already under way, a missing identity, a message without a subject,
+/// paths a merge left conflicted, and an index that holds nothing. The last is
+/// legal while amending, because an amend may change only the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitBlocker {
+    Committing,
+    IdentityMissing,
+    EmptySubject,
+    /// How many paths the merge left conflicted.
+    Unmerged(usize),
+    NothingStaged,
+}
+
+impl CommitBlocker {
+    /// The reason in a few words, for the line under the editor.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Committing => "Committing…".to_string(),
+            Self::IdentityMissing => "user.name or user.email is not set".to_string(),
+            Self::EmptySubject => "The subject is empty".to_string(),
+            Self::Unmerged(count) => {
+                format!("{count} unmerged path{}", plural(*count))
+            }
+            Self::NothingStaged => "Nothing staged".to_string(),
+        }
+    }
+}
+
+/// How a commit Git was asked for ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// The commit is in the repository: the draft is spent and the working
+    /// tree is loaded again.
+    Committed,
+    /// Git refused, or a hook did; the draft stays and the reason is shown.
+    Failed,
+}
+
+/// Everything the commit editor of one tab holds: the message, the switches
+/// that travel with it and what the last commit did. The message is the
+/// user's, so nothing here is dropped while the repository stays — only
+/// [`Session::clear_repository`] starts over, and even then the sign-off
+/// preference survives, like the diff options do.
+#[derive(Clone, Debug, Default)]
+pub struct CommitState {
+    /// The message being written.
+    editor: Editor,
+    /// The next commit replaces `HEAD` instead of adding one on top of it.
+    amend: bool,
+    /// The commit an amend was entered against; the amend ends by itself once
+    /// `HEAD` is another commit.
+    amend_target: Option<CommitHash>,
+    /// The draft as it was before the amend replaced it with the message of
+    /// the commit it rewrites; leaving the amend gives it back.
+    before_amend: Option<String>,
+    /// Append a `Signed-off-by:` line for the committer. A preference, so it
+    /// survives a repository switch.
+    signoff: bool,
+    /// What Git said about the index, the identity and the commit an amend
+    /// would replace, as of the last load.
+    commit_context: Option<CommitContext>,
+    /// Git is running the commit; the editor waits and the index is not
+    /// touched meanwhile.
+    committing: bool,
+    /// Why the last commit was refused, for a banner.
+    commit_failure: Option<String>,
+    /// The message a hook rewrote, offered back as a draft.
+    commit_draft_offer: Option<String>,
+    /// What Git and its hooks printed while the commit succeeded.
+    commit_output: Option<String>,
+    /// A commit asked for while writes were still pending; it runs once the
+    /// queue settled.
+    commit_queued: bool,
+    /// The worktree root whose draft was loaded from disk, so a repository is
+    /// asked for its draft once and not on every refresh.
+    draft_root: Option<PathBuf>,
 }
 
 /// Identifies one snapshot request. Responses carrying an older generation are
@@ -311,6 +392,8 @@ pub struct Session {
     graph: Vec<GraphRow>,
     /// Sidebar ref tree: pinning, grouping and narrowing of this repository.
     ref_tree: RefTree,
+    /// The commit message and everything that travels with it.
+    commit: CommitState,
 }
 
 impl Session {
@@ -370,6 +453,7 @@ impl Session {
             frontier: Frontier::new(),
             graph: Vec::new(),
             ref_tree: RefTree::default(),
+            commit: CommitState::default(),
         }
     }
 
@@ -444,6 +528,13 @@ impl Session {
         // it here; the next repository lists everything it changed.
         self.files.set_filter("");
         self.clear_details();
+        // The message belongs to the repository it was written in, and so do
+        // the commit it would amend and the reasons of the last failure. The
+        // sign-off is how the user signs every commit, so it stays.
+        self.commit = CommitState {
+            signoff: self.commit.signoff,
+            ..CommitState::default()
+        };
     }
 
     /// Applies a snapshot response. `Err` keeps the previous data when it
@@ -1939,9 +2030,11 @@ impl Session {
     }
 
     /// Hands the next request to the caller to run. Git runs one request at a
-    /// time, so `None` while one is in flight or nothing is waiting.
+    /// time, so `None` while one is in flight or nothing is waiting — and while
+    /// a commit is under way, which changes the index like a write does; the
+    /// host pumps the queue again once the commit settled.
     pub fn begin_write(&mut self) -> Option<WriteRequest> {
-        if self.write_in_flight.is_some() {
+        if self.write_in_flight.is_some() || self.commit.committing {
             return None;
         }
         let request = self.writes.pop_front()?;
@@ -2043,6 +2136,446 @@ impl Session {
                 IgnoreEdit::Ignored
             }
         }
+    }
+
+    // Commit: the message, its switches and the run ---------------------------
+
+    /// The message being written.
+    pub fn commit_editor(&self) -> &Editor {
+        &self.commit.editor
+    }
+
+    /// The message being written, for the edit the input method makes itself.
+    pub fn commit_editor_mut(&mut self) -> &mut Editor {
+        &mut self.commit.editor
+    }
+
+    /// Applies a key to the message. Every key is the editor's but the one the
+    /// host commits with, which it keeps for itself.
+    pub fn commit_key(&mut self, key: crate::text_input::Key) -> crate::text_input::Outcome {
+        self.commit.editor.key(key)
+    }
+
+    /// Puts a draft in the editor: the one saved for the worktree, or the
+    /// template the configuration names. It fills an empty editor and never a
+    /// message, and never an amend, whose editor shows the commit it replaces.
+    pub fn set_commit_draft(&mut self, text: &str) -> bool {
+        if self.commit.amend || !self.commit.editor.text().is_empty() {
+            return false;
+        }
+        self.commit.editor.set_text(text)
+    }
+
+    /// The text to keep as the draft of this worktree: the message, except
+    /// while amending — the editor then shows the commit being replaced, and
+    /// the draft is the one leaving the amend gives back. Empty text included,
+    /// because saving it is how an emptied editor drops its draft.
+    pub fn commit_draft(&self) -> Option<&str> {
+        (!self.commit.amend).then_some(self.commit.editor.text())
+    }
+
+    /// The worktree root whose draft is on screen; `None` until one was read.
+    pub fn draft_root(&self) -> Option<&Path> {
+        self.commit.draft_root.as_deref()
+    }
+
+    /// Records that the draft of `root` is the one on screen, so a refresh
+    /// reads it no more and cannot overwrite what was typed since.
+    pub fn set_draft_root(&mut self, root: &Path) {
+        self.commit.draft_root = Some(root.to_path_buf());
+    }
+
+    /// Stores what Git reported, and settles two things on the way. The first
+    /// context of a worktree fills an editor that is still empty with the
+    /// configured template — a draft read from disk is in the editor by then,
+    /// and a later context never refills what the user cleared. And an amend
+    /// ends by itself once `HEAD` is another commit than the one it was entered
+    /// against: the draft from before comes back rather than rewriting a commit
+    /// the user never chose.
+    pub fn apply_commit_context(&mut self, context: CommitContext) {
+        if self.commit.commit_context.is_none()
+            && let Some(template) = context.template.as_deref()
+        {
+            self.set_commit_draft(template);
+        }
+        if self.commit.amend
+            && context.head.as_ref().map(|head| &head.oid) != self.commit.amend_target.as_ref()
+        {
+            self.leave_amend();
+        }
+        self.commit.commit_context = Some(context);
+    }
+
+    /// Forgets what Git had said, so the counts fall back to the snapshot on
+    /// screen: for a context that could not be read, which is no reason to
+    /// trust the previous one about an index that moved since.
+    pub fn clear_commit_context(&mut self) {
+        self.commit.commit_context = None;
+    }
+
+    /// Whether the next commit replaces `HEAD` instead of adding one on top.
+    pub fn amend(&self) -> bool {
+        self.commit.amend
+    }
+
+    /// Enters or leaves amend. Entering needs a `HEAD` to rewrite and fills the
+    /// editor with its message, keeping the draft that was there; leaving gives
+    /// that draft back. Without a `HEAD` — an unborn branch, or a repository
+    /// that has not said yet — nothing changes.
+    pub fn toggle_amend(&mut self) -> bool {
+        if self.amend() {
+            return self.leave_amend();
+        }
+        self.enter_amend()
+    }
+
+    /// The commit an amend would replace, with the message it rewrites; `None`
+    /// while not amending, and while Git has not said which commit `HEAD` is.
+    pub fn amend_target(&self) -> Option<&CommitHead> {
+        if !self.commit.amend {
+            return None;
+        }
+        self.commit
+            .commit_context
+            .as_ref()
+            .and_then(|context| context.head.as_ref())
+    }
+
+    /// The amend rewrites a commit a remote already holds, which other people
+    /// may have built on.
+    pub fn amend_published(&self) -> bool {
+        self.commit.amend
+            && self
+                .commit
+                .commit_context
+                .as_ref()
+                .is_some_and(|context| context.amend_published)
+    }
+
+    /// Enters amend against the `HEAD` the context reported.
+    fn enter_amend(&mut self) -> bool {
+        let Some(head) = self
+            .commit
+            .commit_context
+            .as_ref()
+            .and_then(|context| context.head.as_ref())
+        else {
+            return false;
+        };
+        let message = head.message.clone();
+        self.commit.before_amend = Some(self.commit.editor.text().to_string());
+        self.commit.amend_target = Some(head.oid.clone());
+        self.commit.amend = true;
+        self.commit.editor.set_text(&message);
+        true
+    }
+
+    /// Leaves amend and gives the draft from before back; `false` when not
+    /// amending.
+    fn leave_amend(&mut self) -> bool {
+        if !self.commit.amend {
+            return false;
+        }
+        self.commit.amend = false;
+        self.commit.amend_target = None;
+        if let Some(before) = self.commit.before_amend.take() {
+            self.commit.editor.set_text(&before);
+        }
+        true
+    }
+
+    /// Whether the next commit appends a `Signed-off-by:` line. Signing a
+    /// commit and signing it off are separate switches; this one adds a trailer
+    /// and touches no key.
+    pub fn signoff(&self) -> bool {
+        self.commit.signoff
+    }
+
+    /// Flips the sign-off switch and returns whether it is on now.
+    pub fn toggle_signoff(&mut self) -> bool {
+        self.commit.signoff = !self.commit.signoff;
+        self.commit.signoff
+    }
+
+    /// What the configuration says about signing commits, `None` until Git has
+    /// said.
+    pub fn signing(&self) -> Option<&SigningConfig> {
+        self.commit
+            .commit_context
+            .as_ref()
+            .map(|context| &context.signing)
+    }
+
+    /// Git's own explanation of the missing committer identity, when there is
+    /// none to commit with.
+    pub fn commit_identity_missing(&self) -> Option<&str> {
+        self.commit
+            .commit_context
+            .as_ref()
+            .and_then(|context| context.identity_missing.as_deref())
+    }
+
+    /// Paths the index differs in from `HEAD`: what a commit would contain,
+    /// read from the index and never from the file selection or the filter.
+    /// Without a context — Git could not say — the snapshot's entries whose
+    /// index status is a change stand in.
+    pub fn staged_count(&self) -> usize {
+        match self.commit.commit_context.as_ref() {
+            Some(context) => context.staged_paths,
+            None => self.count_changes(WorkingTreeChange::has_staged_changes),
+        }
+    }
+
+    /// Paths a merge left conflicted; Git refuses to commit while there are any.
+    pub fn unmerged_count(&self) -> usize {
+        match self.commit.commit_context.as_ref() {
+            Some(context) => context.unmerged_paths,
+            None => self.count_changes(WorkingTreeChange::is_conflicted),
+        }
+    }
+
+    /// Snapshot entries `keep` accepts, for the counts a missing context cannot
+    /// give.
+    fn count_changes(&self, keep: fn(&WorkingTreeChange) -> bool) -> usize {
+        self.loaded
+            .iter()
+            .flat_map(|snapshot| snapshot.changes.iter())
+            .filter(|change| keep(change))
+            .count()
+    }
+
+    /// Why the commit cannot run right now, `None` when it can.
+    pub fn commit_blocker(&self) -> Option<CommitBlocker> {
+        if self.commit.committing {
+            return Some(CommitBlocker::Committing);
+        }
+        if self.commit_identity_missing().is_some() {
+            return Some(CommitBlocker::IdentityMissing);
+        }
+        if !self.commit.editor.has_subject() {
+            return Some(CommitBlocker::EmptySubject);
+        }
+        let unmerged = self.unmerged_count();
+        if unmerged > 0 {
+            return Some(CommitBlocker::Unmerged(unmerged));
+        }
+        // Nothing staged is legal while amending: the amend may change nothing
+        // but the message.
+        if self.staged_count() == 0 && !self.commit.amend {
+            return Some(CommitBlocker::NothingStaged);
+        }
+        None
+    }
+
+    /// What the commit button says.
+    pub fn commit_label(&self) -> &'static str {
+        if self.commit.amend {
+            "Amend commit"
+        } else {
+            "Commit"
+        }
+    }
+
+    /// Hands the commit to the caller to run; `None` while a blocker stands in
+    /// the way. The message goes as it was written, `#` lines included, because
+    /// Git strips those.
+    pub fn begin_commit(&mut self) -> Option<CommitRequest> {
+        if self.commit_blocker().is_some() {
+            return None;
+        }
+        self.commit.committing = true;
+        self.commit.commit_failure = None;
+        self.commit.commit_draft_offer = None;
+        self.commit.commit_output = None;
+        Some(CommitRequest {
+            message: self.commit.editor.text().to_string(),
+            amend: self.commit.amend,
+            signoff: self.commit.signoff,
+        })
+    }
+
+    /// Applies Git's answer. A commit that landed clears the message — it is in
+    /// the repository now — and leaves amend without giving the old draft back,
+    /// names the new commit in a notice and keeps what the hooks printed. Every
+    /// refusal keeps the message and says why; a hook that rewrote it has its
+    /// version offered as a draft.
+    pub fn finish_commit(&mut self, result: Result<CommitReport, CommitError>) -> CommitOutcome {
+        self.commit.committing = false;
+        match result {
+            Ok(report) => {
+                self.commit.amend = false;
+                self.commit.amend_target = None;
+                self.commit.before_amend = None;
+                self.commit.editor.set_text("");
+                let verb = if report.amended.is_some() {
+                    "Amended"
+                } else {
+                    "Committed"
+                };
+                let oid: String = report.oid.0.chars().take(7).collect();
+                self.notice = Some(if report.files_changed == 0 {
+                    // An amend that changed only the message changed no file.
+                    format!("{verb} {oid}")
+                } else {
+                    format!(
+                        "{verb} {oid} · {} file{}",
+                        report.files_changed,
+                        plural(report.files_changed)
+                    )
+                });
+                self.commit.commit_output = (!report.output.is_empty()).then_some(report.output);
+                CommitOutcome::Committed
+            }
+            Err(error) => {
+                let (failure, draft) = match error {
+                    CommitError::Block(block) => {
+                        let text = match &block {
+                            CommitBlock::IdentityMissing(text) => text.clone(),
+                            CommitBlock::EmptyMessage => block.to_string(),
+                        };
+                        (text, None)
+                    }
+                    // Already sanitized and bounded on the way out of Git, with
+                    // its lines as they came: a hook's reason is the part the
+                    // user needs, and it may take more than one line.
+                    CommitError::Git(failure) => (failure.message, failure.draft),
+                };
+                self.commit.commit_failure = Some(failure);
+                self.commit.commit_draft_offer = draft;
+                CommitOutcome::Failed
+            }
+        }
+    }
+
+    /// Git is running the commit.
+    pub fn committing(&self) -> bool {
+        self.commit.committing
+    }
+
+    /// Why the last commit was refused.
+    pub fn commit_failure(&self) -> Option<&str> {
+        self.commit.commit_failure.as_deref()
+    }
+
+    /// Dismisses the banner of a refused commit; `false` when there was none.
+    pub fn dismiss_commit_failure(&mut self) -> bool {
+        self.commit.commit_failure.take().is_some()
+    }
+
+    /// The message a hook rewrote, offered back as a draft.
+    pub fn commit_draft_offer(&self) -> Option<&str> {
+        self.commit.commit_draft_offer.as_deref()
+    }
+
+    /// Takes the message a hook rewrote as the draft and drops the refusal it
+    /// came with; `false` when nothing was offered.
+    pub fn accept_commit_draft(&mut self) -> bool {
+        let Some(draft) = self.commit.commit_draft_offer.take() else {
+            return false;
+        };
+        self.commit.commit_failure = None;
+        self.commit.editor.set_text(&draft);
+        true
+    }
+
+    /// Declines the message a hook rewrote; `false` when nothing was offered.
+    pub fn dismiss_commit_draft_offer(&mut self) -> bool {
+        self.commit.commit_draft_offer.take().is_some()
+    }
+
+    /// What Git and its hooks printed while the commit succeeded.
+    pub fn commit_output(&self) -> Option<&str> {
+        self.commit.commit_output.as_deref()
+    }
+
+    /// Closes the hook output; `false` when there was none.
+    pub fn dismiss_commit_output(&mut self) -> bool {
+        self.commit.commit_output.take().is_some()
+    }
+
+    /// The messages of the last commits, newest first, for the editor to offer;
+    /// empty while nothing is loaded.
+    pub fn recent_messages(&self) -> &[String] {
+        self.commit
+            .commit_context
+            .as_ref()
+            .map_or(&[], |context| &context.recent_messages)
+    }
+
+    /// The people of the recent history, the most frequent first, to offer as
+    /// co-authors.
+    pub fn recent_authors(&self) -> &[String] {
+        self.commit
+            .commit_context
+            .as_ref()
+            .map_or(&[], |context| &context.recent_authors)
+    }
+
+    /// Replaces the message with the recent one at `index`; `false` when there
+    /// is none there.
+    pub fn use_recent_message(&mut self, index: usize) -> bool {
+        let Some(message) = self
+            .commit
+            .commit_context
+            .as_ref()
+            .and_then(|context| context.recent_messages.get(index))
+            .cloned()
+        else {
+            return false;
+        };
+        self.commit.editor.set_text(&message)
+    }
+
+    /// Appends `Co-authored-by: {author}` as a trailer, one blank line before
+    /// the trailer block — or one plain line break when the message already ends
+    /// in trailers. `false` when that trailer is there already, or when
+    /// `author` is blank.
+    pub fn insert_co_author(&mut self, author: &str) -> bool {
+        let person = author.trim();
+        if person.is_empty() {
+            return false;
+        }
+        let trailer = format!("Co-authored-by: {person}");
+        if self
+            .commit
+            .editor
+            .text()
+            .lines()
+            .any(|line| line.trim() == trailer)
+        {
+            return false;
+        }
+        let text = self.commit.editor.text().trim_end();
+        let message = if text.is_empty() {
+            trailer
+        } else if ends_with_trailers(text) {
+            format!("{text}\n{trailer}")
+        } else {
+            format!("{text}\n\n{trailer}")
+        };
+        self.commit.editor.set_text(&message)
+    }
+
+    /// A commit is waiting for the writes in flight to land.
+    pub fn commit_queued(&self) -> bool {
+        self.commit.commit_queued
+    }
+
+    /// Asks for a commit once the write queue settled, so it commits what those
+    /// writes staged; `false` when one is waiting already.
+    pub fn queue_commit(&mut self) -> bool {
+        if self.commit.commit_queued {
+            return false;
+        }
+        self.commit.commit_queued = true;
+        true
+    }
+
+    /// Takes the commit that waited for the writes; `false` when none did.
+    pub fn take_commit_queued(&mut self) -> bool {
+        let queued = self.commit.commit_queued;
+        self.commit.commit_queued = false;
+        queued
     }
 
     /// Empties the column and takes the patch with it. The arrangement the
@@ -2252,6 +2785,36 @@ impl Session {
     pub fn path_label(&self) -> String {
         display_path(self.load_target())
     }
+}
+
+/// The plural suffix of a count, as the notices spell it.
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// Whether `message` ends in a trailer block, so another trailer joins it with
+/// a plain line break instead of a blank line: the last paragraph, after a
+/// blank line, and every line of it a trailer.
+fn ends_with_trailers(message: &str) -> bool {
+    let Some((_, paragraph)) = message.trim_end().rsplit_once("\n\n") else {
+        return false;
+    };
+    !paragraph.trim().is_empty() && paragraph.lines().all(is_trailer_line)
+}
+
+/// A trailer line as `git interpret-trailers` reads one: a token of letters,
+/// digits and dashes, a colon, and a value that is empty or starts with a
+/// space. `See https://example.com` fails on the token, `Fix: the thing` passes.
+fn is_trailer_line(line: &str) -> bool {
+    let line = line.trim_end();
+    let Some((token, value)) = line.split_once(':') else {
+        return false;
+    };
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && (value.is_empty() || value.starts_with(' '))
 }
 
 /// The commits the folding pass must keep on screen whatever is folded:
@@ -2701,7 +3264,9 @@ mod tests {
     use crate::file_tree::{FileRow, FileView};
     use crate::text_input::Key;
     use pitui_core::{BranchKind, BranchName, GitPath};
-    use pitui_git::desktop::{ChangeKind, DiffEnd, FileChange, PatchContext, WriteReport};
+    use pitui_git::desktop::{
+        ChangeKind, CommitFailure, DiffEnd, FileChange, PatchContext, WriteReport,
+    };
     use std::time::Duration;
 
     fn row(oid: &str, parents: &[&str]) -> HistoryRow {
@@ -6243,5 +6808,493 @@ mod tests {
         assert!(session.dismiss_write_failure());
         assert!(session.write_failure().is_none());
         assert!(!session.dismiss_write_failure(), "no banner left");
+    }
+
+    // Commit: the message, its switches and the run ---------------------------
+
+    /// A context with a `HEAD` of `(oid, message)` when given, `staged` paths
+    /// in the index, and nothing else remarkable.
+    fn context(head: Option<(&str, &str)>, staged: usize) -> CommitContext {
+        CommitContext {
+            head: head.map(|(oid, message)| CommitHead {
+                oid: CommitHash(oid.to_string()),
+                subject: message.lines().next().unwrap_or("").to_string(),
+                message: message.to_string(),
+                parents: 1,
+            }),
+            signing: SigningConfig {
+                enabled: false,
+                format: None,
+                key_configured: false,
+            },
+            template: None,
+            identity_missing: None,
+            amend_published: false,
+            staged_paths: staged,
+            unmerged_paths: 0,
+            recent_messages: Vec::new(),
+            recent_authors: Vec::new(),
+        }
+    }
+
+    fn commit_report(oid: &str, amended: Option<&str>, files: usize) -> CommitReport {
+        CommitReport {
+            oid: CommitHash(oid.to_string()),
+            subject: "Fix".into(),
+            parent_count: 1,
+            files_changed: files,
+            amended: amended.map(|oid| CommitHash(oid.to_string())),
+            output: String::new(),
+        }
+    }
+
+    fn refused_commit(message: &str, draft: Option<&str>) -> CommitError {
+        CommitError::Git(CommitFailure {
+            command: "git commit".into(),
+            message: message.to_string(),
+            draft: draft.map(str::to_string),
+        })
+    }
+
+    fn type_message(session: &mut Session, text: &str) {
+        session.commit_editor_mut().set_text(text);
+    }
+
+    #[test]
+    fn blockers_come_in_order_and_clear_one_by_one() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert_eq!(session.commit_blocker(), Some(CommitBlocker::EmptySubject));
+        assert_eq!(session.commit_label(), "Commit");
+        type_message(&mut session, "Fix the thing");
+        // Without a snapshot and without a context, nothing is staged.
+        assert_eq!(session.commit_blocker(), Some(CommitBlocker::NothingStaged));
+        assert_eq!(session.begin_commit(), None);
+
+        // Unmerged paths outrank nothing staged; the counts come from the
+        // context, whatever the lists show.
+        let mut unmerged = context(Some(("a", "Old subject\n\nbody\n")), 0);
+        unmerged.unmerged_paths = 2;
+        session.apply_commit_context(unmerged);
+        assert_eq!(session.staged_count(), 0);
+        assert_eq!(session.unmerged_count(), 2);
+        assert_eq!(session.commit_blocker(), Some(CommitBlocker::Unmerged(2)));
+        assert_eq!(CommitBlocker::Unmerged(2).label(), "2 unmerged paths");
+        assert_eq!(
+            CommitBlocker::IdentityMissing.label(),
+            "user.name or user.email is not set"
+        );
+        assert_eq!(CommitBlocker::NothingStaged.label(), "Nothing staged");
+        assert_eq!(CommitBlocker::EmptySubject.label(), "The subject is empty");
+
+        session.apply_commit_context(context(Some(("a", "Old subject\n")), 1));
+        assert_eq!(session.commit_blocker(), None);
+
+        // A missing identity outranks the message and the index.
+        let mut nameless = context(Some(("a", "Old subject\n")), 1);
+        nameless.identity_missing = Some("fatal: empty ident name".into());
+        session.apply_commit_context(nameless);
+        assert_eq!(
+            session.commit_identity_missing(),
+            Some("fatal: empty ident name")
+        );
+        assert_eq!(
+            session.commit_blocker(),
+            Some(CommitBlocker::IdentityMissing)
+        );
+
+        // A commit under way outranks them all.
+        session.apply_commit_context(context(Some(("a", "Old subject\n")), 1));
+        let request = session.begin_commit().unwrap();
+        assert_eq!(request.message, "Fix the thing");
+        assert!(!request.amend);
+        assert!(!request.signoff);
+        assert!(session.committing());
+        assert_eq!(session.commit_blocker(), Some(CommitBlocker::Committing));
+        assert_eq!(CommitBlocker::Committing.label(), "Committing…");
+        assert_eq!(session.begin_commit(), None, "one at a time");
+        // The queue waits for the commit, as it does for a write.
+        session.enqueue_write(WriteRequest::Stage(paths(&["a.rs"])));
+        assert_eq!(session.writes_pending(), 1);
+        assert!(session.begin_write().is_none());
+    }
+
+    #[test]
+    fn without_a_context_the_counts_fall_back_to_the_snapshot() {
+        let mut session = loaded_working();
+        // The unmerged path is in the index too, as `git diff --cached` would
+        // list it; the untracked file is not.
+        assert_eq!(session.staged_count(), 3, "both.rs, staged.rs and clash.rs");
+        assert_eq!(session.unmerged_count(), 1, "clash.rs");
+        assert_eq!(session.commit_blocker(), Some(CommitBlocker::EmptySubject));
+        type_message(&mut session, "Fix");
+        assert_eq!(session.commit_blocker(), Some(CommitBlocker::Unmerged(1)));
+
+        // With a context, Git's word stands, even where the lists differ.
+        let mut session = loaded_working();
+        type_message(&mut session, "Fix");
+        session.apply_commit_context(context(Some(("a", "Old\n")), 5));
+        assert_eq!(session.staged_count(), 5);
+        assert_eq!(session.unmerged_count(), 0);
+        assert_eq!(session.commit_blocker(), None);
+        // And a context that could not be read is trusted no more.
+        session.clear_commit_context();
+        assert_eq!(session.staged_count(), 3);
+        assert_eq!(session.unmerged_count(), 1);
+        assert_eq!(session.signing(), None);
+    }
+
+    #[test]
+    fn a_landed_commit_spends_the_draft_names_itself_and_keeps_the_hook_output() {
+        let mut session = loaded_working();
+        type_message(&mut session, "Fix the thing\n\n# comment\n");
+        session.apply_commit_context(context(Some(("a", "Old\n")), 1));
+        session.toggle_signoff();
+        let request = session.begin_commit().unwrap();
+        assert!(request.signoff);
+        assert_eq!(request.message, "Fix the thing\n\n# comment\n");
+        assert!(session.commit_output().is_none());
+
+        let mut report = commit_report("0123456789abcdef", None, 3);
+        report.output = "[main abc1234] Fix the thing\n".into();
+        assert_eq!(session.finish_commit(Ok(report)), CommitOutcome::Committed);
+        assert!(!session.committing());
+        assert_eq!(session.commit_editor().text(), "");
+        assert_eq!(session.notice(), Some("Committed 0123456 · 3 files"));
+        assert_eq!(
+            session.commit_output(),
+            Some("[main abc1234] Fix the thing\n")
+        );
+        assert!(session.commit_failure().is_none());
+        assert!(session.commit_draft_offer().is_none());
+        // The draft is spent and gone, the message typed next starts clean.
+        assert_eq!(session.commit_draft(), Some(""));
+        assert!(session.dismiss_commit_output());
+        assert!(!session.dismiss_commit_output());
+        assert!(
+            session.signoff(),
+            "the switch is how the user signs, it stays"
+        );
+
+        // An amend names the commit it replaced and counts one file.
+        let mut session = loaded_working();
+        type_message(&mut session, "Fix");
+        session.apply_commit_context(context(Some(("a", "Old\n")), 0));
+        assert!(session.toggle_amend());
+        assert!(session.begin_commit().unwrap().amend);
+        let report = commit_report("fedcba9876543210", Some("a"), 1);
+        assert_eq!(session.finish_commit(Ok(report)), CommitOutcome::Committed);
+        assert_eq!(session.notice(), Some("Amended fedcba9 · 1 file"));
+        assert!(!session.amend());
+        assert_eq!(session.amend_target(), None);
+        assert_eq!(session.commit_editor().text(), "");
+
+        // An amend that changed only the message changed no file.
+        let mut session = loaded_working();
+        type_message(&mut session, "Fix");
+        session.apply_commit_context(context(Some(("a", "Old\n")), 0));
+        assert!(session.toggle_amend());
+        assert!(session.begin_commit().is_some());
+        let report = commit_report("fedcba9876543210", Some("a"), 0);
+        assert_eq!(session.finish_commit(Ok(report)), CommitOutcome::Committed);
+        assert_eq!(session.notice(), Some("Amended fedcba9"));
+    }
+
+    #[test]
+    fn a_refused_commit_keeps_the_message_and_offers_what_a_hook_rewrote() {
+        let mut session = loaded_working();
+        type_message(&mut session, "Fix the thing");
+        session.apply_commit_context(context(Some(("a", "Old\n")), 1));
+        assert!(session.begin_commit().is_some());
+
+        let refused = refused_commit(
+            "commit-msg: the subject must say why\nsecond line kept\n",
+            Some("Fix the thing\n\nExplain why\n"),
+        );
+        assert_eq!(session.finish_commit(Err(refused)), CommitOutcome::Failed);
+        assert!(!session.committing());
+        assert_eq!(session.commit_editor().text(), "Fix the thing");
+        assert_eq!(
+            session.commit_failure(),
+            Some("commit-msg: the subject must say why\nsecond line kept\n")
+        );
+        assert_eq!(
+            session.commit_draft_offer(),
+            Some("Fix the thing\n\nExplain why\n")
+        );
+        assert!(session.notice().is_none(), "nothing landed");
+        assert!(session.begin_commit().is_some(), "the refusal is not final");
+        assert!(
+            session.commit_failure().is_none(),
+            "a new run clears the banner"
+        );
+        assert!(session.commit_draft_offer().is_none());
+
+        // Declining keeps the message; accepting takes the hook's.
+        let refused = refused_commit("no", Some("Hooked\n"));
+        assert_eq!(session.finish_commit(Err(refused)), CommitOutcome::Failed);
+        assert!(session.dismiss_commit_draft_offer());
+        assert!(!session.dismiss_commit_draft_offer());
+        assert_eq!(session.commit_editor().text(), "Fix the thing");
+        assert!(session.commit_failure().is_some(), "the reason stays");
+        let refused = refused_commit("no", Some("Hooked\n"));
+        assert_eq!(session.finish_commit(Err(refused)), CommitOutcome::Failed);
+        assert!(session.accept_commit_draft());
+        assert_eq!(session.commit_editor().text(), "Hooked\n");
+        assert!(
+            session.commit_failure().is_none(),
+            "the offer was the way out"
+        );
+
+        // A refusal without a rewrite offers nothing.
+        let refused = refused_commit("fatal: nothing to commit", None);
+        assert_eq!(session.finish_commit(Err(refused)), CommitOutcome::Failed);
+        assert_eq!(session.commit_draft_offer(), None);
+        assert!(!session.accept_commit_draft());
+        assert_eq!(session.commit_editor().text(), "Hooked\n");
+        assert!(session.dismiss_commit_failure());
+        assert_eq!(session.commit_failure(), None);
+
+        // What Git blocked before running is shown the same way.
+        let refused = CommitError::Block(CommitBlock::EmptyMessage);
+        assert_eq!(session.finish_commit(Err(refused)), CommitOutcome::Failed);
+        assert_eq!(
+            session.commit_failure(),
+            Some(
+                "The commit message says nothing once its `#` lines are dropped; no commit was attempted"
+            )
+        );
+        let refused = CommitError::Block(CommitBlock::IdentityMissing(
+            "fatal: empty ident name".into(),
+        ));
+        assert_eq!(session.finish_commit(Err(refused)), CommitOutcome::Failed);
+        assert_eq!(session.commit_failure(), Some("fatal: empty ident name"));
+    }
+
+    #[test]
+    fn the_template_fills_an_empty_editor_once_and_never_a_draft() {
+        let mut template = context(Some(("a", "Old\n")), 1);
+        template.template = Some("# Adds the change\n".into());
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        session.apply_commit_context(template.clone());
+        assert_eq!(session.commit_editor().text(), "# Adds the change\n");
+
+        // A later context does not refill what the user cleared.
+        type_message(&mut session, "");
+        session.apply_commit_context(template.clone());
+        assert_eq!(session.commit_editor().text(), "");
+
+        // Nor does the first one overwrite a message.
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        type_message(&mut session, "Mine");
+        session.apply_commit_context(template.clone());
+        assert_eq!(session.commit_editor().text(), "Mine");
+
+        // A draft from disk goes the same way: into an empty editor only.
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert!(session.set_commit_draft("From disk"));
+        assert_eq!(session.commit_editor().text(), "From disk");
+        assert_eq!(session.commit_draft(), Some("From disk"));
+        assert!(!session.set_commit_draft("Later"));
+        assert_eq!(session.commit_editor().text(), "From disk");
+    }
+
+    #[test]
+    fn amend_shows_the_commit_it_replaces_and_gives_the_draft_back() {
+        let mut session = loaded_working();
+        type_message(&mut session, "My draft");
+        // Without a `HEAD` — unborn, or not said yet — nothing changes.
+        assert!(!session.toggle_amend());
+        assert!(!session.amend());
+        assert_eq!(session.commit_editor().text(), "My draft");
+        assert_eq!(session.amend_target(), None);
+
+        let head = context(Some(("a", "Old subject\n\nOld body\n")), 0);
+        session.apply_commit_context(head.clone());
+        assert!(!session.amend_published());
+        assert!(session.toggle_amend());
+        assert!(session.amend());
+        assert_eq!(session.commit_label(), "Amend commit");
+        assert_eq!(session.commit_editor().text(), "Old subject\n\nOld body\n");
+        assert_eq!(
+            session.amend_target().map(|head| head.subject.as_str()),
+            Some("Old subject")
+        );
+        assert_eq!(
+            session.commit_draft(),
+            None,
+            "the amend's message is no draft"
+        );
+        // Nothing staged is legal while amending.
+        assert_eq!(session.commit_blocker(), None);
+        assert!(!session.set_commit_draft("From disk"), "not over an amend");
+
+        // Published only when the context says so, and only while amending.
+        let mut published = head.clone();
+        published.amend_published = true;
+        session.apply_commit_context(published);
+        assert!(session.amend_published());
+
+        // Leaving gives the draft back.
+        assert!(session.toggle_amend());
+        assert!(!session.amend());
+        assert_eq!(session.commit_editor().text(), "My draft");
+        assert_eq!(session.commit_draft(), Some("My draft"));
+        assert!(!session.amend_published());
+        assert_eq!(session.commit_label(), "Commit");
+
+        // Entering again after `HEAD` moved shows the new commit.
+        let moved = context(Some(("b", "Newer subject\n")), 2);
+        session.apply_commit_context(moved);
+        assert!(session.toggle_amend());
+        assert_eq!(
+            session.amend_target().map(|head| head.oid.0.as_str()),
+            Some("b")
+        );
+        assert_eq!(session.commit_editor().text(), "Newer subject\n");
+    }
+
+    #[test]
+    fn an_amend_ends_by_itself_when_head_moves_under_it() {
+        let mut session = loaded_working();
+        type_message(&mut session, "My draft");
+        session.apply_commit_context(context(Some(("a", "Old\n")), 1));
+        assert!(session.toggle_amend());
+        assert_eq!(session.commit_editor().text(), "Old\n");
+
+        // A refresh that reports the same `HEAD` keeps the amend.
+        session.apply_commit_context(context(Some(("a", "Old\n")), 1));
+        assert!(session.amend());
+
+        // A pull, a checkout or a commit elsewhere moved `HEAD`: the amend
+        // would rewrite a commit the user never chose, so it ends.
+        session.apply_commit_context(context(Some(("b", "Other\n")), 1));
+        assert!(!session.amend());
+        assert_eq!(session.amend_target(), None);
+        assert_eq!(session.commit_editor().text(), "My draft");
+        assert_eq!(session.commit_draft(), Some("My draft"));
+
+        // An unborn `HEAD` ends it the same way.
+        type_message(&mut session, "Again");
+        session.apply_commit_context(context(Some(("c", "Third\n")), 1));
+        assert!(session.toggle_amend());
+        session.apply_commit_context(context(None, 1));
+        assert!(!session.amend());
+        assert_eq!(session.commit_editor().text(), "Again");
+    }
+
+    #[test]
+    fn a_co_author_joins_as_a_trailer() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert!(!session.insert_co_author("  "), "a blank author is nobody");
+        assert_eq!(session.commit_editor().text(), "");
+
+        assert!(session.insert_co_author(" Ada Lovelace <ada@example.com> "));
+        assert_eq!(
+            session.commit_editor().text(),
+            "Co-authored-by: Ada Lovelace <ada@example.com>"
+        );
+        assert!(
+            !session.insert_co_author("Ada Lovelace <ada@example.com>"),
+            "once is enough"
+        );
+
+        type_message(&mut session, "Fix the thing\n\nAnd why.");
+        assert!(session.insert_co_author("Ada Lovelace <ada@example.com>"));
+        assert_eq!(
+            session.commit_editor().text(),
+            "Fix the thing\n\nAnd why.\n\nCo-authored-by: Ada Lovelace <ada@example.com>"
+        );
+        // A message already ending in trailers gets a plain line break.
+        assert!(session.insert_co_author("Grace Hopper <grace@example.com>"));
+        assert_eq!(
+            session.commit_editor().text(),
+            "Fix the thing\n\nAnd why.\n\nCo-authored-by: Ada Lovelace <ada@example.com>\nCo-authored-by: Grace Hopper <grace@example.com>"
+        );
+        // A subject alone gets a blank line even when it looks like a trailer.
+        type_message(&mut session, "Fix: the thing");
+        assert!(session.insert_co_author("Grace Hopper <grace@example.com>"));
+        assert_eq!(
+            session.commit_editor().text(),
+            "Fix: the thing\n\nCo-authored-by: Grace Hopper <grace@example.com>"
+        );
+        // Trailing blank lines are not kept.
+        type_message(&mut session, "Fix\n\n\n");
+        assert!(session.insert_co_author("Grace Hopper <grace@example.com>"));
+        assert_eq!(
+            session.commit_editor().text(),
+            "Fix\n\nCo-authored-by: Grace Hopper <grace@example.com>"
+        );
+    }
+
+    #[test]
+    fn recent_messages_and_authors_come_from_the_context() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert!(session.recent_messages().is_empty());
+        assert!(session.recent_authors().is_empty());
+        assert!(!session.use_recent_message(0));
+
+        let mut recent = context(Some(("a", "Old\n")), 1);
+        recent.recent_messages = vec!["First".into(), "Second\n\nbody".into()];
+        recent.recent_authors = vec!["Ada Lovelace <ada@example.com>".into()];
+        session.apply_commit_context(recent);
+        assert_eq!(session.recent_messages(), ["First", "Second\n\nbody"]);
+        assert_eq!(session.recent_authors(), ["Ada Lovelace <ada@example.com>"]);
+        assert!(session.use_recent_message(1));
+        assert_eq!(session.commit_editor().text(), "Second\n\nbody");
+        assert!(!session.use_recent_message(2));
+        assert_eq!(session.commit_editor().text(), "Second\n\nbody");
+    }
+
+    #[test]
+    fn a_queued_commit_is_asked_for_once_and_taken_once() {
+        let mut session = loaded_working();
+        assert!(!session.commit_queued());
+        assert!(session.queue_commit());
+        assert!(session.commit_queued());
+        assert!(!session.queue_commit(), "one is waiting already");
+        assert!(session.take_commit_queued());
+        assert!(!session.commit_queued());
+        assert!(!session.take_commit_queued());
+        // Queuing does not judge: the write it waits for may stage what the
+        // commit needs.
+        assert!(session.queue_commit());
+        assert_eq!(session.commit_blocker(), Some(CommitBlocker::EmptySubject));
+    }
+
+    #[test]
+    fn a_switch_drops_the_message_and_the_amend_but_keeps_the_signoff() {
+        let mut session = loaded_working();
+        type_message(&mut session, "My draft");
+        session.apply_commit_context(context(Some(("a", "Old\n")), 1));
+        assert!(session.toggle_amend());
+        assert!(session.toggle_signoff());
+        assert!(session.queue_commit());
+        session.set_draft_root(Path::new("/repo"));
+
+        session.begin_load(PathBuf::from("/other"));
+        assert!(!session.amend());
+        assert_eq!(session.amend_target(), None);
+        assert_eq!(session.commit_editor().text(), "");
+        assert_eq!(session.commit_draft(), Some(""));
+        assert_eq!(session.draft_root(), None);
+        assert!(!session.commit_queued());
+        assert_eq!(session.signing(), None);
+        assert!(session.signoff(), "how the user signs every commit");
+        assert_eq!(session.commit_blocker(), Some(CommitBlocker::EmptySubject));
+    }
+
+    #[test]
+    fn a_key_in_the_editor_is_the_editors_but_the_draft_follows_it() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert_eq!(
+            session.commit_key(Key::Char('a')),
+            crate::text_input::Outcome::Changed
+        );
+        assert_eq!(session.commit_draft(), Some("a"));
+        assert_eq!(
+            session.commit_key(Key::Escape),
+            crate::text_input::Outcome::Escape
+        );
+        assert_eq!(session.commit_draft(), Some("a"));
     }
 }

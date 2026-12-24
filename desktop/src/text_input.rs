@@ -39,6 +39,10 @@ pub enum Key {
     Paste(String),
     Left,
     Right,
+    /// The vertical arrows: nothing to move to in a single-line field, a line
+    /// up or down in the commit editor.
+    Up,
+    Down,
     WordLeft,
     WordRight,
     Home,
@@ -50,15 +54,21 @@ pub enum Key {
     /// Movement that extends the selection instead of collapsing it.
     SelectLeft,
     SelectRight,
+    SelectUp,
+    SelectDown,
     SelectWordLeft,
     SelectWordRight,
     SelectHome,
     SelectEnd,
     SelectAll,
-    /// Enter (`backward: false`) or shift-enter.
+    /// Shift-enter (`backward: true`), or the forward submit a host passes on
+    /// its own; [`key_from_keystroke`] hands a plain enter over as [`Key::Enter`].
     Submit {
         backward: bool,
     },
+    /// Enter: a single-line field submits forward, the commit editor breaks
+    /// the line.
+    Enter,
     Escape,
     Copy,
     Cut,
@@ -151,6 +161,11 @@ impl TextInput {
             Key::WordBackspace => self.delete_word(true),
             Key::WordDelete => self.delete_word(false),
             Key::Submit { backward } => Outcome::Submitted { backward },
+            // Enter is how a single-line field submits: the keystroke mapping
+            // cannot tell the field from the editor, only the focused model can.
+            Key::Enter => Outcome::Submitted { backward: false },
+            // No line above or below to move to.
+            Key::Up | Key::Down | Key::SelectUp | Key::SelectDown => Outcome::Ignored,
             Key::Escape => Outcome::Escape,
             Key::Copy => Outcome::Copied(self.selected_text().map(str::to_string)),
             Key::Cut => self.cut(),
@@ -253,39 +268,13 @@ impl TextInput {
     /// Word-left lands at the start of the word run before the caret, skipping
     /// whatever non-word run sits in between.
     fn word_left(&self) -> usize {
-        let mut cursor = self.cursor;
-        while let Some(ch) = self.text[..cursor].chars().next_back() {
-            if is_word_char(ch) {
-                break;
-            }
-            cursor -= ch.len_utf8();
-        }
-        while let Some(ch) = self.text[..cursor].chars().next_back() {
-            if !is_word_char(ch) {
-                break;
-            }
-            cursor -= ch.len_utf8();
-        }
-        cursor
+        word_left(&self.text, self.cursor)
     }
 
     /// Word-right mirrors [`TextInput::word_left`]: over the word run, then the
     /// non-word run, landing right before the next word.
     fn word_right(&self) -> usize {
-        let mut cursor = self.cursor;
-        while let Some(ch) = self.text[cursor..].chars().next() {
-            if !is_word_char(ch) {
-                break;
-            }
-            cursor += ch.len_utf8();
-        }
-        while let Some(ch) = self.text[cursor..].chars().next() {
-            if is_word_char(ch) {
-                break;
-            }
-            cursor += ch.len_utf8();
-        }
-        cursor
+        word_right(&self.text, self.cursor)
     }
 
     fn select_all(&mut self) -> Outcome {
@@ -363,8 +352,47 @@ impl TextInput {
 
 /// Word runs are letters, digits (CJK included) and `_`; everything else,
 /// punctuation and spaces alike, separates them.
-fn is_word_char(ch: char) -> bool {
+pub(crate) fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
+}
+
+/// Word-left lands at the start of the word run before `cursor`, skipping
+/// whatever non-word run sits in between. Free of the field so the commit
+/// editor steps over words the same way.
+pub(crate) fn word_left(text: &str, cursor: usize) -> usize {
+    let mut cursor = cursor;
+    while let Some(ch) = text[..cursor].chars().next_back() {
+        if is_word_char(ch) {
+            break;
+        }
+        cursor -= ch.len_utf8();
+    }
+    while let Some(ch) = text[..cursor].chars().next_back() {
+        if !is_word_char(ch) {
+            break;
+        }
+        cursor -= ch.len_utf8();
+    }
+    cursor
+}
+
+/// Word-right mirrors [`word_left`]: over the word run, then the non-word
+/// run, landing right before the next word.
+pub(crate) fn word_right(text: &str, cursor: usize) -> usize {
+    let mut cursor = cursor;
+    while let Some(ch) = text[cursor..].chars().next() {
+        if !is_word_char(ch) {
+            break;
+        }
+        cursor += ch.len_utf8();
+    }
+    while let Some(ch) = text[cursor..].chars().next() {
+        if is_word_char(ch) {
+            break;
+        }
+        cursor += ch.len_utf8();
+    }
+    cursor
 }
 
 /// Whether `keystroke` is the platform's paste shortcut: ⌘V on macOS, Ctrl+V
@@ -457,13 +485,17 @@ pub fn key_from_keystroke(keystroke: &Keystroke) -> Key {
         ("left", true) => Key::SelectLeft,
         ("right", false) => Key::Right,
         ("right", true) => Key::SelectRight,
+        ("up", false) => Key::Up,
+        ("up", true) => Key::SelectUp,
+        ("down", false) => Key::Down,
+        ("down", true) => Key::SelectDown,
         ("home", false) => Key::Home,
         ("home", true) => Key::SelectHome,
         ("end", false) => Key::End,
         ("end", true) => Key::SelectEnd,
         ("backspace", _) => Key::Backspace,
         ("delete", _) => Key::Delete,
-        ("enter", false) => Key::Submit { backward: false },
+        ("enter", false) => Key::Enter,
         ("enter", true) => Key::Submit { backward: true },
         ("escape", _) => Key::Escape,
         _ => typed_char(keystroke),
@@ -946,6 +978,11 @@ mod tests {
             Key::SelectAll,
             Key::Submit { backward: false },
             Key::Submit { backward: true },
+            Key::Enter,
+            Key::Up,
+            Key::Down,
+            Key::SelectUp,
+            Key::SelectDown,
             Key::Escape,
             Key::Copy,
             Key::Cut,
@@ -1007,8 +1044,35 @@ mod tests {
 
     #[test]
     fn enter_submits_forward_and_shift_enter_backward() {
-        assert_eq!(mapped("enter"), Key::Submit { backward: false });
+        assert_eq!(mapped("enter"), Key::Enter);
         assert_eq!(mapped("shift-enter"), Key::Submit { backward: true });
+        // The find bar, the file filter and the ignore menu all submit on
+        // Enter through this path, whatever the mapping calls the key.
+        let mut field = input("abc", 1, Some(0));
+        assert_eq!(
+            field.key(Key::Enter),
+            Outcome::Submitted { backward: false }
+        );
+        assert_eq!(
+            field.key(Key::Submit { backward: false }),
+            Outcome::Submitted { backward: false }
+        );
+        assert_eq!(
+            (field.text(), field.cursor(), field.selection()),
+            ("abc", 1, Some((0, 1)))
+        );
+    }
+
+    #[test]
+    fn the_vertical_arrows_edit_nothing_in_a_single_line_field() {
+        let mut field = input("ab", 1, Some(0));
+        for key in [Key::Up, Key::Down, Key::SelectUp, Key::SelectDown] {
+            assert_eq!(field.key(key), Outcome::Ignored);
+        }
+        assert_eq!(
+            (field.text(), field.cursor(), field.selection()),
+            ("ab", 1, Some((0, 1)))
+        );
     }
 
     #[test]
@@ -1051,6 +1115,10 @@ mod tests {
         assert_eq!(mapped("shift-left"), Key::SelectLeft);
         assert_eq!(mapped("right"), Key::Right);
         assert_eq!(mapped("shift-right"), Key::SelectRight);
+        assert_eq!(mapped("up"), Key::Up);
+        assert_eq!(mapped("shift-up"), Key::SelectUp);
+        assert_eq!(mapped("down"), Key::Down);
+        assert_eq!(mapped("shift-down"), Key::SelectDown);
         assert_eq!(mapped("home"), Key::Home);
         assert_eq!(mapped("shift-home"), Key::SelectHome);
         assert_eq!(mapped("end"), Key::End);
