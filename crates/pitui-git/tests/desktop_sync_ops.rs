@@ -1001,9 +1001,23 @@ fn an_autostash_that_conflicts_is_left_in_the_stash_and_the_paths_unmerged() {
     repo.git_in(&other, &["push", "--quiet", "origin", "main"]);
     repo.write("a.txt", "ours\n");
 
-    let (outcome, _) = pull_events(&repo, &pull_options(PullStrategy::Merge, true));
+    let (outcome, events) = pull_events(&repo, &pull_options(PullStrategy::Merge, true));
     let report = outcome.unwrap();
-    assert_eq!(report.autostash, Autostash::Conflict);
+    let held = repo
+        .path
+        .join(".git")
+        .join("MERGE_AUTOSTASH")
+        .is_file();
+    assert_eq!(
+        report.autostash,
+        Autostash::Conflict,
+        "notes: {:?}\nevents: {:?}\nstatus: {:?}\nstashes: {:?}\nheld: {}",
+        report.notes,
+        events,
+        repo.status(),
+        repo.stash_list(),
+        held
+    );
     assert!(matches!(report.outcome, PullOutcome::FastForward { .. }));
     assert_eq!(repo.head(), theirs);
     assert!(repo.status().starts_with("UU a.txt"), "{}", repo.status());
