@@ -36,7 +36,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # The Windows runner spawns every Git process of the suite slowly: the
+    # full run takes well over twenty minutes there, under two on Ubuntu.
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
