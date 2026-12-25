@@ -36,11 +36,14 @@ use std::{
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
     init::{self, InitError, InitOptions, InitReport},
+    remote_ops,
     scan::{ScanError, ScanHit, ScanOutcome},
     summary::RepoSummary,
 };
 
+use crate::activity::ActivityId;
 use crate::config::{Book, Entry, Group, LoadOutcome, LoadStatus};
+use crate::remote_dialogs::{CloneDraft, ClonePhase, TestSummary};
 use crate::state::display_path;
 
 /// How many repositories the Recent section lists. The section is a shortcut,
@@ -172,6 +175,11 @@ pub enum Pending {
     /// A repository to create. Boxed: it is the largest draft and every other
     /// variant is cheap to move.
     Init(Box<InitDraft>),
+    /// A repository to clone: the URL, the folder and the job. Boxed like
+    /// [`Init`](Self::Init); see [`CloneDraft`] for what it holds. The job
+    /// itself belongs to the app ([`crate::activity`]), and its answer comes
+    /// back through [`Manager::clone_landed`] and [`Manager::clone_ended`].
+    Clone(Box<CloneDraft>),
     /// A group to create under `parent`, which is `None` for a top-level one.
     NewGroup {
         parent: Option<Vec<String>>,
@@ -275,6 +283,9 @@ pub struct Manager {
     /// Set by the view while Git is creating the repository, so the dialog can
     /// disable its button; see [`Manager::set_init_in_flight`].
     init_in_flight: bool,
+    /// The activity of the clone the dialog is waiting for; `None` when none
+    /// runs. The app clears it when the clone ends, whichever window is open.
+    clone_activity: Option<ActivityId>,
     save_failure: Option<String>,
 }
 
@@ -309,6 +320,7 @@ impl Manager {
             scan_generation: 0,
             pending: None,
             init_in_flight: false,
+            clone_activity: None,
             save_failure: None,
         };
         manager.rebuild();
@@ -728,6 +740,9 @@ impl Manager {
     pub fn cancel_pending(&mut self) {
         self.pending = None;
         self.init_in_flight = false;
+        // A clone in flight is not cancelled by closing a dialog — see
+        // [`Manager::request_clone_cancel`] — so its activity is kept until
+        // the app reports how it ended.
     }
 
     /// Sets the name of the group being created.
@@ -952,6 +967,151 @@ impl Manager {
         if let Some(Pending::Init(draft)) = &mut self.pending {
             draft.template = index.min(INIT_TEMPLATES.len().saturating_sub(1));
             draft.error = None;
+        }
+    }
+
+    /// Clone…: the dialog, with `parent` as the directory to clone into and
+    /// everything else empty. The name comes from the URL until the user types
+    /// one; see [`CloneDraft::derived_name`].
+    pub fn start_clone(&mut self, parent: Option<PathBuf>) {
+        self.pending = Some(Pending::Clone(Box::new(CloneDraft::new(parent))));
+    }
+
+    /// The clone dialog's draft, when that is the dialog that is open.
+    pub fn clone_draft(&self) -> Option<&CloneDraft> {
+        match self.pending.as_ref()? {
+            Pending::Clone(draft) => Some(draft),
+            _ => None,
+        }
+    }
+
+    /// The directory to clone into, from the picker.
+    pub fn set_clone_parent(&mut self, parent: Option<PathBuf>) {
+        if let Some(Pending::Clone(draft)) = &mut self.pending {
+            draft.parent = parent;
+            draft.error = None;
+        }
+    }
+
+    /// The URL as typed; the last test and the last refusal were about the
+    /// URL before it and go with it.
+    pub fn set_clone_url(&mut self, url: &str) {
+        if let Some(Pending::Clone(draft)) = &mut self.pending {
+            draft.edit_url(url.to_owned());
+        }
+    }
+
+    /// The name as typed; blank hands the name back to the URL.
+    pub fn set_clone_name(&mut self, name: &str) {
+        if let Some(Pending::Clone(draft)) = &mut self.pending {
+            draft.edit_name(name.to_owned());
+        }
+    }
+
+    /// Starts the connection test when there is a URL to ask and nothing else
+    /// running, and hands the URL over — without the spaces around it — for
+    /// the view to run `ls-remote`; `None` when there is nothing to test.
+    pub fn clone_test_request(&mut self) -> Option<String> {
+        let draft = match &mut self.pending {
+            Some(Pending::Clone(draft)) => draft,
+            _ => return None,
+        };
+        if !draft.can_test() {
+            return None;
+        }
+        draft.begin_test();
+        Some(draft.url.trim().to_string())
+    }
+
+    /// Lands the connection test in the draft; see [`CloneDraft::finish_test`].
+    pub fn finish_clone_test(&mut self, result: Result<TestSummary, String>) {
+        if let Some(Pending::Clone(draft)) = &mut self.pending {
+            draft.finish_test(result);
+        }
+    }
+
+    /// The folder the clone dialog would create, for the dialog to preview;
+    /// `None` when there is nothing to show yet.
+    pub fn clone_target(&self) -> Option<PathBuf> {
+        self.clone_draft()?.target(remote_ops::default_clone_name)
+    }
+
+    /// What `git clone` should be asked for, checked without running anything:
+    /// the URL and the directory to create. `Err` names the first field that is
+    /// wrong, in a sentence the dialog shows as it is; see
+    /// [`CloneDraft::validate`].
+    pub fn clone_request(&self) -> Result<(String, PathBuf), String> {
+        let draft = self
+            .clone_draft()
+            .ok_or_else(|| "There is no clone to run.".to_owned())?;
+        if draft.phase != ClonePhase::Idle || draft.testing {
+            return Err("The clone is waiting for something else to finish.".to_owned());
+        }
+        let target = draft.validate(
+            |url| remote_ops::check_url(url).map_err(|error| error.to_string()),
+            remote_ops::default_clone_name,
+        )?;
+        Ok((draft.url.trim().to_owned(), target))
+    }
+
+    /// The activity of the clone the dialog waits for, while it runs.
+    pub fn clone_activity(&self) -> Option<ActivityId> {
+        self.clone_activity
+    }
+
+    /// Records that the clone of activity `id` is running: the draft's phase
+    /// says so and its progress line starts empty.
+    pub fn set_clone_activity(&mut self, id: Option<ActivityId>) {
+        self.clone_activity = id;
+        if id.is_some()
+            && let Some(Pending::Clone(draft)) = &mut self.pending
+        {
+            draft.begin_clone();
+        }
+    }
+
+    /// Git's last line while the clone runs; see [`CloneDraft::progress`].
+    pub fn clone_progress(&mut self, line: Option<String>) {
+        if let Some(Pending::Clone(draft)) = &mut self.pending
+            && let Some(line) = line
+        {
+            draft.progress(line);
+        }
+    }
+
+    /// Asks to stop the clone or the test: the phase says so until the answer
+    /// lands. `false` when there was nothing to stop; see
+    /// [`CloneDraft::request_cancel`].
+    pub fn request_clone_cancel(&mut self) -> bool {
+        match &mut self.pending {
+            Some(Pending::Clone(draft)) => draft.request_cancel(),
+            _ => false,
+        }
+    }
+
+    /// A clone that landed: the repository goes to the front of Recent, the
+    /// book is saved, the list selects it and the dialog that asked closes.
+    /// The app calls this for every clone, whichever window asked for it, so a
+    /// manager window that was closed meanwhile misses nothing.
+    pub fn clone_landed(&mut self, path: &Path, now: u64) {
+        self.book.open(path.to_path_buf(), now);
+        self.save();
+        self.rebuild();
+        self.select_path(path);
+        self.clone_ended(Ok(()));
+    }
+
+    /// The clone ended — [`clone_landed`](Self::clone_landed) for one that
+    /// went through, this for one that failed or was stopped: nothing is in
+    /// flight any more, and a dialog that is still open shows `message` where
+    /// the form is, so the user can change the URL and try again.
+    pub fn clone_ended(&mut self, result: Result<(), String>) {
+        self.clone_activity = None;
+        let Some(Pending::Clone(draft)) = &mut self.pending else {
+            return;
+        };
+        if draft.finish_clone(result) {
+            self.pending = None;
         }
     }
 
@@ -2999,6 +3159,184 @@ mod tests {
         assert!(!manager.confirm_pending());
         assert!(matches!(manager.pending(), Some(Pending::Import(_))));
         assert_eq!(manager.entries_count(), 0);
+    }
+
+    #[test]
+    fn the_clone_dialog_starts_empty_over_the_clone_directory() {
+        let mut manager = unsaved();
+        manager.start_clone(Some(PathBuf::from("/Users/me/src")));
+        let draft = CloneDraft::new(Some(PathBuf::from("/Users/me/src")));
+        assert_eq!(manager.clone_draft(), Some(&draft));
+        assert_eq!(manager.clone_target(), None);
+        assert_eq!(manager.clone_request().unwrap_err(), "Enter a URL");
+        assert_eq!(manager.clone_test_request(), None);
+        // With no dialog open there is no request either.
+        manager.cancel_pending();
+        assert_eq!(manager.clone_draft(), None);
+        assert_eq!(
+            manager.clone_request().unwrap_err(),
+            "There is no clone to run."
+        );
+    }
+
+    #[test]
+    fn the_clone_target_follows_the_url_until_a_name_is_typed() {
+        let mut manager = unsaved();
+        manager.start_clone(Some(PathBuf::from("/Users/me/src")));
+        manager.set_clone_url(" https://github.com/acme/pitui.git ");
+        assert_eq!(
+            manager.clone_request().unwrap(),
+            (
+                "https://github.com/acme/pitui.git".to_owned(),
+                PathBuf::from("/Users/me/src/pitui")
+            )
+        );
+        assert_eq!(
+            manager.clone_target(),
+            Some(PathBuf::from("/Users/me/src/pitui"))
+        );
+        // A typed name wins, and a URL change no longer re-derives it.
+        manager.set_clone_name("  fork  ");
+        manager.set_clone_url("https://github.com/acme/other.git");
+        assert_eq!(
+            manager.clone_request().unwrap().1,
+            PathBuf::from("/Users/me/src/fork")
+        );
+        // A name with a separator, or a blank one the URL cannot derive from.
+        manager.set_clone_name("a/b");
+        assert_eq!(
+            manager.clone_request().unwrap_err(),
+            "Use a plain folder name"
+        );
+        manager.set_clone_name("");
+        manager.set_clone_url("https://github.com/");
+        assert_eq!(manager.clone_request().unwrap_err(), "Enter a name");
+        // No folder: nothing to preview and nothing to ask for.
+        manager.set_clone_url("https://github.com/acme/pitui.git");
+        manager.set_clone_parent(None);
+        assert_eq!(manager.clone_target(), None);
+        assert_eq!(manager.clone_request().unwrap_err(), "Choose a directory");
+    }
+
+    #[test]
+    fn the_clone_sees_what_the_test_said_in_place() {
+        let mut manager = unsaved();
+        manager.start_clone(Some(PathBuf::from("/Users/me/src")));
+        // Nothing to ask: there is no URL.
+        assert_eq!(manager.clone_test_request(), None);
+        manager.set_clone_url("https://github.com/acme/pitui.git");
+        assert_eq!(
+            manager.clone_test_request(),
+            Some("https://github.com/acme/pitui.git".to_owned())
+        );
+        let connected = Ok(TestSummary {
+            head: Some("1a2b3c4d5e6f".to_owned()),
+            refs: 12,
+        });
+        manager.finish_clone_test(connected.clone());
+        assert_eq!(
+            manager.clone_draft().map(|draft| draft.test.clone()),
+            Some(Some(connected))
+        );
+        // A failed test is its own error line, and a URL change forgets both.
+        manager.finish_clone_test(Err("Could not resolve host.".to_owned()));
+        assert_eq!(
+            manager.clone_draft().and_then(|draft| draft.error.clone()),
+            Some("Could not resolve host.".to_owned())
+        );
+        manager.set_clone_url("https://github.com/acme/other.git");
+        assert_eq!(
+            manager.clone_draft().and_then(|draft| draft.test.clone()),
+            None
+        );
+        assert_eq!(
+            manager.clone_draft().and_then(|draft| draft.error.clone()),
+            None
+        );
+        // The test does not gate the clone.
+        assert!(manager.clone_request().is_ok());
+    }
+
+    #[test]
+    fn a_clone_in_flight_is_not_asked_for_twice_and_its_end_closes_the_dialog() {
+        let (mut manager, _dir) = from_json(EMPTY_BOOK);
+        manager.start_clone(Some(PathBuf::from("/Users/me/src")));
+        manager.set_clone_url("https://github.com/acme/pitui.git");
+        assert!(manager.clone_request().is_ok());
+        manager.set_clone_activity(Some(7));
+        assert_eq!(manager.clone_activity(), Some(7));
+        assert_eq!(
+            manager.clone_draft().map(|draft| draft.phase),
+            Some(ClonePhase::Cloning)
+        );
+        assert_eq!(
+            manager.clone_request().unwrap_err(),
+            "The clone is waiting for something else to finish."
+        );
+        assert_eq!(manager.clone_test_request(), None);
+        manager.clone_progress(Some("Receiving objects 45%".to_owned()));
+        assert_eq!(
+            manager
+                .clone_draft()
+                .and_then(|draft| draft.progress.clone()),
+            Some("Receiving objects 45%".to_owned())
+        );
+        // Escape now asks to stop, and asks only once.
+        assert!(manager.request_clone_cancel());
+        assert_eq!(
+            manager.clone_draft().map(|draft| draft.phase),
+            Some(ClonePhase::Cancelled)
+        );
+        assert!(!manager.request_clone_cancel());
+        // Closing the dialog is not the app's business: the activity is kept
+        // until the app says how the clone ended.
+        manager.cancel_pending();
+        assert_eq!(manager.clone_activity(), Some(7));
+        manager.clone_ended(Err("The remote hung up.".to_owned()));
+        assert_eq!(manager.clone_activity(), None);
+        assert_eq!(manager.pending(), None);
+    }
+
+    #[test]
+    fn a_clone_that_lands_is_in_the_book_and_selected_and_the_dialog_closes() {
+        let (mut manager, dir) = from_json(EMPTY_BOOK);
+        manager.start_clone(Some(PathBuf::from("/Users/me/src")));
+        manager.set_clone_url("https://github.com/acme/pitui.git");
+        manager.set_clone_activity(Some(7));
+        manager.clone_landed(Path::new("/Users/me/src/pitui"), 500);
+        assert_eq!(manager.clone_activity(), None);
+        assert_eq!(manager.pending(), None);
+        assert_eq!(
+            manager.selected_path(),
+            Some(Path::new("/Users/me/src/pitui"))
+        );
+        assert_eq!(manager.entries_count(), 1);
+        // The book on disk knows it too.
+        let path = dir.path().join("repositories.json");
+        let book = crate::config::load_from(&path);
+        assert!(book.book.get(Path::new("/Users/me/src/pitui")).is_some());
+    }
+
+    #[test]
+    fn a_clone_that_fails_keeps_the_form_with_gits_words() {
+        let mut manager = unsaved();
+        manager.start_clone(Some(PathBuf::from("/Users/me/src")));
+        manager.set_clone_url("https://github.com/acme/pitui.git");
+        manager.set_clone_name("pitui");
+        manager.set_clone_activity(Some(7));
+        manager.clone_ended(Err("Repository not found.".to_owned()));
+        assert_eq!(manager.clone_activity(), None);
+        let draft = manager.clone_draft().expect("the dialog stays");
+        assert_eq!(draft.phase, ClonePhase::Idle);
+        assert_eq!(draft.error.as_deref(), Some("Repository not found."));
+        // What was typed is still there, and the clone can be asked for again.
+        assert_eq!(draft.url, "https://github.com/acme/pitui.git");
+        assert_eq!(draft.name, "pitui");
+        assert!(manager.clone_request().is_ok());
+        // An end without a dialog is nothing to show.
+        manager.cancel_pending();
+        manager.clone_ended(Err("Late answer.".to_owned()));
+        assert_eq!(manager.pending(), None);
     }
 
     #[test]

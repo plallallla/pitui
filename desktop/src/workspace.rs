@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use gpui::{
@@ -20,9 +20,12 @@ use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::{
     discard::RestoreTarget,
     ref_ops::{Changes, Start, SwitchTarget, Track, Which},
+    remote_ops::{Remote, RemoteError},
     select::SelectionSide,
 };
 
+use crate::activity::ActivityId;
+use crate::activity_panel;
 use crate::app_state::{AppState, TabItem};
 use crate::changes::render_changes;
 use crate::commit_editor::Editor;
@@ -30,16 +33,18 @@ use crate::confirm_dialog;
 use crate::diff_state::{DiffOptions, DiffTarget, next_context};
 use crate::diff_view::{self, DiffAction, DiffScrolls, wrap_columns};
 use crate::file_tree::FileRow;
+use crate::git_io;
 use crate::history::render_history;
 use crate::image_state::ImageMode;
 use crate::image_view::to_render_image;
 use crate::keys::{
-    ApplyPatch, CloseTab, ConfirmGo, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus,
-    CycleFocusBack, CycleLayout, Escape, ExportPatch, Find, FindNext, FindPrev, FoldAll, FoldMerge,
-    GoBack, GoForward, GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenManager,
-    OpenRepository, OpenReviewWindow, PastePatch, PreviousTab, QuickBranch, QuickLaunch, Quit,
-    Refresh, ReopenTab, SelectNext, SelectPrev, ShowSearch, StageLines, SwapCompareEnds,
-    ToggleDetails, ToggleStage, UnfoldAll, UnfoldMerge, UnstageLines,
+    ApplyPatch, Clone, CloseTab, ConfirmGo, CopyAuthor, CopyMessage, CopyOid, CopySubject,
+    CycleFocus, CycleFocusBack, CycleLayout, Escape, ExportPatch, Fetch, FetchAll, Find, FindNext,
+    FindPrev, FoldAll, FoldMerge, GoBack, GoForward, GoToParent, HunkNext, NewTab, NewWindow,
+    NextTab, OpenManager, OpenRepository, OpenReviewWindow, PastePatch, PreviousTab, QuickBranch,
+    QuickLaunch, Quit, Refresh, ReopenTab, SelectNext, SelectPrev, ShowActivity, ShowRemotes,
+    ShowSearch, StageLines, SwapCompareEnds, ToggleDetails, ToggleStage, UnfoldAll, UnfoldMerge,
+    UnstageLines,
 };
 use crate::palette::{self, Palette, render_palette};
 use crate::patch_dialog;
@@ -49,12 +54,16 @@ use crate::ref_actions::{RefField, count_text, start_label, switch_target, track
 use crate::ref_dialog;
 use crate::ref_menu::{self, MenuId, MenuKind, MenuTarget, RefMenu};
 use crate::ref_tree::Sort;
+use crate::remote_dialogs::{
+    RemoteRequest, RemoteRow, RemoteStep, RemotesDraft, test_failure, test_summary,
+};
+use crate::remotes_dialog::{self, RemotesField};
 use crate::search_page::render_search;
 use crate::search_state::{SearchEdit, SearchField};
 use crate::sidebar::render_sidebar;
 use crate::state::{DetailsPage, IgnoreEdit, IgnoreKind, Pane, RefEdit, Session};
 use crate::tabs::{TabId, WindowId};
-use crate::text_input::{Key, Outcome, is_paste, key_from_keystroke};
+use crate::text_input::{Key, Outcome, TextInput, is_paste, key_from_keystroke};
 use crate::theme;
 use pitui_git::desktop::patch_io::ImportMode;
 
@@ -89,6 +98,33 @@ pub struct Workspace {
     ref_menu: Option<RefMenu>,
     /// Where the focus was when the ref dialog opened, to put it back there.
     ref_return: Option<FocusHandle>,
+    /// The remotes dialog of the active tab, while it is open; see
+    /// [`crate::remotes_dialog`].
+    remotes: Option<RemotesDraft>,
+    /// The repository the dialog is about; the dialog closes when the active
+    /// tab shows another one.
+    remotes_root: Option<std::path::PathBuf>,
+    /// The fields of the remotes dialog: the remote's name and its URL.
+    remotes_name_focus: FocusHandle,
+    remotes_url_focus: FocusHandle,
+    /// The two fields as they are typed; the draft gets every change, and they
+    /// are re-filled from it when its step moves.
+    remotes_name: TextInput,
+    remotes_url: TextInput,
+    /// Where the focus goes once the dialog is drawn: a field of its form, or
+    /// back where it was before it opened when the list shows.
+    remotes_focus_pending: Option<RemotesTarget>,
+    /// Where the focus was when the remotes dialog opened, to put it back.
+    remotes_return: Option<FocusHandle>,
+    /// The cancel flag of the connection test the remotes dialog runs; the
+    /// process is killed when the dialog closes or the test is asked again.
+    remotes_test_cancel: Option<Arc<AtomicBool>>,
+    /// Whether the activity list is expanded over the content; the strip at
+    /// the bottom shows a running job either way.
+    activity_open: bool,
+    /// The activity whose detail the list shows under its row, while it is
+    /// the one.
+    activity_expanded: Option<ActivityId>,
     /// The results list of the search pane, kept on screen while the
     /// selection moves with the keyboard.
     search_scroll: gpui::UniformListScrollHandle,
@@ -175,6 +211,17 @@ impl Workspace {
             ref_message_focus: cx.focus_handle(),
             ref_menu: None,
             ref_return: None,
+            remotes: None,
+            remotes_root: None,
+            remotes_name_focus: cx.focus_handle(),
+            remotes_url_focus: cx.focus_handle(),
+            remotes_name: TextInput::default(),
+            remotes_url: TextInput::default(),
+            remotes_focus_pending: None,
+            remotes_return: None,
+            remotes_test_cancel: None,
+            activity_open: false,
+            activity_expanded: None,
             search_scroll: gpui::UniformListScrollHandle::new(),
             search_menu_open: false,
             search_recent_bounds: Rc::new(Cell::new(None)),
@@ -381,7 +428,7 @@ impl Workspace {
         self.file_scroll.clone()
     }
 
-    fn with_app<R>(
+    pub(crate) fn with_app<R>(
         &mut self,
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut AppState, &mut Context<AppState>) -> R,
@@ -520,6 +567,22 @@ impl Workspace {
                     format!("Layout: {layout}"),
                     false,
                     cx.listener(|view, _, _, cx| view.cycle_layout(cx)),
+                )
+            }))
+            .children(self.app.read(cx).session(self.window).map(|_| {
+                theme::button(
+                    "fetch",
+                    "Fetch",
+                    false,
+                    cx.listener(|view, _, _, cx| view.fetch(false, cx)),
+                )
+            }))
+            .children(self.app.read(cx).session(self.window).map(|_| {
+                theme::button(
+                    "remotes",
+                    "Remotes",
+                    false,
+                    cx.listener(|view, _, window, cx| view.open_remotes(window, cx)),
                 )
             }))
             .child(theme::button(
@@ -875,6 +938,464 @@ impl Workspace {
         self.with_app(cx, |app, cx| app.open_manager(cx));
     }
 
+    /// Opens the clone dialog of the repository manager, which comes forward
+    /// for it: a clone is no repository window's own job, and the result lands
+    /// in the list and in this window.
+    pub(crate) fn open_clone(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.open_clone(Some(window), cx));
+    }
+
+    /// Fetches the remote of the current branch, or every remote — pruning
+    /// the tracking refs that are gone — with `all`; the job shows in the
+    /// activity list, never in a dialog.
+    pub(crate) fn fetch(&mut self, all: bool, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.fetch_window(window, all, cx));
+    }
+
+    /// Asks the Git process of activity `id` to stop.
+    pub(crate) fn cancel_activity(&mut self, id: ActivityId, cx: &mut Context<Self>) {
+        self.with_app(cx, |app, cx| app.cancel_activity(id, cx));
+    }
+
+    /// Runs the fetch of activity `id` again, in a tab of its repository.
+    pub(crate) fn retry_activity(&mut self, id: ActivityId, cx: &mut Context<Self>) {
+        self.with_app(cx, |app, cx| app.retry_activity(id, cx));
+    }
+
+    pub(crate) fn clear_finished_activities(&mut self, cx: &mut Context<Self>) {
+        self.with_app(cx, |app, cx| app.clear_finished_activities(cx));
+    }
+
+    /// Sets the automatic fetch interval; `None` switches it off.
+    pub(crate) fn set_auto_fetch(&mut self, minutes: Option<u32>, cx: &mut Context<Self>) {
+        self.with_app(cx, |app, cx| app.set_auto_fetch(minutes, cx));
+    }
+
+    /// Shows or hides the activity list over the content.
+    pub(crate) fn toggle_activity(&mut self, cx: &mut Context<Self>) {
+        self.activity_open = !self.activity_open;
+        cx.notify();
+    }
+
+    pub(crate) fn activity_open(&self) -> bool {
+        self.activity_open
+    }
+
+    /// The activity whose detail the list shows under its row; a click on the
+    /// row shows it, a click on the one shown hides it.
+    pub(crate) fn activity_expanded(&self) -> Option<ActivityId> {
+        self.activity_expanded
+    }
+
+    pub(crate) fn toggle_activity_detail(&mut self, id: ActivityId, cx: &mut Context<Self>) {
+        self.activity_expanded = (self.activity_expanded != Some(id)).then_some(id);
+        cx.notify();
+    }
+
+    pub(crate) fn app(&self) -> &Entity<AppState> {
+        &self.app
+    }
+
+    // Remotes dialog -----------------------------------------------------------
+
+    /// The remotes dialog of the active tab, while it is open; see
+    /// [`crate::remotes_dialog`].
+    pub(crate) fn remotes(&self) -> Option<&RemotesDraft> {
+        self.remotes.as_ref()
+    }
+
+    /// Opens the remotes dialog of the active tab. The remotes are read on a
+    /// background thread and the dialog opens once Git answered: on the list,
+    /// straight onto the Add form for a repository without a remote, with
+    /// Git's words for one it could not read. Where the focus was is
+    /// remembered for when the dialog closes.
+    pub(crate) fn open_remotes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remotes.is_some() || self.remotes_root.is_some() {
+            return;
+        }
+        let Some(root) = self.repository_root(cx) else {
+            return;
+        };
+        self.remotes_root = Some(root.clone());
+        self.remotes_return = Some(
+            window
+                .focused(cx)
+                .unwrap_or_else(|| self.list_focus.clone()),
+        );
+        let task = cx.background_spawn(git_io::remotes(root));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            _ = this.update(cx, |view, cx| view.remotes_loaded(result, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The root of the active tab's repository, as Git is asked for it.
+    fn repository_root(&self, cx: &App) -> Option<std::path::PathBuf> {
+        self.session(cx)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+    }
+
+    /// The remotes as Git gave them: the dialog opens on the list, or on the
+    /// Add form for a repository without one; a read that failed opens it with
+    /// Git's words and nothing in the list.
+    fn remotes_loaded(&mut self, result: Result<Vec<Remote>, RemoteError>, cx: &mut Context<Self>) {
+        let failed = result.is_err();
+        let mut draft = match result {
+            Ok(remotes) => RemotesDraft::new(remotes.into_iter().map(row_of).collect()),
+            Err(error) => {
+                let mut draft = RemotesDraft::new(Vec::new());
+                draft.error = Some(error.to_string());
+                draft
+            }
+        };
+        let form = !failed && draft.begin_add_or_nothing();
+        self.remotes = Some(draft);
+        self.sync_remotes_inputs();
+        self.remotes_focus_pending = form.then_some(RemotesTarget::Field(RemotesField::Name));
+        cx.notify();
+    }
+
+    /// Re-fills the two fields of the dialog from the draft where they differ:
+    /// after its step moved, the URL was switched or a write landed. While the
+    /// user types they already agree, so the caret stays where it is.
+    fn sync_remotes_inputs(&mut self) {
+        let Some(draft) = &self.remotes else {
+            return;
+        };
+        self.remotes_name.set_text(&draft.name);
+        self.remotes_url.set_text(&draft.url);
+    }
+
+    /// The focus handle of one field of the remotes dialog.
+    pub(crate) fn remotes_focus(&self, field: RemotesField) -> FocusHandle {
+        match field {
+            RemotesField::Name => self.remotes_name_focus.clone(),
+            RemotesField::Url => self.remotes_url_focus.clone(),
+        }
+    }
+
+    /// A key of one of the dialog's fields: the edit reaches the draft as
+    /// typed, Enter submits the form, Escape closes the dialog, and a copy or
+    /// cut goes to the clipboard.
+    pub(crate) fn remotes_field_key(
+        &mut self,
+        which: RemotesField,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.field_key(keystroke, cx) else {
+            return;
+        };
+        let input = match which {
+            RemotesField::Name => &mut self.remotes_name,
+            RemotesField::Url => &mut self.remotes_url,
+        };
+        let outcome = input.key(key);
+        match outcome {
+            Outcome::Ignored => return,
+            Outcome::Changed => {
+                let text = input.text().to_owned();
+                if let Some(draft) = self.remotes.as_mut() {
+                    match which {
+                        RemotesField::Name => draft.edit_name(text),
+                        RemotesField::Url => draft.edit_url(text),
+                    }
+                }
+            }
+            Outcome::Submitted { .. } => self.submit_remotes(cx),
+            Outcome::Escape => self.close_remotes(window, cx),
+            Outcome::Copied(text) => {
+                if let Some(text) = text {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    /// Test connection: `ls-remote` on a background thread against the URL as
+    /// typed, from the repository; the verdict lands in the draft, in place.
+    pub(crate) fn test_remotes_url(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.remotes.as_mut() else {
+            return;
+        };
+        if !draft.begin_test() {
+            return;
+        }
+        let url = draft.url.trim().to_owned();
+        let Some(root) = self.remotes_root.clone() else {
+            return;
+        };
+        self.stop_remotes_test();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.remotes_test_cancel = Some(cancel.clone());
+        let task = cx.background_spawn(git_io::test_url(root, url, cancel));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            _ = this.update(cx, |view, cx| {
+                view.remotes_test_cancel = None;
+                let verdict = result.map_or_else(
+                    |error| Err(test_failure(&error)),
+                    |report| Ok(test_summary(&report)),
+                );
+                if let Some(draft) = view.remotes.as_mut() {
+                    draft.finish_test(verdict);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Switches the URL field between HTTPS and SSH, where both forms exist.
+    pub(crate) fn toggle_remotes_url(&mut self, cx: &mut Context<Self>) {
+        let toggled = self
+            .remotes
+            .as_mut()
+            .is_some_and(|draft| draft.toggle_url(git_io::toggle_url));
+        if toggled {
+            self.sync_remotes_inputs();
+        }
+        cx.notify();
+    }
+
+    /// Add, Edit or Rename: the form is validated first, so a refusal costs no
+    /// write; the write goes to Git on a background thread and the list is
+    /// read again once it landed. The dialog stays open — on the list after a
+    /// write that landed, on the form with Git's words after one that did not.
+    pub(crate) fn submit_remotes(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.remotes.as_ref() else {
+            return;
+        };
+        let names: Vec<String> = draft.rows().iter().map(|row| row.name.clone()).collect();
+        let checked = draft.validate(
+            |name| git_io::check_remote_name(name).map_err(|error| error.to_string()),
+            |url| git_io::check_url(url).map_err(|error| error.to_string()),
+            |name| names.iter().any(|existing| existing == name),
+        );
+        if let Err(error) = checked {
+            if let Some(draft) = self.remotes.as_mut() {
+                draft.error = Some(error);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(request) = draft.request() else {
+            return;
+        };
+        if !self
+            .remotes
+            .as_mut()
+            .is_some_and(|draft| draft.begin_write())
+        {
+            return;
+        }
+        self.stop_remotes_test();
+        let Some(root) = self.remotes_root.clone() else {
+            return;
+        };
+        let select = select_after(&request);
+        let task = cx.background_spawn(async move {
+            let written = match &request {
+                RemoteRequest::Add { name, url } => {
+                    git_io::add_remote(root.clone(), name.clone(), url.clone())
+                        .await
+                        .map(|_| ())
+                }
+                RemoteRequest::SetUrl { name, url } => {
+                    git_io::set_remote_url(root.clone(), name.clone(), url.clone(), false).await
+                }
+                RemoteRequest::Rename { old, new } => {
+                    git_io::rename_remote(root.clone(), old.clone(), new.clone()).await
+                }
+            };
+            write_and_reread(root, written).await
+        });
+        cx.spawn(async move |this, cx| {
+            let (written, rows) = task.await;
+            _ = this.update(cx, |view, cx| {
+                view.remotes_written(written, rows, select, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Remove: the selected remote goes from this repository's configuration —
+    /// its tracking refs with it, nothing on the host — and the list is read
+    /// again once it landed.
+    pub(crate) fn remove_remote(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.remotes.as_mut().and_then(RemotesDraft::begin_remove) else {
+            return;
+        };
+        let Some(root) = self.remotes_root.clone() else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            let removed = git_io::remove_remote(root.clone(), name).await;
+            write_and_reread(root, removed).await
+        });
+        cx.spawn(async move |this, cx| {
+            let (written, rows) = task.await;
+            _ = this.update(cx, |view, cx| view.remotes_written(written, rows, None, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Lands a write: the draft hears how it went, and the list as Git gives
+    /// it now replaces the stale one — `select` named first while it is there,
+    /// so a renamed remote stays the selected one.
+    fn remotes_written(
+        &mut self,
+        written: Result<(), String>,
+        rows: Option<Vec<Remote>>,
+        select: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let on_list = {
+            let Some(draft) = self.remotes.as_mut() else {
+                return;
+            };
+            let _ = draft.finish_write(written);
+            if let Some(remotes) = rows {
+                draft.accept_remotes(remotes.into_iter().map(row_of).collect());
+                if let Some(name) = select
+                    && let Some(at) = draft.rows().iter().position(|row| row.name == name)
+                {
+                    draft.select(at);
+                }
+            }
+            draft.step == RemoteStep::List
+        };
+        self.sync_remotes_inputs();
+        if on_list {
+            self.remotes_focus_pending = Some(RemotesTarget::Back);
+        }
+        cx.notify();
+    }
+
+    /// Add from the list: the empty form, the name field focused.
+    pub(crate) fn add_remote(&mut self, cx: &mut Context<Self>) {
+        self.remotes_form(
+            |draft| {
+                draft.begin_add();
+                true
+            },
+            RemotesField::Name,
+            cx,
+        );
+    }
+
+    /// Edit from the list, or a double click on a row: the selected remote's
+    /// URL as the form, the URL field focused.
+    pub(crate) fn edit_remote(&mut self, cx: &mut Context<Self>) {
+        self.remotes_form(RemotesDraft::begin_edit, RemotesField::Url, cx);
+    }
+
+    /// Rename from the list: the selected remote's name as the form, the name
+    /// field focused.
+    pub(crate) fn rename_remote(&mut self, cx: &mut Context<Self>) {
+        self.remotes_form(RemotesDraft::begin_rename, RemotesField::Name, cx);
+    }
+
+    /// A click on a row of the list selects it; a double click opens it for
+    /// editing.
+    pub(crate) fn select_remote(&mut self, index: usize, edit: bool, cx: &mut Context<Self>) {
+        let opened = self
+            .remotes
+            .as_mut()
+            .map(|draft| {
+                draft.select(index);
+                edit && draft.begin_edit()
+            })
+            .unwrap_or(false);
+        if opened {
+            self.stop_remotes_test();
+            self.sync_remotes_inputs();
+            self.remotes_focus_pending = Some(RemotesTarget::Field(RemotesField::Url));
+        }
+        cx.notify();
+    }
+
+    /// Opens one of the dialog's forms through `begin`, which says whether it
+    /// did; the fields follow the draft and `field` takes the focus once the
+    /// form is drawn.
+    fn remotes_form(
+        &mut self,
+        begin: impl FnOnce(&mut RemotesDraft) -> bool,
+        field: RemotesField,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = self.remotes.as_mut().is_some_and(begin);
+        if !opened {
+            return;
+        }
+        self.stop_remotes_test();
+        self.sync_remotes_inputs();
+        self.remotes_focus_pending = Some(RemotesTarget::Field(field));
+        cx.notify();
+    }
+
+    /// Cancel on a form: back to the list, the form forgotten; a connection
+    /// test still running is killed, since its answer is no longer wanted.
+    pub(crate) fn remotes_back_to_list(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.remotes.as_mut() {
+            draft.back();
+        }
+        self.stop_remotes_test();
+        self.sync_remotes_inputs();
+        self.remotes_focus_pending = Some(RemotesTarget::Back);
+        cx.notify();
+    }
+
+    /// Closes the dialog — a connection test still running is killed — and
+    /// puts the focus back where it was when it opened.
+    pub(crate) fn close_remotes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remotes.take().is_none() {
+            return;
+        }
+        self.remotes_root = None;
+        self.remotes_focus_pending = None;
+        self.stop_remotes_test();
+        self.remotes_refocus(window, cx, true);
+        cx.notify();
+    }
+
+    /// Kills the connection test of the dialog, if one runs.
+    fn stop_remotes_test(&mut self) {
+        if let Some(flag) = self.remotes_test_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The focus back where it was before the dialog opened, or in the commit
+    /// list; the place is kept for the dialog's close unless `closing`.
+    fn remotes_refocus(&mut self, window: &mut Window, cx: &mut Context<Self>, closing: bool) {
+        let back = if closing {
+            self.remotes_return.take()
+        } else {
+            self.remotes_return.clone()
+        }
+        .unwrap_or_else(|| self.list_focus.clone());
+        back.focus(window, cx);
+    }
+
+    /// A key of one of the dialog's fields, for the renderer.
+    pub(crate) fn remotes_input(&self, which: RemotesField) -> &TextInput {
+        match which {
+            RemotesField::Name => &self.remotes_name,
+            RemotesField::Url => &self.remotes_url,
+        }
+    }
+
     /// Folders dropped on the window: the first is opened as if it was picked,
     /// the rest are ignored. A patch file dropped on it — by its extension — is
     /// offered for import into the active tab instead.
@@ -1157,6 +1678,18 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // The remotes dialog and the activity list are this view's own; a
+        // test the dialog runs is killed with it, a job the list shows is not.
+        if self.remotes.is_some() {
+            self.close_remotes(window, cx);
+            return;
+        }
+        if self.activity_open {
+            self.activity_open = false;
+            self.activity_expanded = None;
+            cx.notify();
+            return;
+        }
         let window_id = self.window;
         self.with_app(cx, |app, cx| app.escape(window_id, cx));
     }
@@ -1310,6 +1843,11 @@ impl Workspace {
             "PastePatch" => self.paste_patch(cx),
             "NewBranch" => self.open_new_branch_dialog(window, cx),
             "NewTag" => self.open_new_tag_dialog(window, cx),
+            "Fetch" => self.fetch(false, cx),
+            "FetchAll" => self.fetch(true, cx),
+            "Clone" => self.open_clone(cx),
+            "ShowRemotes" => self.open_remotes(window, cx),
+            "ShowActivity" => self.toggle_activity(cx),
             "Quit" => cx.quit(),
             _ => {}
         }
@@ -3154,6 +3692,16 @@ impl Render for Workspace {
         if std::mem::take(&mut self.list_focus_pending) {
             self.list_focus.focus(window, cx);
         }
+        // The remotes dialog is about the repository of the active tab; a tab
+        // switch or a closed tab ends it, with the focus back where it was.
+        if self.remotes.is_some() && self.remotes_root != self.repository_root(cx) {
+            self.close_remotes(window, cx);
+        }
+        match self.remotes_focus_pending.take() {
+            Some(RemotesTarget::Field(field)) => self.remotes_focus(field).focus(window, cx),
+            Some(RemotesTarget::Back) => self.remotes_refocus(window, cx, false),
+            None => {}
+        }
         // A ref dialog that closed while the focus sat in one of its fields
         // leaves the focus nowhere drawn; it goes back to where it was before
         // the dialog opened.
@@ -3250,6 +3798,15 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &CopyAuthor, _, cx| view.copy_author(cx)))
             .on_action(cx.listener(|view, _: &OpenReviewWindow, _, cx| view.open_review(cx)))
             .on_action(cx.listener(|view, _: &OpenManager, _, cx| view.open_manager(cx)))
+            // ⌘/Ctrl+⇧U fetches the remote of the current branch, with ⌥ too
+            // every remote; ⌘/Ctrl+⇧N clones, ⌘/Ctrl+⇧J shows the activity.
+            .on_action(cx.listener(|view, _: &Fetch, _, cx| view.fetch(false, cx)))
+            .on_action(cx.listener(|view, _: &FetchAll, _, cx| view.fetch(true, cx)))
+            .on_action(cx.listener(|view, _: &Clone, _, cx| view.open_clone(cx)))
+            .on_action(
+                cx.listener(|view, _: &ShowRemotes, window, cx| view.open_remotes(window, cx)),
+            )
+            .on_action(cx.listener(|view, _: &ShowActivity, _, cx| view.toggle_activity(cx)))
             .on_action(cx.listener(|view, _: &CycleLayout, _, cx| view.cycle_layout(cx)))
             .on_action(cx.listener(|view, _: &Find, window, cx| view.open_find(window, cx)))
             .on_action(cx.listener(|view, _: &FindNext, _, cx| view.find_jump(true, cx)))
@@ -3295,20 +3852,61 @@ impl Render for Workspace {
                     .child(sidebar)
                     .child(content),
             )
+            .children(activity_panel::render_activity_bar(self, cx))
             // The palette goes last so it paints over everything, dimmed
             // backdrop included; a question waiting for its answer goes over
             // even the palette, and a patch waiting to be applied over that.
+            .children(activity_panel::render_activity_list(self, cx))
             .children(palette_open.then(|| render_palette(self, window, cx)))
             .children(confirm_dialog::render_confirm(self, cx))
             .children(patch_dialog::render_patch_dialog(self, cx))
             .children(ref_dialog::render_ref_dialog(self, window, cx))
             .children(ref_menu::render_ref_menu(self, window, cx))
+            .children(remotes_dialog::render_remotes_dialog(self, window, cx))
     }
 }
 
 impl Focusable for Workspace {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// Where the next frame puts the focus for the remotes dialog: a field of its
+/// form, or back where it was before the dialog opened — its list has no
+/// field of its own.
+enum RemotesTarget {
+    Field(RemotesField),
+    Back,
+}
+
+/// The dialog's row of a remote as Git lists it.
+fn row_of(remote: Remote) -> RemoteRow {
+    RemoteRow {
+        name: remote.name,
+        fetch_url: remote.fetch_url,
+        push_url: remote.push_url,
+    }
+}
+
+/// The remote a write leaves selected: the renamed one, under its new name.
+fn select_after(request: &RemoteRequest) -> Option<String> {
+    match request {
+        RemoteRequest::Rename { new, .. } => Some(new.clone()),
+        _ => None,
+    }
+}
+
+/// A write's answer in words, and the list read again once it landed — so the
+/// dialog shows what the configuration says, not what the form asked for. A
+/// write that failed leaves the list alone.
+async fn write_and_reread(
+    root: std::path::PathBuf,
+    written: Result<(), RemoteError>,
+) -> (Result<(), String>, Option<Vec<Remote>>) {
+    match written {
+        Err(error) => (Err(error.to_string()), None),
+        Ok(()) => (Ok(()), git_io::remotes(root).await.ok()),
     }
 }
 

@@ -51,7 +51,12 @@ actions!(
         RemoveSearchHit,
         ExportPatch,
         ApplyPatch,
-        PastePatch
+        PastePatch,
+        Fetch,
+        FetchAll,
+        Clone,
+        ShowRemotes,
+        ShowActivity
     ]
 );
 
@@ -107,6 +112,12 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("ExportPatch", "cmd-shift-e", "ctrl-shift-e"),
     ("ApplyPatch", "cmd-alt-p", "ctrl-alt-p"),
     ("PastePatch", "cmd-v", "ctrl-v"),
+    // Fork fetches with ⌘⇧F; here that is the commit search, so fetch takes
+    // ⌘⇧U (update) and every remote ⌘⌥⇧U, where Fork's quick fetch sits.
+    ("Fetch", "cmd-shift-u", "ctrl-shift-u"),
+    ("FetchAll", "cmd-alt-shift-u", "ctrl-alt-shift-u"),
+    ("Clone", "cmd-shift-n", "ctrl-shift-n"),
+    ("ShowActivity", "cmd-shift-j", "ctrl-shift-j"),
 ];
 
 /// The keys `action` of [`BINDINGS`] is bound to on this platform; `""` for a
@@ -174,6 +185,10 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(keys("ExportPatch"), ExportPatch, None),
         KeyBinding::new(keys("ApplyPatch"), ApplyPatch, None),
         KeyBinding::new(keys("PastePatch"), PastePatch, None),
+        KeyBinding::new(keys("Fetch"), Fetch, None),
+        KeyBinding::new(keys("FetchAll"), FetchAll, None),
+        KeyBinding::new(keys("Clone"), Clone, None),
+        KeyBinding::new(keys("ShowActivity"), ShowActivity, None),
         // Space stages or unstages the selected files where the file column of
         // the Local Changes pane has the focus — the only element that carries
         // the `FileColumn` context. Everywhere else the key stays free for the
@@ -283,8 +298,9 @@ mod tests {
 
     #[test]
     fn every_palette_action_has_a_shortcut_or_is_reached_without_one() {
-        // The two panes the sidebar already lists.
-        let global_less = ["AllCommits", "LocalChanges"];
+        // The two panes the sidebar already lists, and the remotes the
+        // toolbar's button opens: Fork gives none of them a key.
+        let global_less = ["AllCommits", "LocalChanges", "ShowRemotes"];
         for (action, ..) in crate::palette::ACTIONS {
             let listed = global_less.contains(action);
             assert!(
@@ -303,6 +319,11 @@ mod tests {
             assert_eq!(shortcut("OpenReviewWindow").as_deref(), Some("⌘⇧O"));
             assert_eq!(shortcut("OpenManager").as_deref(), Some("⌘⇧M"));
             assert_eq!(shortcut("FoldAll").as_deref(), Some("⌘⇧←"));
+            // Fetch is not Fork's ⌘⇧F here: the search has it.
+            assert_eq!(shortcut("Fetch").as_deref(), Some("⌘⇧U"));
+            assert_eq!(shortcut("FetchAll").as_deref(), Some("⌘⌥⇧U"));
+            assert_eq!(shortcut("Clone").as_deref(), Some("⌘⇧N"));
+            assert_eq!(shortcut("ShowActivity").as_deref(), Some("⌘⇧J"));
         } else {
             assert_eq!(shortcut("ShowSearch").as_deref(), Some("Ctrl+Shift+F"));
             assert_eq!(shortcut("GoBack").as_deref(), Some("Alt+Left"));
@@ -311,6 +332,9 @@ mod tests {
                 Some("Ctrl+Shift+O")
             );
             assert_eq!(shortcut("OpenManager").as_deref(), Some("Ctrl+Shift+M"));
+            assert_eq!(shortcut("Fetch").as_deref(), Some("Ctrl+Shift+U"));
+            assert_eq!(shortcut("FetchAll").as_deref(), Some("Ctrl+Alt+Shift+U"));
+            assert_eq!(shortcut("ShowActivity").as_deref(), Some("Ctrl+Shift+J"));
         }
         assert_eq!(shortcut("Nope"), None);
         assert_eq!(shortcut("AllCommits"), None);

@@ -325,7 +325,7 @@ impl OpenWindows {
         }
     }
 
-    #[cfg(test)]
+    /// Every window, in the order they were opened.
     pub fn ids(&self) -> impl Iterator<Item = WindowId> + '_ {
         self.windows.iter().map(TabbedWindow::id)
     }

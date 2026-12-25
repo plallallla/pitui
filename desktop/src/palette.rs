@@ -38,6 +38,23 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("CloseTab", "Close Tab", "Close the active tab"),
     ("ReopenTab", "Reopen Closed Tab", "The tab closed last"),
     ("Refresh", "Refresh", "Read the repository again"),
+    ("Fetch", "Fetch", "Fetch the remote of the current branch"),
+    (
+        "FetchAll",
+        "Fetch All Remotes",
+        "Every remote, and prune stale tracking refs",
+    ),
+    (
+        "Clone",
+        "Clone Repository…",
+        "Clone a URL into a new directory",
+    ),
+    (
+        "ShowRemotes",
+        "Remotes…",
+        "Add, edit, rename or remove remotes",
+    ),
+    ("ShowActivity", "Activity", "Show or hide the activity list"),
     ("AllCommits", "All Commits", "Show the history"),
     ("LocalChanges", "Local Changes", "Show the working tree"),
     ("ShowSearch", "Search Commits", "Search the history"),

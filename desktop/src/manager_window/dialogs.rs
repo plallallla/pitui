@@ -14,6 +14,7 @@ use gpui::{
 
 use crate::config::Group;
 use crate::manager::{INIT_TEMPLATES, ImportDraft, ImportVerdict, InitDraft, Manager, Pending};
+use crate::remote_dialogs::{CloneDraft, ClonePhase};
 use crate::state::{display_path, repository_name};
 use crate::text_input::TextInput;
 use crate::theme;
@@ -48,6 +49,10 @@ pub(super) struct Fields {
     pub(super) init_branch_focus: gpui::FocusHandle,
     pub(super) group_name: TextInput,
     pub(super) group_name_focus: gpui::FocusHandle,
+    pub(super) clone_url: TextInput,
+    pub(super) clone_url_focus: gpui::FocusHandle,
+    pub(super) clone_name: TextInput,
+    pub(super) clone_name_focus: gpui::FocusHandle,
 }
 
 impl Fields {
@@ -59,6 +64,10 @@ impl Fields {
             init_branch_focus: cx.focus_handle(),
             group_name: TextInput::default(),
             group_name_focus: cx.focus_handle(),
+            clone_url: TextInput::default(),
+            clone_url_focus: cx.focus_handle(),
+            clone_name: TextInput::default(),
+            clone_name_focus: cx.focus_handle(),
         }
     }
 
@@ -68,6 +77,8 @@ impl Fields {
             InitField::Name => &mut self.init_name,
             InitField::Branch => &mut self.init_branch,
             InitField::Group => &mut self.group_name,
+            InitField::CloneUrl => &mut self.clone_url,
+            InitField::CloneName => &mut self.clone_name,
         }
     }
 }
@@ -94,6 +105,7 @@ pub(super) fn render(
                 new_group_card(view, parent, name, window, cx)
             }
             Some(Pending::Import(draft)) => import_card(draft, cx),
+            Some(Pending::Clone(draft)) => clone_card(view, manager, draft, window, cx),
             None => return None,
         },
     };
@@ -708,6 +720,138 @@ fn init_card(
                 true,
                 request.is_ok() && !in_flight,
                 cx.listener(|view, _, _, cx| view.create_init(cx)),
+            ),
+        ]))
+}
+
+/// Clone: the address, the folder to clone into and the name of the directory
+/// it creates, with the target previewed before anything is fetched. A
+/// connection test is optional and never gates the clone; its verdict, like
+/// every refusal, stays under the fields so the form stays as typed. While the
+/// clone runs the card is its progress and its one button asks to stop.
+fn clone_card(
+    view: &ManagerWindow,
+    manager: &Manager,
+    draft: &CloneDraft,
+    window: &Window,
+    cx: &Context<ManagerWindow>,
+) -> Stateful<Div> {
+    let Some(fields) = &view.fields else {
+        return card("Clone Repository");
+    };
+    let request = manager.clone_request();
+    let running = draft.phase != ClonePhase::Idle;
+    let folder = match &draft.parent {
+        Some(parent) => display_path(parent),
+        None => "No folder chosen".to_owned(),
+    };
+    let derived = draft.derived_name(crate::git_io::clone_name);
+    let name_placeholder = derived.clone().unwrap_or_else(|| "repository".to_owned());
+    let verdict = match (&draft.test, draft.testing) {
+        (_, true) => Some(text("Testing the connection…")),
+        (Some(Ok(summary)), false) => Some(text(summary.to_string())),
+        (Some(Err(message)), false) => Some(danger_text(message)),
+        (None, false) => None,
+    };
+    let progress = match draft.phase {
+        ClonePhase::Cloning => Some(text(
+            draft
+                .progress
+                .clone()
+                .unwrap_or_else(|| "Starting…".to_owned()),
+        )),
+        ClonePhase::Cancelled => Some(text("Stopping; waiting for Git…")),
+        _ => None,
+    };
+    card("Clone Repository")
+        .child(labeled(
+            "URL",
+            super::sidebar::field(
+                "manager-clone-url",
+                &fields.clone_url,
+                "https://github.com/user/repository.git or git@github.com:user/repository.git",
+                &fields.clone_url_focus,
+                window,
+                cx,
+                |view, keystroke, window, cx| view.clone_url_key(keystroke, window, cx),
+            ),
+        ))
+        .child(labeled(
+            "FOLDER",
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(if draft.parent.is_some() {
+                            theme::text()
+                        } else {
+                            theme::text_faint()
+                        })
+                        .child(folder),
+                )
+                .child(theme::button(
+                    "manager-clone-choose",
+                    "Choose…",
+                    false,
+                    cx.listener(|view, _, _, cx| view.choose_clone_parent(cx)),
+                )),
+        ))
+        .child(labeled(
+            "NAME",
+            super::sidebar::field(
+                "manager-clone-name",
+                &fields.clone_name,
+                &name_placeholder,
+                &fields.clone_name_focus,
+                window,
+                cx,
+                |view, keystroke, window, cx| view.clone_name_key(keystroke, window, cx),
+            ),
+        ))
+        .children(
+            manager
+                .clone_target()
+                .map(|target| theme::hint(format!("Clones into {}", display_path(&target)))),
+        )
+        .children(verdict)
+        .children(progress)
+        .children(draft.error.as_deref().map(danger_text))
+        .children(match (&request, running) {
+            (Err(error), false) if draft.error.is_none() => Some(danger_text(error)),
+            _ => None,
+        })
+        .child(buttons(vec![
+            action_button(
+                "manager-clone-cancel",
+                if running { "Stop" } else { "Cancel" },
+                false,
+                draft.phase != ClonePhase::Cancelled,
+                cx.listener(|view, _, window, cx| view.escape(window, cx)),
+            ),
+            action_button(
+                "manager-clone-test",
+                "Test",
+                false,
+                draft.can_test(),
+                cx.listener(|view, _, _, cx| view.test_clone(cx)),
+            ),
+            action_button(
+                "manager-clone-create",
+                match draft.phase {
+                    ClonePhase::Cloning => "Cloning…",
+                    ClonePhase::Cancelled => "Cancelling…",
+                    _ => "Clone",
+                },
+                true,
+                request.is_ok() && !running && !draft.testing,
+                cx.listener(|view, _, _, cx| view.create_clone(cx)),
             ),
         ]))
 }

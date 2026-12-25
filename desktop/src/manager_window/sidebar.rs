@@ -359,6 +359,12 @@ fn footer(cx: &Context<ManagerWindow>) -> Div {
             cx.listener(|view, _, window, cx| view.start_init(window, cx)),
         ))
         .child(theme::button(
+            "manager-clone",
+            "Clone…",
+            false,
+            cx.listener(|view, _, window, cx| view.start_clone(None, window, cx)),
+        ))
+        .child(theme::button(
             "manager-scan",
             "Scan…",
             false,

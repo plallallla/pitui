@@ -7,6 +7,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -26,6 +27,7 @@ use pitui_git::desktop::{
     select::SelectionSide,
 };
 
+use crate::activity::{ActivityId, ActivityLog};
 use crate::diff_state::{DiffOptions, DiffTarget, PatchRequest};
 use crate::diff_view::DiffScrolls;
 use crate::drafts::{self, Drafts};
@@ -38,6 +40,7 @@ use crate::manager_window::ManagerWindow;
 use crate::patches::{self, Destination, ExportRequest};
 use crate::ref_actions::{RefField, RefJob, RefOutcome};
 use crate::search_state::{SEARCH_LIMIT, SearchEdit, SearchField, SearchRequest};
+use crate::settings::Settings;
 use crate::state::{
     self, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome,
     PageRequest, Pane, RefEdit, RefRequest, RefSubmit, Session, display_path,
@@ -47,7 +50,7 @@ use crate::text_input::{Key, Outcome as EditOutcome};
 use crate::watcher::{POLL, WorktreeWatcher};
 
 pub struct AppState {
-    windows: OpenWindows,
+    pub(crate) windows: OpenWindows,
     /// One scroll handle per tab, so a tab keeps its scroll offset while it is
     /// hidden behind another tab.
     scroll: HashMap<TabId, UniformListScrollHandle>,
@@ -72,6 +75,29 @@ pub struct AppState {
     /// what the palette's "Reopen Closed Tab" is offered on. Only a count is
     /// kept here; the closed tabs themselves belong to the window strips.
     closed_tabs: usize,
+    /// Every fetch and clone the app runs or ran, newest first: the jobs the
+    /// activity list shows. The app owns them, so closing a tab or a window
+    /// never cancels one; only the list's own button does. See
+    /// [`crate::activity`] and [`crate::activity_jobs`].
+    pub(crate) activity: ActivityLog,
+    /// The cancel flag of every live activity, handed to its Git process.
+    pub(crate) cancels: HashMap<ActivityId, Arc<AtomicBool>>,
+    /// The jobs waiting for a free slot of [`crate::activity_jobs::MAX_CONCURRENT`],
+    /// by activity.
+    pub(crate) queued: HashMap<ActivityId, crate::activity_jobs::QueuedJob>,
+    /// The user's settings: the automatic fetch interval and the clone
+    /// directory.
+    pub(crate) settings: Settings,
+    /// When each repository was last fetched automatically, by common dir, so
+    /// the interval counts from that fetch and not from the clock's origin.
+    pub(crate) auto_fetched: HashMap<PathBuf, Instant>,
+    /// A clone asked for while the manager window was closed: opened for it,
+    /// the window starts the clone dialog once it is on screen.
+    pub(crate) clone_when_manager_opens: bool,
+    /// The main window that asked for the clone dialog while the manager was
+    /// closed, where the clone opens once it landed; `None` when the manager
+    /// itself asked.
+    pub(crate) clone_open_in: Option<WindowId>,
 }
 
 /// The title of the repository manager window.
@@ -110,7 +136,50 @@ impl AppState {
             manager,
             manager_window: None,
             closed_tabs: 0,
+            activity: ActivityLog::default(),
+            cancels: HashMap::new(),
+            queued: HashMap::new(),
+            settings: Settings::load(),
+            auto_fetched: HashMap::new(),
+            clone_when_manager_opens: false,
+            clone_open_in: None,
         }
+    }
+
+    /// The activity list, for the windows to draw.
+    pub(crate) fn activity(&self) -> &ActivityLog {
+        &self.activity
+    }
+
+    /// The user's settings.
+    pub(crate) fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Every tab whose repository is the one at `repo_key`, the active tab of
+    /// a window first: what a fetch that landed reloads.
+    pub(crate) fn repo_tabs(&self, repo_key: &Path) -> Vec<TabId> {
+        let mut tabs = Vec::new();
+        for window in self.windows.ids() {
+            if let Some(active) = self.active_tab(window)
+                && self
+                    .windows
+                    .tab(active)
+                    .is_some_and(|tab| tab.worktree.repo.as_path() == repo_key)
+            {
+                tabs.push(active);
+            }
+        }
+        for window in self.windows.ids() {
+            if let Some(tabs_of_window) = self.windows.window(window).map(|window| window.tabs()) {
+                for tab in tabs_of_window {
+                    if tab.worktree.repo.as_path() == repo_key && !tabs.contains(&tab.id) {
+                        tabs.push(tab.id);
+                    }
+                }
+            }
+        }
+        tabs
     }
 
     /// The repository book, for the manager window to read and the main
@@ -153,6 +222,18 @@ impl AppState {
                 let view = cx.new(|cx| ManagerWindow::new(app.clone(), cx));
                 let handle = view.read(cx).focus_handle();
                 window.focus(&handle, cx);
+                // A clone asked for while the window was closed starts here.
+                let asked = {
+                    let app = app.read(cx);
+                    (app.clone_when_manager_opens, app.clone_open_in)
+                };
+                if asked.0 {
+                    app.update(cx, |app, _| {
+                        app.clone_when_manager_opens = false;
+                        app.clone_open_in = None;
+                    });
+                    view.update(cx, |view, cx| view.start_clone(asked.1, window, cx));
+                }
                 let closing_app = app.clone();
                 window.on_window_should_close(cx, move |_, cx| {
                     closing_app.update(cx, |app, cx| app.manager_closed(cx));
@@ -171,6 +252,48 @@ impl AppState {
             Err(error) => eprintln!("pitui: could not open the repository manager: {error:#}"),
         })
         .detach();
+    }
+
+    /// Opens the repository manager on its clone dialog — `open_in` is the
+    /// main window that asked, where the clone opens once it landed, and
+    /// `None` when the manager itself asks — or, with the manager open, brings
+    /// it forward and starts the dialog there. A clone in flight is left
+    /// alone: its dialog is already the one open.
+    pub(crate) fn open_clone(&mut self, open_in: Option<WindowId>, cx: &mut Context<Self>) {
+        let open = self
+            .manager_window
+            .filter(|id| cx.windows().iter().any(|handle| handle.window_id() == *id));
+        let Some(open) = open else {
+            self.clone_open_in = open_in;
+            self.clone_when_manager_opens = true;
+            self.open_manager(cx);
+            return;
+        };
+        Self::raise(open, cx);
+        for handle in cx.windows() {
+            if handle.window_id() == open {
+                _ = handle.update(cx, |root, window, cx| {
+                    if let Ok(view) = root.downcast::<ManagerWindow>() {
+                        view.update(cx, |view, cx| view.start_clone(open_in, window, cx));
+                    }
+                });
+            }
+        }
+    }
+
+    /// Remembers `directory` as where the next clone is offered: the folder
+    /// the user picked for this one. `None` goes back to the home directory.
+    pub(crate) fn set_clone_directory(
+        &mut self,
+        directory: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.clone_directory == directory {
+            return;
+        }
+        self.settings.clone_directory = directory;
+        let _ = self.settings.save();
+        cx.notify();
     }
 
     /// The manager window closed; the next request for it opens a new one.
@@ -447,7 +570,7 @@ impl AppState {
     }
 
     /// Raises the native window so the user sees the tab that was activated.
-    fn bring_to_front(&self, window: WindowId, cx: &mut Context<Self>) {
+    pub(crate) fn bring_to_front(&self, window: WindowId, cx: &mut Context<Self>) {
         let Some(native) = self.native.get(&window) else {
             return;
         };
@@ -609,7 +732,7 @@ impl AppState {
         }
     }
 
-    fn load(&mut self, tab: TabId, cx: &mut Context<Self>) {
+    pub(crate) fn load(&mut self, tab: TabId, cx: &mut Context<Self>) {
         let Some(session) = self.session_mut(tab) else {
             return;
         };

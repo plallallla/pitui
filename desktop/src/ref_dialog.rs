@@ -628,7 +628,7 @@ fn answers(
 
 /// A filled button, or a muted one that does nothing while `enabled` is
 /// `false` — the answer Git has not agreed to is not given.
-fn action_button(
+pub(crate) fn action_button(
     id: &'static str,
     label: String,
     enabled: bool,

@@ -16,7 +16,13 @@ mod detail;
 mod dialogs;
 mod sidebar;
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, ExternalPaths, FocusHandle,
@@ -25,11 +31,15 @@ use gpui::{
 };
 use pitui_git::desktop::ScanLimits;
 
+use crate::activity::{ActivityId, ActivityState, sanitize};
+use crate::activity_jobs::PROGRESS_POLL;
 use crate::app_state::{AppState, OpenHow};
 use crate::git_io;
 use crate::keys::{CloseTab, CycleFocus, CycleFocusBack, Escape, SelectNext, SelectPrev};
 use crate::manager::{Manager, Notice, Pending, Row, now};
+use crate::remote_dialogs::{test_failure, test_summary};
 use crate::state;
+use crate::tabs::WindowId;
 use crate::text_input::{self, Key, Outcome, TextInput};
 use crate::theme;
 
@@ -56,6 +66,13 @@ pub(crate) struct ManagerWindow {
     fields: Option<Fields>,
     alias_focus: FocusHandle,
     rename_focus: FocusHandle,
+    /// The main window that asked for the clone dialog, where the clone opens
+    /// once it landed; `None` when the manager itself asked.
+    clone_open_in: Option<WindowId>,
+    /// The clone activity whose progress the dialog shows, while it runs.
+    clone_watched: Option<ActivityId>,
+    /// The cancel flag of the connection test the clone dialog runs, if any.
+    clone_test_cancel: Option<Arc<AtomicBool>>,
     /// Why the last folder picker failed, for a banner of this window.
     failure: Option<String>,
 }
@@ -78,6 +95,9 @@ impl ManagerWindow {
             fields: None,
             alias_focus: cx.focus_handle(),
             rename_focus: cx.focus_handle(),
+            clone_open_in: None,
+            clone_watched: None,
+            clone_test_cancel: None,
             failure: None,
         }
     }
@@ -193,6 +213,15 @@ impl ManagerWindow {
                 }
                 Some(Pending::NewGroup { .. }) => {
                     fields.group_name_focus.focus(window, cx);
+                    return;
+                }
+                Some(Pending::Clone(_)) => {
+                    let to = if fields.clone_url_focus.is_focused(window) {
+                        fields.clone_name_focus.clone()
+                    } else {
+                        fields.clone_url_focus.clone()
+                    };
+                    to.focus(window, cx);
                     return;
                 }
                 _ => {}
@@ -373,6 +402,174 @@ impl ManagerWindow {
         .detach();
     }
 
+    /// Clone…: the dialog, over the directory the settings offer for clones.
+    /// `open_in` is the main window that asked, where the clone opens once it
+    /// landed; the manager itself passes `None`.
+    pub(crate) fn start_clone(
+        &mut self,
+        open_in: Option<WindowId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = self.app.read(cx).settings().clone_target();
+        self.clone_open_in = open_in;
+        self.manager
+            .update(cx, |manager, _| manager.start_clone(Some(parent)));
+        let fields = Fields::new(cx);
+        fields.clone_url_focus.focus(window, cx);
+        self.fields = Some(fields);
+        cx.notify();
+    }
+
+    /// The folder to clone into, from the picker; the next clone offers the
+    /// same folder.
+    fn choose_clone_parent(&mut self, cx: &mut Context<Self>) {
+        self.pick_folders(
+            false,
+            "Choose a folder to clone into",
+            cx,
+            |view, mut paths, cx| {
+                let parent = paths.pop();
+                view.app
+                    .update(cx, |app, cx| app.set_clone_directory(parent.clone(), cx));
+                view.manager
+                    .update(cx, |manager, _| manager.set_clone_parent(parent));
+            },
+        );
+    }
+
+    /// Test: `ls-remote` on a background thread against the URL as typed, from
+    /// the folder the clone would go into; the verdict lands in
+    /// [`Manager::finish_clone_test`], in place, and the process is killed at
+    /// the timeout or when the dialog is closed.
+    fn test_clone(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self
+            .manager
+            .update(cx, |manager, _| manager.clone_test_request())
+        else {
+            return;
+        };
+        let cwd = self
+            .manager
+            .read(cx)
+            .clone_draft()
+            .and_then(|draft| draft.parent.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clone_test_cancel = Some(cancel.clone());
+        let task = cx.background_spawn(git_io::test_url(cwd, url, cancel));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            _ = this.update(cx, |view, cx| {
+                view.clone_test_cancel = None;
+                let verdict = result.map_or_else(
+                    |error| Err(test_failure(&error)),
+                    |report| Ok(test_summary(&report)),
+                );
+                view.manager
+                    .update(cx, |manager, _| manager.finish_clone_test(verdict));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Clone: the job is the app's — see [`AppState::clone_repo`] — so it
+    /// outlives this window; the app brings its answer back to the model,
+    /// which closes the dialog or keeps it open with Git's words. The draft
+    /// shows the job's progress while it runs.
+    fn create_clone(&mut self, cx: &mut Context<Self>) {
+        let (url, target, cwd) = {
+            let manager = self.manager.read(cx);
+            if manager.clone_activity().is_some() {
+                return;
+            }
+            let Ok((url, target)) = manager.clone_request() else {
+                return;
+            };
+            let cwd = manager
+                .clone_draft()
+                .and_then(|draft| draft.parent.clone())
+                .unwrap_or_else(|| PathBuf::from("."));
+            (url, target, cwd)
+        };
+        // A test still running is no reason to wait: its verdict is dropped.
+        self.stop_clone_test();
+        let open_in = self.clone_open_in;
+        let id = self
+            .app
+            .update(cx, |app, cx| app.clone_repo(cwd, url, target, open_in, cx));
+        self.manager
+            .update(cx, |manager, _| manager.set_clone_activity(Some(id)));
+        cx.notify();
+    }
+
+    /// Kills the connection test of the clone dialog, if one runs; its answer
+    /// is no longer wanted.
+    fn stop_clone_test(&mut self) {
+        if let Some(flag) = self.clone_test_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Follows the clone activity the dialog waits for, so its progress line
+    /// reaches the draft; one loop per activity, and none once it ended.
+    fn watch_clone(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.manager.read(cx).clone_activity() else {
+            self.clone_watched = None;
+            return;
+        };
+        if self.clone_watched == Some(id) {
+            return;
+        }
+        self.clone_watched = Some(id);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_POLL).await;
+                if !this
+                    .update(cx, |view, cx| view.clone_tick(cx))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One look at the clone activity: its last progress line into the draft,
+    /// `false` once it ended — the app has told the model by then.
+    fn clone_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.manager.read(cx).clone_activity() else {
+            return false;
+        };
+        let Some(activity) = self.app.read(cx).activity().get(id) else {
+            return false;
+        };
+        if activity.state.is_terminal() {
+            return false;
+        }
+        let line = if activity.state == ActivityState::Queued {
+            Some("Queued; waiting for a free slot…".to_owned())
+        } else {
+            activity.progress.as_ref().map(|progress| {
+                let mut line = progress.phase.clone();
+                if let Some(percent) = progress.percent {
+                    line.push_str(&format!(" {percent}%"));
+                }
+                if let Some(detail) = &progress.detail {
+                    line.push(' ');
+                    line.push_str(detail);
+                }
+                sanitize(&line)
+            })
+        };
+        self.manager
+            .update(cx, |manager, _| manager.clone_progress(line));
+        true
+    }
+
     /// Scan: walks the chosen root on a background thread; the outcome lands
     /// in the import dialog that [`Manager::start_scan`] opened.
     fn start_scan(&mut self, cx: &mut Context<Self>) {
@@ -419,6 +616,12 @@ impl ManagerWindow {
             return;
         }
         if pending {
+            // A clone in flight is stopped, not closed: the dialog stays until
+            // the app says how it ended, and a second Escape changes nothing.
+            if self.stop_clone(cx) {
+                return;
+            }
+            self.stop_clone_test();
             self.manager
                 .update(cx, |manager, _| manager.cancel_pending());
             self.fields = None;
@@ -431,6 +634,27 @@ impl ManagerWindow {
             self.manager.update(cx, |manager, _| manager.set_filter(""));
             cx.notify();
         }
+    }
+
+    /// Asks the clone of the open dialog to stop, when one runs: the activity
+    /// gets the cancel, and the draft says so until the answer lands. `false`
+    /// when no clone was running — or one was already asked to stop — so the
+    /// dialog may close instead.
+    fn stop_clone(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.manager.read(cx).clone_activity() else {
+            return false;
+        };
+        // A stop already asked for is not asked for again; the dialog stays.
+        if !self
+            .manager
+            .update(cx, |manager, _| manager.request_clone_cancel())
+        {
+            return true;
+        }
+        self.stop_clone_test();
+        self.app.update(cx, |app, cx| app.cancel_activity(id, cx));
+        cx.notify();
+        true
     }
 
     /// Enter: the primary action of whatever is open, or the selected
@@ -453,6 +677,7 @@ impl ManagerWindow {
             Some(Pending::NewGroup { .. }) => self.confirm_group(cx),
             Some(Pending::Init(_)) => self.create_init(cx),
             Some(Pending::Import(_)) => self.import(cx),
+            Some(Pending::Clone(_)) => self.create_clone(cx),
             None => self.open_selected(OpenHow::FocusedWindow, cx),
         }
     }
@@ -686,7 +911,7 @@ impl ManagerWindow {
     fn sync_fields(&mut self, cx: &mut Context<Self>) {
         let wanted = matches!(
             self.manager.read(cx).pending(),
-            Some(Pending::Init(_)) | Some(Pending::NewGroup { .. })
+            Some(Pending::Init(_)) | Some(Pending::NewGroup { .. }) | Some(Pending::Clone(_))
         );
         if !wanted {
             self.fields = None;
@@ -814,6 +1039,41 @@ impl ManagerWindow {
         self.field_outcome(outcome, window, cx, Self::confirm_group);
     }
 
+    /// A key typed while the URL field of the clone dialog has the focus.
+    fn clone_url_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((text, outcome)) = self.edit_init_field(InitField::CloneUrl, keystroke, cx) else {
+            return;
+        };
+        if let Some(text) = &text {
+            self.manager
+                .update(cx, |manager, _| manager.set_clone_url(text));
+        }
+        self.field_outcome(outcome, window, cx, Self::create_clone);
+    }
+
+    /// A key typed while the name field of the clone dialog has the focus.
+    fn clone_name_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((text, outcome)) = self.edit_init_field(InitField::CloneName, keystroke, cx)
+        else {
+            return;
+        };
+        if let Some(text) = &text {
+            self.manager
+                .update(cx, |manager, _| manager.set_clone_name(text));
+        }
+        self.field_outcome(outcome, window, cx, Self::create_clone);
+    }
+
     /// Applies `keystroke` to one field of the model's dialogs; the text comes
     /// back when the field changed, so the model gets it.
     fn edit_init_field(
@@ -855,6 +1115,8 @@ enum InitField {
     Name,
     Branch,
     Group,
+    CloneUrl,
+    CloneName,
 }
 
 /// Applies `keystroke` to `input`; `None` for a key the field does not claim,
@@ -903,6 +1165,7 @@ impl Render for ManagerWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.pump(cx);
         self.sync_fields(cx);
+        self.watch_clone(cx);
         let banners = banners(self, cx);
         let manager = self.manager.read(cx);
         let modal = dialogs::render(self, manager, window, cx);

@@ -492,3 +492,113 @@ pub async fn blob(
 pub async fn search(root: PathBuf, query: SearchQuery) -> Result<SearchOutcome, SearchError> {
     pitui_git::desktop::search::search(&root, &query)
 }
+
+use std::sync::Arc;
+/// The network jobs, which talk to a remote and so can hang: a cancel flag
+/// kills the process, a `Sender` carries the progress lines while Git runs,
+/// and the remote operations are the configuration of this repository.
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
+
+use pitui_git::desktop::remote_ops::{
+    self as remote_ops, CloneError, CloneReport, FetchError, FetchEvent, FetchReport, Remote,
+    RemoteError, TestError, TestReport,
+};
+
+/// How long a connection test may take before its process is killed.
+pub const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The remotes of the repository at `root`; see
+/// [`pitui_git::desktop::remote_ops::remotes`].
+pub async fn remotes(root: PathBuf) -> Result<Vec<Remote>, RemoteError> {
+    remote_ops::remotes(&root)
+}
+
+/// The validation of a remote name the dialog runs as the user types.
+pub fn check_remote_name(name: &str) -> Result<(), RemoteError> {
+    remote_ops::check_remote_name(name)
+}
+
+/// The validation of a URL the dialogs run as the user types.
+pub fn check_url(url: &str) -> Result<(), RemoteError> {
+    remote_ops::check_url(url)
+}
+
+/// The name a clone of `url` gets unless the user types one.
+pub fn clone_name(url: &str) -> Option<String> {
+    remote_ops::default_clone_name(url)
+}
+
+/// The HTTPS form of an SSH URL and back, where both exist.
+pub fn toggle_url(url: &str) -> Option<String> {
+    remote_ops::toggle_url(url)
+}
+
+pub async fn add_remote(root: PathBuf, name: String, url: String) -> Result<Remote, RemoteError> {
+    remote_ops::add_remote(&root, &name, &url)
+}
+
+pub async fn remove_remote(root: PathBuf, name: String) -> Result<(), RemoteError> {
+    remote_ops::remove_remote(&root, &name)
+}
+
+pub async fn rename_remote(root: PathBuf, old: String, new: String) -> Result<(), RemoteError> {
+    remote_ops::rename_remote(&root, &old, &new)
+}
+
+pub async fn set_remote_url(
+    root: PathBuf,
+    name: String,
+    url: String,
+    push: bool,
+) -> Result<(), RemoteError> {
+    remote_ops::set_remote_url(&root, &name, &url, push)
+}
+
+/// Asks `url` for its refs with `ls-remote`, from `cwd`; the process is killed
+/// at [`TEST_TIMEOUT`] or when `cancel` is set.
+pub async fn test_url(
+    cwd: PathBuf,
+    url: String,
+    cancel: Arc<AtomicBool>,
+) -> Result<TestReport, TestError> {
+    remote_ops::test_url(&cwd, &url, TEST_TIMEOUT, &cancel)
+}
+
+/// Fetches `remote`, or every remote when `None`, pruning stale tracking refs
+/// when asked; every progress line goes to `events` while Git runs, and the
+/// process is killed when `cancel` is set.
+pub async fn fetch(
+    root: PathBuf,
+    remote: Option<String>,
+    prune: bool,
+    cancel: Arc<AtomicBool>,
+    events: Sender<FetchEvent>,
+) -> Result<FetchReport, FetchError> {
+    remote_ops::fetch(
+        &root,
+        remote.as_deref(),
+        prune,
+        &cancel,
+        None,
+        &mut |event| {
+            // A receiver that went away only means nobody shows the progress
+            // any more; the fetch itself runs to the end or to its cancel.
+            let _ = events.send(event);
+        },
+    )
+}
+
+/// Clones `url` into `target`, from `cwd`; the progress goes to `events`, and
+/// the process is killed when `cancel` is set.
+pub async fn clone(
+    cwd: PathBuf,
+    url: String,
+    target: PathBuf,
+    cancel: Arc<AtomicBool>,
+    events: Sender<FetchEvent>,
+) -> Result<CloneReport, CloneError> {
+    remote_ops::clone(&cwd, &url, &target, &cancel, None, &mut |event| {
+        let _ = events.send(event);
+    })
+}

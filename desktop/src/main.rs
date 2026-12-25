@@ -5,6 +5,9 @@
 //! Every Git call runs off the UI thread; the ones that write go through the
 //! session's serial queue, one at a time.
 
+mod activity;
+mod activity_jobs;
+mod activity_panel;
 mod app_state;
 mod changes;
 mod commit_editor;
@@ -37,10 +40,13 @@ mod ref_actions;
 mod ref_dialog;
 mod ref_menu;
 mod ref_tree;
+mod remote_dialogs;
+mod remotes_dialog;
 mod review;
 mod search_page;
 mod search_state;
 mod selection;
+mod settings;
 mod sidebar;
 mod state;
 mod syntax;
@@ -76,6 +82,7 @@ fn main() {
         // window's repository is recorded in it like every later one.
         let manager = cx.new(|_| Manager::new(config::open()));
         let app = cx.new(|_| AppState::new(manager));
+        app.update(cx, |_, cx| AppState::start_auto_fetch(cx));
         open_window(&app, Some(initial_target()), cx);
     });
 }
