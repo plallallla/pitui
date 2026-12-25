@@ -31,6 +31,7 @@ mod image_view;
 mod keys;
 mod manager;
 mod manager_window;
+mod operation_bar;
 mod palette;
 mod patch_dialog;
 mod patch_menu;

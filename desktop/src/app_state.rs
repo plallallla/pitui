@@ -20,7 +20,7 @@ use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
 use pitui_git::desktop::patch_io::{Exported, ImportMode, PatchError};
 use pitui_git::desktop::{
-    CommitContext, CommitError, CommitReport, DiffEnd, HistoryPage,
+    Action, CommitContext, CommitError, CommitReport, DiffEnd, HistoryPage,
     discard::RestoreTarget,
     discovery::Repository,
     ref_ops::{Changes, Start, SwitchTarget, Which},
@@ -42,8 +42,8 @@ use crate::ref_actions::{RefField, RefJob, RefOutcome};
 use crate::search_state::{SEARCH_LIMIT, SearchEdit, SearchField, SearchRequest};
 use crate::settings::Settings;
 use crate::state::{
-    self, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome,
-    PageRequest, Pane, RefEdit, RefRequest, RefSubmit, Session, display_path,
+    self, ActionRequest, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind,
+    Outcome, PageRequest, Pane, RefEdit, RefRequest, RefSubmit, Session, display_path,
 };
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
 use crate::text_input::{Key, Outcome as EditOutcome};
@@ -757,10 +757,20 @@ impl AppState {
         loaded: git_io::Loaded,
         cx: &mut Context<Self>,
     ) {
-        let git_io::Loaded { snapshot, context } = loaded;
+        let git_io::Loaded {
+            snapshot,
+            context,
+            progress,
+            conflicts,
+        } = loaded;
         match self.windows.apply_snapshot(tab, generation, snapshot) {
             Outcome::Stale => {}
             Outcome::Applied { replaced } => {
+                // Before anything reads the blocker: a commit queued while the
+                // writes ran must not start under an operation in progress.
+                if let Some(session) = self.session_mut(tab) {
+                    session.apply_progress(progress, conflicts);
+                }
                 self.apply_commit_context(tab, context);
                 self.run_queued_commit(tab, cx);
                 let selected = self
@@ -1840,9 +1850,9 @@ impl AppState {
     /// Escape answers a waiting question with no first — nothing runs and the
     /// chosen lines stay — then closes the patch waiting for import, then the
     /// Patch menu, then the Ignore menu, then the file filter, then the find
-    /// field, then clears the comparison, then a held preview, then the chosen
-    /// lines, then the notice, so one key steps back through whatever is on
-    /// top.
+    /// field, then the conflict assistant, then clears the comparison, then a
+    /// held preview, then the chosen lines, then the notice, so one key steps
+    /// back through whatever is on top.
     pub(crate) fn escape(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
             return;
@@ -1859,6 +1869,7 @@ impl AppState {
             || session.set_ignore_open(false)
             || session.set_file_filter_open(false)
             || session.set_find_open(false)
+            || session.close_assistant()
             || session.clear_compare()
             || session.set_previewing(false)
             || session.clear_selection()
@@ -2970,8 +2981,9 @@ impl AppState {
     }
 
     /// Does what the request asks: a worktree opens in a new tab of the
-    /// window, a switch runs at once, and Git still busy with another ref
-    /// change says so.
+    /// window, a switch runs at once, Git still busy with another ref change
+    /// says so, and so does the operation or the unmerged paths that stand in
+    /// the way of the switch.
     fn after_ref_request(
         &mut self,
         window: WindowId,
@@ -2986,9 +2998,75 @@ impl AppState {
                 "Git is still busy with the last branch or tag change.",
                 cx,
             ),
+            RefRequest::Refused(reason) => self.notify(window, &reason, cx),
             RefRequest::Worktree(path) => self.open_path(window, path, true, cx),
             RefRequest::Queued => self.run_ref_job_in(tab, cx),
         }
+    }
+
+    /// Continues, skips, aborts or ends the operation Git has in progress on
+    /// the active tab: a skip and an abort open their question, the others
+    /// run as a write, and a refusal says why.
+    pub(crate) fn request_ongoing_action(
+        &mut self,
+        window: WindowId,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(request) = self
+            .session_mut(tab)
+            .map(|session| session.request_ongoing(action))
+        else {
+            return;
+        };
+        match request {
+            ActionRequest::None | ActionRequest::Confirm => cx.notify(),
+            ActionRequest::Refused(reason) => self.notify(window, &reason, cx),
+            ActionRequest::Queued => {
+                self.pump_writes(tab, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Shows the conflict assistant over the local changes of the active tab.
+    pub(crate) fn open_conflict_assistant(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_session_action(window, Session::open_assistant, cx);
+    }
+
+    /// Hides the conflict assistant of the active tab; the operation in
+    /// progress goes on.
+    pub(crate) fn close_conflict_assistant(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_session_action(window, Session::close_assistant, cx);
+    }
+
+    /// Selects the conflict at `row` of the assistant's list.
+    pub(crate) fn select_conflict(
+        &mut self,
+        window: WindowId,
+        row: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.select_conflict(row), cx);
+    }
+
+    /// Moves the assistant's selection of the active tab by `delta` rows.
+    pub(crate) fn move_conflict_selection(
+        &mut self,
+        window: WindowId,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.move_conflict_selection(delta), cx);
+    }
+
+    /// Stages the selected conflict's path as the working tree holds it, which
+    /// tells Git the path is settled.
+    pub(crate) fn mark_conflict_resolved(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::mark_conflict_resolved, cx);
     }
 
     /// Runs the ref job the session queued, alone: never beside a write or a

@@ -1,7 +1,8 @@
 //! What a destructive operation asks before it runs.
 //!
-//! A discard and a restore are the two operations whose result cannot be found
-//! again in the index, so the client shows what is about to happen and waits.
+//! A discard, a restore, and the skip or abort of an operation in progress
+//! throw away work that no reference holds, so the client shows what is about
+//! to happen and waits.
 //! Everything a dialog needs is decided here, as plain data: the title, the
 //! lines it lists, the word on its confirming button, and whether the button
 //! should look dangerous. Nothing here runs Git, and cancelling is the default
@@ -35,6 +36,15 @@ pub enum ConfirmKind {
         oid: CommitHash,
         subject: String,
         target: RestoreTarget,
+    },
+    /// The stopped step of a rebase, cherry-pick, revert or patch application
+    /// is left out; `target` names it and `consequence` says what that costs.
+    Skip { target: String, consequence: String },
+    /// The whole operation in progress is undone; `operation` is its noun and
+    /// `consequence` says what that costs.
+    Abort {
+        operation: String,
+        consequence: String,
     },
 }
 
@@ -111,6 +121,10 @@ impl Confirmation {
                 plural(paths.len()),
                 oid.short()
             ),
+            ConfirmKind::Skip { target, .. } => format!("Skip {target}?"),
+            ConfirmKind::Abort { operation, .. } => {
+                format!("Abort the {operation}?")
+            }
         }
     }
 
@@ -145,6 +159,12 @@ impl Confirmation {
                 lines.extend(self.notes());
                 lines
             }
+            ConfirmKind::Skip { consequence, .. } | ConfirmKind::Abort { consequence, .. } => {
+                vec![
+                    Line::Note(consequence.clone()),
+                    Line::Note(NOTHING_SAVED.to_string()),
+                ]
+            }
         }
     }
 
@@ -178,6 +198,8 @@ impl Confirmation {
             ConfirmKind::DiscardFiles { tracked, .. } if tracked.is_empty() => "Remove",
             ConfirmKind::DiscardFiles { .. } => "Discard",
             ConfirmKind::RestoreFiles { .. } => "Restore",
+            ConfirmKind::Skip { .. } => "Skip",
+            ConfirmKind::Abort { .. } => "Abort",
         }
     }
 
@@ -210,7 +232,10 @@ impl Confirmation {
     pub fn is_discard(&self) -> bool {
         matches!(
             self.kind,
-            ConfirmKind::DiscardLines { .. } | ConfirmKind::DiscardFiles { .. }
+            ConfirmKind::DiscardLines { .. }
+                | ConfirmKind::DiscardFiles { .. }
+                | ConfirmKind::Skip { .. }
+                | ConfirmKind::Abort { .. }
         )
     }
 }
@@ -363,6 +388,46 @@ mod tests {
         assert_eq!(confirm.title(), "Restore 3 paths from 1a2b3c4d?");
         assert_eq!(confirm.confirm_label(), "Restore");
         assert!(!confirm.is_discard());
+    }
+
+    #[test]
+    fn a_skip_and_an_abort_are_titled_by_what_they_cost() {
+        let skip = Confirmation::new(
+            ConfirmKind::Skip {
+                target: "e96b2fd feat2".to_string(),
+                consequence: "Its changes are left out of the replayed history of feature. 2 more steps follow.".to_string(),
+            },
+            None,
+        );
+        assert_eq!(skip.title(), "Skip e96b2fd feat2?");
+        assert_eq!(skip.confirm_label(), "Skip");
+        assert!(skip.is_discard());
+        assert_eq!(skip.restore_target(), None);
+        assert_eq!(
+            skip.lines(),
+            vec![
+                Line::Note(
+                    "Its changes are left out of the replayed history of feature. 2 more steps follow."
+                        .to_string()
+                ),
+                Line::Note(NOTHING_SAVED.to_string()),
+            ]
+        );
+        let abort = Confirmation::new(
+            ConfirmKind::Abort {
+                operation: "rebase".to_string(),
+                consequence: "Branch feature goes back to where it started.".to_string(),
+            },
+            Some(backup()),
+        );
+        assert_eq!(abort.title(), "Abort the rebase?");
+        assert_eq!(abort.confirm_label(), "Abort");
+        assert!(abort.is_discard());
+        assert_eq!(
+            abort.lines()[1],
+            Line::Note(NOTHING_SAVED.to_string()),
+            "a backup folder, if one is ever named, is not one for these"
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::fuzzy;
 use crate::quick_launch::{LaunchId, LaunchItem, QuickLaunch, Step};
 use crate::search_state;
 use crate::state::{self, Session};
+use crate::tabs::WindowId;
 use crate::text_input;
 use crate::theme;
 use crate::workspace::Workspace;
@@ -57,6 +58,11 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("ShowActivity", "Activity", "Show or hide the activity list"),
     ("AllCommits", "All Commits", "Show the history"),
     ("LocalChanges", "Local Changes", "Show the working tree"),
+    (
+        "ShowConflicts",
+        "Conflicts…",
+        "The unmerged paths of the operation in progress",
+    ),
     ("ShowSearch", "Search Commits", "Search the history"),
     (
         "ToggleDetails",
@@ -139,10 +145,14 @@ impl Palette {
 /// One item per action of [`ACTIONS`], with the keys it is bound to on this
 /// platform. "Reopen Closed Tab" is offered only while a closed tab waits in
 /// some window: an action that would do nothing is not listed.
-pub(crate) fn action_items(app: &AppState) -> Vec<LaunchItem> {
+pub(crate) fn action_items(app: &AppState, window: WindowId) -> Vec<LaunchItem> {
+    let conflicts = app
+        .session(window)
+        .is_some_and(|session| session.conflict_rows() > 0);
     ACTIONS
         .iter()
         .filter(|(name, ..)| *name != "ReopenTab" || app.can_reopen())
+        .filter(|(name, ..)| *name != "ShowConflicts" || conflicts)
         .map(|(name, label, detail)| LaunchItem {
             id: LaunchId::Action(name),
             label: (*label).to_owned(),

@@ -18,6 +18,7 @@ use gpui::{
 };
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::{
+    Action,
     discard::RestoreTarget,
     ref_ops::{Changes, Start, SwitchTarget, Track, Which},
     remote_ops::{Remote, RemoteError},
@@ -1733,7 +1734,7 @@ impl Workspace {
     /// The root items of the palette: every action, then the repositories.
     fn launch_items(&self, cx: &App) -> Vec<LaunchItem> {
         let app = self.app.read(cx);
-        let mut items = palette::action_items(app);
+        let mut items = palette::action_items(app, self.window);
         items.extend(palette::repository_items(app, cx));
         items
     }
@@ -1824,6 +1825,7 @@ impl Workspace {
             "Refresh" => self.refresh(cx),
             "AllCommits" => self.open_pane(Pane::History, window, cx),
             "LocalChanges" => self.open_pane(Pane::Changes, window, cx),
+            "ShowConflicts" => self.show_conflicts(window, cx),
             "ShowSearch" => self.open_pane(Pane::Search, window, cx),
             "ToggleDetails" => self.toggle_details(cx),
             "Find" => self.open_find(window, cx),
@@ -2905,6 +2907,48 @@ impl Workspace {
     pub(crate) fn unstage_selected(&mut self, cx: &mut Context<Self>) {
         let window = self.window;
         self.with_app(cx, |app, cx| app.unstage_selected(window, cx));
+    }
+
+    /// Continues, skips, aborts or ends the operation Git has in progress.
+    pub(crate) fn request_ongoing(&mut self, action: Action, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.request_ongoing_action(window, action, cx));
+    }
+
+    /// Shows the local changes with the conflict assistant over them.
+    pub(crate) fn show_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_pane(Pane::Changes, window, cx);
+        self.open_conflict_assistant(cx);
+    }
+
+    /// Shows the conflict assistant over the local changes.
+    pub(crate) fn open_conflict_assistant(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.open_conflict_assistant(window, cx));
+    }
+
+    /// Hides the conflict assistant; the operation in progress goes on.
+    pub(crate) fn close_conflict_assistant(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.close_conflict_assistant(window, cx));
+    }
+
+    /// Selects the conflict at `row` of the assistant's list.
+    pub(crate) fn select_conflict(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.select_conflict(window, row, cx));
+    }
+
+    /// Moves the assistant's selection by `delta` rows.
+    pub(crate) fn move_conflict_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.move_conflict_selection(window, delta, cx));
+    }
+
+    /// Stages the selected conflict's path as the working tree holds it.
+    pub(crate) fn mark_conflict_resolved(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.mark_conflict_resolved(window, cx));
     }
 
     /// Stages every change of the working tree.

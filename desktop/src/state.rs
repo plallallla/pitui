@@ -17,9 +17,10 @@ use pitui_core::{
 use pitui_git::GitFailure;
 use pitui_git::desktop::patch_io::{ImportMode, PatchPreview};
 use pitui_git::desktop::{
-    ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead, CommitReport, CommitRequest,
-    Comparison, Details, DiffEnd, HistoryPage, HistoryRow, IgnoreRule, PatchOptions, PatchText,
-    SigningConfig, Snapshot, StatusOptions, UntrackedMode, WriteRequest,
+    Action, ActionError, ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead,
+    CommitReport, CommitRequest, Comparison, Conflict, Details, DiffEnd, HistoryPage, HistoryRow,
+    IgnoreRule, Ongoing, Operation, PatchOptions, PatchText, Progress, SigningConfig, Snapshot,
+    StatusOptions, UntrackedMode, WriteRequest,
     discard::{DiscardRequest, RestoreRequest, RestoreTarget},
     ref_ops::{BranchState, Changes, Start, SwitchTarget, TagDetails, Which},
     search::SearchOutcome,
@@ -92,8 +93,9 @@ pub enum FindEdit {
 
 /// What activating a ref asks the window to do, decided by the session from
 /// the state it loaded: nothing, open the worktree that has the branch, ask
-/// about the local changes, or run the switch that was queued — which nothing
-/// asks for while Git is already busy with a ref.
+/// about the local changes, run the switch that was queued — which nothing
+/// asks for while Git is already busy with a ref — or say why Git would
+/// refuse it, in a sentence for a notice.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RefRequest {
     None,
@@ -101,6 +103,9 @@ pub enum RefRequest {
     AskChanges,
     Queued,
     Busy,
+    /// An operation in progress or unmerged paths stand in the way; the
+    /// sentence says which.
+    Refused(String),
 }
 
 /// What a key in a field of the ref dialog did.
@@ -173,6 +178,10 @@ pub enum WriteJob {
     /// turned into commits. Git checks it before anything is written and
     /// leaves nothing half-done when it does not go through.
     Patch { patch: Vec<u8>, mode: ImportMode },
+    /// Continues, skips, aborts or ends what Git has in progress, as the
+    /// operation strip asked; Git's state files at that moment decide what
+    /// the command does, and nothing runs while a path is still unmerged.
+    Ongoing(Action),
 }
 
 /// The sentence a stale selection leaves in the failure banner. The lines the
@@ -270,12 +279,18 @@ impl Copied {
 }
 
 /// Why a commit cannot run right now, in the order the editor refuses: a
-/// commit already under way, a missing identity, a message without a subject,
-/// paths a merge left conflicted, and an index that holds nothing. The last is
-/// legal while amending, because an amend may change only the message.
+/// commit already under way, an operation Git has in progress or a state Pitui
+/// does not recognise, a missing identity, a message without a subject, paths a
+/// merge left conflicted, and an index that holds nothing. The last is legal
+/// while amending, because an amend may change only the message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitBlocker {
     Committing,
+    /// A merge, rebase, cherry-pick, revert, patch application or bisect is in
+    /// progress, by the word the operation strip uses for it.
+    InProgress(&'static str),
+    /// Git's in-progress state is one Pitui does not recognise.
+    Unrecognised,
     IdentityMissing,
     EmptySubject,
     /// How many paths the merge left conflicted.
@@ -288,6 +303,12 @@ impl CommitBlocker {
     pub fn label(&self) -> String {
         match self {
             Self::Committing => "Committing…".to_string(),
+            Self::InProgress(noun) => {
+                format!("A {noun} is in progress; finish it from the operation strip")
+            }
+            Self::Unrecognised => {
+                "Git is in a state Pitui does not recognise; finish it in a terminal".to_string()
+            }
             Self::IdentityMissing => "user.name or user.email is not set".to_string(),
             Self::EmptySubject => "The subject is empty".to_string(),
             Self::Unmerged(count) => {
@@ -296,6 +317,29 @@ impl CommitBlocker {
             Self::NothingStaged => "Nothing staged".to_string(),
         }
     }
+}
+
+/// The conflict assistant: whether it is on screen over the local changes,
+/// and which of its rows — the unresolved conflicts first, then the resolved
+/// ones — is selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Assistant {
+    open: bool,
+    selected: Option<usize>,
+}
+
+/// What asking to continue, skip, abort or end the operation did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionRequest {
+    /// Nothing is in progress any more.
+    None,
+    /// Git has no such action for the operation, or paths are unmerged; the
+    /// sentence says which, for a notice.
+    Refused(String),
+    /// A skip or an abort waits for the user's answer.
+    Confirm,
+    /// The action is queued behind the writes.
+    Queued,
 }
 
 /// How a commit Git was asked for ended.
@@ -550,6 +594,17 @@ pub struct Session {
     /// notice and the failure banner the writes share.
     ref_pending: Option<RefJob>,
     ref_in_flight: Option<RefJob>,
+    /// What Git has in progress, as the last load read the state files.
+    progress: Progress,
+    /// The unmerged paths of the index as the last load listed them, with
+    /// their kinds and versions.
+    conflicts: Vec<Conflict>,
+    /// The conflicts of the operation on screen that were resolved since it
+    /// was first seen: the assistant lists them as done, and the list starts
+    /// over when the operation changes or ends.
+    resolved: Vec<Conflict>,
+    /// The conflict assistant over the local changes.
+    assistant: Assistant,
 }
 
 impl Session {
@@ -625,6 +680,10 @@ impl Session {
             ref_dialog: None,
             ref_pending: None,
             ref_in_flight: None,
+            progress: Progress::None,
+            conflicts: Vec::new(),
+            resolved: Vec::new(),
+            assistant: Assistant::default(),
         }
     }
 
@@ -704,6 +763,11 @@ impl Session {
         self.ref_dialog = None;
         self.ref_pending = None;
         self.ref_in_flight = None;
+        // What Git had in progress was that worktree's.
+        self.progress = Progress::None;
+        self.conflicts.clear();
+        self.resolved.clear();
+        self.assistant = Assistant::default();
         self.selection = Selection::default();
         self.selection_fingerprint = None;
         self.selection_row = None;
@@ -2497,29 +2561,30 @@ impl Session {
         self.enqueue_unless_empty(WriteRequest::Ignore(rules))
     }
 
-    /// Whether anything is staged, for the Unstage All button.
+    /// Whether anything is staged, for the Unstage All button; nothing is
+    /// while the repository is read-only.
     pub fn has_staged(&self) -> bool {
-        self.has_entries_in(&[ChangeGroup::Staged])
+        !self.read_only() && self.has_entries_in(&[ChangeGroup::Staged])
     }
 
     /// Whether [`Self::stage_all`] has anything to act on.
     pub fn has_unstaged(&self) -> bool {
-        self.has_entries_in(STAGE_GROUPS)
+        !self.read_only() && self.has_entries_in(STAGE_GROUPS)
     }
 
     /// Whether [`Self::stage_selected`] has a file to act on.
     pub fn can_stage_selected(&self) -> bool {
-        !self.write_paths(STAGE_GROUPS).is_empty()
+        !self.read_only() && !self.write_paths(STAGE_GROUPS).is_empty()
     }
 
     /// Whether [`Self::unstage_selected`] has a file to act on.
     pub fn can_unstage_selected(&self) -> bool {
-        !self.write_paths(&[ChangeGroup::Staged]).is_empty()
+        !self.read_only() && !self.write_paths(&[ChangeGroup::Staged]).is_empty()
     }
 
     /// Whether [`Self::untrack_selected`] has a file to act on.
     pub fn can_untrack_selected(&self) -> bool {
-        !self.write_paths(UNTRACK_GROUPS).is_empty()
+        !self.read_only() && !self.write_paths(UNTRACK_GROUPS).is_empty()
     }
 
     /// Whether [`Self::discard_files`] has a file to ask about, and may ask
@@ -2534,20 +2599,24 @@ impl Session {
 
     /// Whether the Ignore menu has a file to offer a rule for.
     pub fn can_ignore_selected(&self) -> bool {
-        !self.ignorable_paths().is_empty()
+        !self.read_only() && !self.ignorable_paths().is_empty()
     }
 
     /// Queues `job` behind the ones waiting; a failure shown from the previous
-    /// run goes with it.
+    /// run goes with it. Nothing is queued while Git's state is not recognised:
+    /// the repository is read-only then.
     pub fn enqueue_write(&mut self, job: WriteJob) {
+        if self.read_only() {
+            return;
+        }
         self.writes.push_back(job);
         self.write_failure = None;
     }
 
     /// Queues a whole-file `request` unless it names nothing, which Git would
-    /// refuse.
+    /// refuse, or the repository is read-only.
     fn enqueue_unless_empty(&mut self, request: WriteRequest) -> bool {
-        if request_count(&request) == 0 {
+        if request_count(&request) == 0 || self.read_only() {
             return false;
         }
         self.enqueue_write(WriteJob::File(request));
@@ -2609,6 +2678,15 @@ impl Session {
             }
             Err(WriteFailure::Git(failure)) => {
                 self.write_failure = Some(sanitize_failure(&failure.stderr));
+                self.writes.clear();
+            }
+            // Git's own words when Git said something, without the command.
+            Err(WriteFailure::Ongoing(ActionError::Git(failure))) => {
+                self.write_failure = Some(sanitize_failure(&failure.stderr));
+                self.writes.clear();
+            }
+            Err(WriteFailure::Ongoing(error)) => {
+                self.write_failure = Some(sanitize_failure(&error.to_string()));
                 self.writes.clear();
             }
         }
@@ -2760,7 +2838,7 @@ impl Session {
     /// Whether a line-level action may start: not while a destructive
     /// operation waits for its answer, nor while Git runs a write.
     fn may_act_on_lines(&self) -> bool {
-        self.confirm.is_none() && self.write_in_flight.is_none()
+        !self.read_only() && self.confirm.is_none() && self.write_in_flight.is_none()
     }
 
     /// Stages the chosen lines of the patch on screen; `false` when the
@@ -3101,8 +3179,11 @@ impl Session {
     /// to that worktree; tracked changes ask whether to carry or to stash
     /// them first; otherwise the switch is queued.
     pub fn request_switch(&mut self, target: SwitchTarget) -> RefRequest {
-        if self.ref_busy() {
+        if self.ref_busy() || self.confirm.is_some() {
             return RefRequest::Busy;
+        }
+        if let Some(reason) = self.switch_refusal() {
+            return RefRequest::Refused(reason);
         }
         if let SwitchTarget::Branch(name) = &target
             && let Some(state) = self.branch_state(name)
@@ -3394,7 +3475,7 @@ impl Session {
     /// Queues a job that needs no answer, such as unsetting an upstream;
     /// `false` while a question waits or Git runs a ref job.
     pub fn queue_ref_job(&mut self, job: RefJob) -> bool {
-        if self.ref_busy() || self.ref_dialog.is_some() {
+        if self.ref_busy() || self.ref_dialog.is_some() || self.confirm.is_some() {
             return false;
         }
         self.ref_pending = Some(job);
@@ -3445,6 +3526,260 @@ impl Session {
             }
         }
         true
+    }
+
+    // Operations in progress: the strip and the conflict assistant -----------
+    // The state files under the git-dir are the authority; the session only
+    // remembers what was resolved, and runs Git's own continue, skip, abort or
+    // bisect reset as a write, behind the others.
+
+    /// What Git has in progress, as of the last load.
+    pub fn progress(&self) -> &Progress {
+        &self.progress
+    }
+
+    /// The operation Git has in progress; `None` when none is, or when the
+    /// state is not recognised.
+    pub fn ongoing(&self) -> Option<&Ongoing> {
+        match &self.progress {
+            Progress::Running(ongoing) => Some(ongoing),
+            _ => None,
+        }
+    }
+
+    /// Whether Git's in-progress state is one Pitui does not recognise. The
+    /// repository is read-only then: nothing is written from here, and the
+    /// strip says so.
+    pub fn read_only(&self) -> bool {
+        matches!(self.progress, Progress::Unrecognized { .. })
+    }
+
+    /// The unmerged paths of the index as the last load listed them, with
+    /// their kinds and versions — of the operation in progress, or of a
+    /// conflicted `git stash pop` when none is.
+    pub fn conflicts(&self) -> &[Conflict] {
+        &self.conflicts
+    }
+
+    /// The conflicts of the operation on screen that were resolved since it
+    /// was first seen.
+    pub fn resolved_conflicts(&self) -> &[Conflict] {
+        &self.resolved
+    }
+
+    /// Follows a load into what Git has in progress. A path that was unmerged
+    /// and is not any more was resolved while the same operation stayed in
+    /// progress, so the assistant lists it as done; the next step of a rebase
+    /// or the next pick is another operation as far as that list goes, and
+    /// the end of one empties it.
+    pub fn apply_progress(&mut self, progress: Progress, conflicts: Vec<Conflict>) {
+        let running = match &progress {
+            Progress::Running(ongoing) => Some(ongoing),
+            _ => None,
+        };
+        let same = match (running, self.ongoing()) {
+            (Some(now), Some(before)) => now.operation == before.operation,
+            _ => false,
+        };
+        if same {
+            let resolved = &mut self.resolved;
+            for conflict in self.conflicts.drain(..) {
+                if !conflicts.iter().any(|new| new.path == conflict.path) {
+                    resolved.push(conflict);
+                }
+            }
+        } else {
+            self.resolved.clear();
+        }
+        // A path unmerged again is no longer resolved.
+        self.resolved
+            .retain(|done| !conflicts.iter().any(|new| new.path == done.path));
+        self.conflicts = conflicts;
+        self.progress = progress;
+        if self.conflicts.is_empty() && self.resolved.is_empty() {
+            self.assistant = Assistant::default();
+        } else if let Some(row) = self.assistant.selected
+            && row >= self.conflicts.len() + self.resolved.len()
+        {
+            self.assistant.selected = None;
+        }
+    }
+
+    /// Why a switch cannot run now: an operation in progress, which Git would
+    /// carry along or refuse, a state Pitui does not recognise, or unmerged
+    /// paths Git refuses to carry. `None` when nothing stands in the way.
+    pub fn switch_refusal(&self) -> Option<String> {
+        match &self.progress {
+            Progress::Unrecognized { detail } => Some(format!(
+                "Git is in a state Pitui does not recognise ({detail}); finish the operation in a terminal before switching branches."
+            )),
+            Progress::Running(ongoing) => Some(format!(
+                "Finish the {} first: {} it from the operation strip.",
+                ongoing.operation.noun(),
+                if ongoing.supports(Action::Abort) {
+                    "continue or abort"
+                } else {
+                    "end"
+                }
+            )),
+            Progress::None if !self.conflicts.is_empty() => {
+                let count = self.conflicts.len();
+                Some(format!(
+                    "{count} unmerged path{}: mark {} resolved before switching branches.",
+                    plural(count),
+                    if count == 1 { "it" } else { "them" }
+                ))
+            }
+            Progress::None => None,
+        }
+    }
+
+    /// Asks to continue, skip, abort or end what Git has in progress. A skip
+    /// and an abort wait for the user's answer, as both throw work away; the
+    /// other two are queued like a write, behind the ones waiting.
+    pub fn request_ongoing(&mut self, action: Action) -> ActionRequest {
+        let Some(ongoing) = self.ongoing().cloned() else {
+            return ActionRequest::None;
+        };
+        if !ongoing.supports(action) {
+            return ActionRequest::Refused(format!(
+                "{}.",
+                ActionError::Unsupported {
+                    action,
+                    operation: ongoing.operation.noun(),
+                }
+                .message()
+            ));
+        }
+        if action == Action::Continue && !ongoing.conflicts.is_empty() {
+            return ActionRequest::Refused(format!(
+                "{}.",
+                ActionError::Unresolved {
+                    count: ongoing.conflicts.len()
+                }
+                .message()
+            ));
+        }
+        if !self.may_act_on_lines() || self.ref_busy() {
+            return ActionRequest::Refused(
+                "Git is still busy with the last change; try again once it settled.".to_string(),
+            );
+        }
+        match action {
+            Action::Skip => {
+                self.open_confirm(
+                    ConfirmKind::Skip {
+                        target: skipped(&ongoing),
+                        consequence: skip_consequence(&ongoing),
+                    },
+                    Some(WriteJob::Ongoing(action)),
+                );
+                ActionRequest::Confirm
+            }
+            Action::Abort => {
+                self.open_confirm(
+                    ConfirmKind::Abort {
+                        operation: ongoing.operation.noun().to_string(),
+                        consequence: abort_consequence(&ongoing),
+                    },
+                    Some(WriteJob::Ongoing(action)),
+                );
+                ActionRequest::Confirm
+            }
+            Action::Continue | Action::End => {
+                self.enqueue_write(WriteJob::Ongoing(action));
+                ActionRequest::Queued
+            }
+        }
+    }
+
+    /// Whether the conflict assistant is on screen.
+    pub fn assistant_open(&self) -> bool {
+        self.assistant.open
+    }
+
+    /// The rows the assistant lists: unresolved conflicts, then resolved ones.
+    pub fn conflict_rows(&self) -> usize {
+        self.conflicts.len() + self.resolved.len()
+    }
+
+    /// Shows the assistant over the local changes; `false` when it is already
+    /// on screen or there is nothing to list.
+    pub fn open_assistant(&mut self) -> bool {
+        if self.assistant.open || self.conflict_rows() == 0 {
+            return false;
+        }
+        self.assistant.open = true;
+        if self
+            .assistant
+            .selected
+            .is_none_or(|row| row >= self.conflict_rows())
+        {
+            self.assistant.selected = Some(0);
+        }
+        true
+    }
+
+    /// Hides the assistant; `false` when it was not on screen. The operation
+    /// goes on regardless: leaving the assistant aborts nothing.
+    pub fn close_assistant(&mut self) -> bool {
+        if !self.assistant.open {
+            return false;
+        }
+        self.assistant = Assistant::default();
+        true
+    }
+
+    /// Selects the conflict at `row` of the assistant's list.
+    pub fn select_conflict(&mut self, row: Option<usize>) -> bool {
+        if row.is_some_and(|row| row >= self.conflict_rows()) || self.assistant.selected == row {
+            return false;
+        }
+        self.assistant.selected = row;
+        true
+    }
+
+    /// Moves the assistant's selection by `delta` rows, stopping at the ends;
+    /// `false` when nothing moved.
+    pub fn move_conflict_selection(&mut self, delta: i32) -> bool {
+        let rows = self.conflict_rows();
+        if rows == 0 {
+            return false;
+        }
+        let current = self.assistant.selected.unwrap_or(0) as i32;
+        let next = (current + delta).clamp(0, rows as i32 - 1) as usize;
+        self.select_conflict(Some(next))
+    }
+
+    /// The conflict the assistant's selection names, and whether it was
+    /// resolved already.
+    pub fn selected_conflict(&self) -> Option<(&Conflict, bool)> {
+        let row = self.assistant.selected?;
+        if row < self.conflicts.len() {
+            Some((&self.conflicts[row], false))
+        } else {
+            self.resolved
+                .get(row - self.conflicts.len())
+                .map(|conflict| (conflict, true))
+        }
+    }
+
+    /// The row of the assistant's list the selection is on.
+    pub fn selected_conflict_row(&self) -> Option<usize> {
+        self.assistant.selected
+    }
+
+    /// Marks the selected conflict resolved: the file is staged as the working
+    /// tree holds it, which for a file deleted there is the deletion — Git's
+    /// own way of saying the path is settled.
+    pub fn mark_conflict_resolved(&mut self) -> bool {
+        if !self.assistant.open || self.write_in_flight.is_some() {
+            return false;
+        }
+        let Some((conflict, false)) = self.selected_conflict() else {
+            return false;
+        };
+        self.enqueue_unless_empty(WriteRequest::Stage(vec![conflict.path.clone()]))
     }
 
     /// Whether the Ignore menu over the local changes column is open.
@@ -3852,6 +4187,12 @@ impl Session {
     pub fn commit_blocker(&self) -> Option<CommitBlocker> {
         if self.commit.committing {
             return Some(CommitBlocker::Committing);
+        }
+        if self.read_only() {
+            return Some(CommitBlocker::Unrecognised);
+        }
+        if let Some(ongoing) = self.ongoing() {
+            return Some(CommitBlocker::InProgress(ongoing.operation.noun()));
         }
         if self.commit_identity_missing().is_some() {
             return Some(CommitBlocker::IdentityMissing);
@@ -4506,6 +4847,119 @@ pub fn split_subject(subject: &str) -> Option<(&str, &str)> {
 /// Up to two initials for an author placeholder: the first letters of the
 /// first and the last word, uppercased; a single word gives its first two
 /// letters.
+/// What a skip leaves out, for the dialog: the commit or patch the step
+/// names, as the strip names it.
+fn skipped(ongoing: &Ongoing) -> String {
+    match &ongoing.operation {
+        Operation::Rebase(rebase) => rebase
+            .stopped
+            .as_ref()
+            .map(|commit| commit.titled())
+            .unwrap_or_else(|| "this step".to_string()),
+        Operation::CherryPick { commit, .. } | Operation::Revert { commit, .. } => commit.titled(),
+        Operation::Apply { subject, .. } => subject
+            .as_deref()
+            .map(|subject| format!("patch “{subject}”"))
+            .unwrap_or_else(|| "this patch".to_string()),
+        Operation::Merge { .. } | Operation::Bisect { .. } => "this step".to_string(),
+    }
+}
+
+/// What a skip costs, for the dialog under its title.
+fn skip_consequence(ongoing: &Ongoing) -> String {
+    let steps = |remaining: usize| {
+        format!(
+            "{remaining} more step{} follow{}.",
+            plural(remaining),
+            if remaining == 1 { "s" } else { "" }
+        )
+    };
+    match &ongoing.operation {
+        Operation::Rebase(rebase) => {
+            let branch = rebase
+                .branch
+                .as_deref()
+                .map(|branch| format!(" of {branch}"))
+                .unwrap_or_default();
+            let tail = match rebase.remaining {
+                0 => "The rebase then finishes.".to_string(),
+                remaining => format!("The rebase goes on: {}", steps(remaining)),
+            };
+            format!("Its changes are left out of the replayed history{branch}. {tail}")
+        }
+        Operation::CherryPick { remaining, .. } => format!(
+            "The changes the pick made are undone. {}",
+            if *remaining == 0 {
+                "The branch stays at the commit before the sequence.".to_string()
+            } else {
+                steps(*remaining)
+            }
+        ),
+        Operation::Revert { remaining, .. } => format!(
+            "The commit stays as it is. {}",
+            if *remaining == 0 {
+                "Nothing of the sequence is applied.".to_string()
+            } else {
+                steps(*remaining)
+            }
+        ),
+        Operation::Apply { step, .. } => match step {
+            Some((_, total)) if *total > 1 => format!(
+                "The patch is left unapplied; {} more patch{} of the series follow{}.",
+                total - 1,
+                plural(total - 1),
+                if *total == 2 { "s" } else { "" }
+            ),
+            _ => "The patch is left unapplied; the mailbox file stays as it is.".to_string(),
+        },
+        Operation::Merge { .. } | Operation::Bisect { .. } => "The step is left out.".to_string(),
+    }
+}
+
+/// What an abort costs, for the dialog under its title.
+fn abort_consequence(ongoing: &Ongoing) -> String {
+    match &ongoing.operation {
+        Operation::Rebase(rebase) => {
+            let back = rebase
+                .original
+                .as_ref()
+                .map(|commit| commit.titled())
+                .unwrap_or_else(|| "where it started".to_string());
+            let who = rebase
+                .branch
+                .as_deref()
+                .map(|branch| format!("Branch {branch}"))
+                .unwrap_or_else(|| "HEAD".to_string());
+            format!(
+                "{who} goes back to {back}. The commits replayed so far are dropped, and every \
+                 resolution made in the working tree is discarded."
+            )
+        }
+        Operation::Merge { incoming } => format!(
+            "The merge of {} is undone: the branch goes back to the commit before it, the index \
+             loses what the merge staged, and every resolution made in the working tree is \
+             discarded.",
+            incoming.label()
+        ),
+        Operation::CherryPick { .. } => {
+            "The changes the pick made are undone; the branch stays at the commit before the \
+             sequence, and the commit picked is untouched."
+                .to_string()
+        }
+        Operation::Revert { .. } => {
+            "The changes the revert made are undone; the branch stays at the commit before the \
+             sequence, and the commit reverted is untouched."
+                .to_string()
+        }
+        Operation::Apply { .. } => {
+            "The patch is left unapplied and the working tree goes back to how it was before \
+             `git am`; the mailbox file stays."
+                .to_string()
+        }
+        Operation::Bisect { .. } => String::new(),
+    }
+}
+
 pub fn initials(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
     let mut letters: Vec<char> = Vec::with_capacity(2);
@@ -4794,7 +5248,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::confirm::Line as ConfirmLine;
     use crate::diff_state::{DiffLayout, DiffTarget};
     use crate::file_tree::{FileRow, FileView};
     use crate::image_state::{ImageStatus, Picture, Side};
@@ -7973,6 +8426,7 @@ mod tests {
             WriteJob::Discard { request, .. } => request.tracked.len() + request.untracked.len(),
             WriteJob::Restore { request, .. } => request.paths.len(),
             WriteJob::Patch { patch, .. } => patch.len(),
+            WriteJob::Ongoing(_) => 1,
         }
     }
 
@@ -9120,7 +9574,7 @@ mod tests {
             assert!(
                 confirm.lines().iter().any(|line| matches!(
                     line,
-                    ConfirmLine::Note(note) if note.contains("/backups")
+                    crate::confirm::Line::Note(note) if note.contains("/backups")
                 )),
                 "the dialog says where the copy goes: {:?}",
                 confirm.lines()
@@ -9227,7 +9681,7 @@ mod tests {
             assert!(
                 confirm.lines().iter().any(|line| matches!(
                     line,
-                    ConfirmLine::Note(note) if note.contains("/backups")
+                    crate::confirm::Line::Note(note) if note.contains("/backups")
                 )),
                 "the dialog says where the copy goes: {:?}",
                 confirm.lines()
@@ -10439,6 +10893,495 @@ mod tests {
                 Start::Commit(CommitHash("b".into())),
                 "b Add the analysis engine".into()
             )
+        );
+    }
+
+    // Operations in progress -----------------------------------------------
+
+    fn conflict(path: &str) -> Conflict {
+        Conflict {
+            path: GitPath::from(path),
+            kind: pitui_git::desktop::ConflictKind::BothModified,
+            binary: false,
+            base: None,
+            ours: None,
+            theirs: None,
+            extra_stages: 0,
+        }
+    }
+
+    fn commit_named(short: &str, subject: &str) -> pitui_git::desktop::Commit {
+        pitui_git::desktop::Commit {
+            oid: CommitHash(short.repeat(8)),
+            short: short.to_string(),
+            subject: subject.to_string(),
+            refs: Vec::new(),
+        }
+    }
+
+    fn rebase_of(step: Option<(usize, usize)>, remaining: usize) -> Operation {
+        Operation::Rebase(Box::new(pitui_git::desktop::Rebase {
+            branch: Some("feature".to_string()),
+            onto: Some(commit_named("ab12c34", "Add lexer")),
+            original: Some(commit_named("7c03d1a", "Add reader")),
+            stopped: Some(commit_named("d90e123", "Add parser")),
+            step,
+            remaining,
+        }))
+    }
+
+    fn merge_of(paths: &[&str]) -> Ongoing {
+        Ongoing {
+            operation: Operation::Merge {
+                incoming: commit_named("d90e123", "Add parser"),
+            },
+            conflicts: paths.iter().map(|path| conflict(path)).collect(),
+            ours: "main".to_string(),
+            theirs: "feature".to_string(),
+        }
+    }
+
+    fn running(ongoing: Ongoing) -> Progress {
+        Progress::Running(ongoing)
+    }
+
+    #[test]
+    fn an_operation_in_progress_outranks_every_other_commit_blocker() {
+        let mut session = loaded_working();
+        type_message(&mut session, "Fix the thing");
+        session.apply_commit_context(context(Some(("a", "Old subject\n")), 1));
+        assert_eq!(session.commit_blocker(), None, "without an operation");
+        session.apply_progress(
+            running(merge_of(&["src/clash.rs", "docs/usage.md"])),
+            vec![conflict("src/clash.rs"), conflict("docs/usage.md")],
+        );
+        assert!(!session.read_only());
+        assert_eq!(
+            session.ongoing().map(|ongoing| ongoing.operation.noun()),
+            Some("merge")
+        );
+        assert_eq!(session.conflicts().len(), 2);
+        assert_eq!(
+            session.commit_blocker(),
+            Some(CommitBlocker::InProgress("merge"))
+        );
+        assert_eq!(
+            CommitBlocker::InProgress("rebase").label(),
+            "A rebase is in progress; finish it from the operation strip"
+        );
+        assert_eq!(session.begin_commit(), None);
+        // Staging goes on: that is how a conflict is resolved.
+        assert!(session.stage_all());
+    }
+
+    #[test]
+    fn an_unrecognised_state_is_read_only() {
+        let mut session = loaded_working();
+        session.apply_progress(
+            Progress::Unrecognized {
+                detail: "rebase-merge without a onto".to_string(),
+            },
+            Vec::new(),
+        );
+        assert!(session.read_only());
+        assert_eq!(session.ongoing(), None);
+        assert_eq!(session.commit_blocker(), Some(CommitBlocker::Unrecognised));
+        assert_eq!(
+            CommitBlocker::Unrecognised.label(),
+            "Git is in a state Pitui does not recognise; finish it in a terminal"
+        );
+        assert!(!session.stage_all());
+        assert!(!session.unstage_all());
+        assert!(!session.stage_selected());
+        assert!(!session.discard_files(None));
+        assert!(!session.has_staged() || session.writes_pending() == 0);
+        assert_eq!(
+            session.request_switch(SwitchTarget::Branch("other".into())),
+            RefRequest::Refused(
+                "Git is in a state Pitui does not recognise (rebase-merge without a onto); \
+                 finish the operation in a terminal before switching branches."
+                    .to_string()
+            )
+        );
+        assert_eq!(session.request_ongoing(Action::Abort), ActionRequest::None);
+    }
+
+    #[test]
+    fn a_switch_is_refused_while_an_operation_or_unmerged_paths_are_in_the_way() {
+        let mut session = loaded_working();
+        session.apply_progress(
+            running(Ongoing {
+                operation: rebase_of(Some((2, 4)), 2),
+                conflicts: vec![],
+                ours: "main".to_string(),
+                theirs: "feature".to_string(),
+            }),
+            vec![],
+        );
+        assert_eq!(
+            session.request_switch(SwitchTarget::Branch("other".into())),
+            RefRequest::Refused(
+                "Finish the rebase first: continue or abort it from the operation strip."
+                    .to_string()
+            )
+        );
+        session.apply_progress(
+            running(Ongoing {
+                operation: Operation::Bisect {
+                    started_from: Some("main".to_string()),
+                    good: 3,
+                    bad: Some(commit_named("d90e123", "Add parser")),
+                },
+                conflicts: vec![],
+                ours: String::new(),
+                theirs: String::new(),
+            }),
+            vec![],
+        );
+        assert_eq!(
+            session.request_switch(SwitchTarget::Branch("main".into())),
+            RefRequest::Refused(
+                "Finish the bisect first: end it from the operation strip.".to_string()
+            )
+        );
+        // Unmerged paths without an operation: a conflicted stash pop.
+        type_message(&mut session, "Fix the thing");
+        let conflict = conflict("src/clash.rs");
+        session.apply_progress(Progress::None, vec![conflict]);
+        assert_eq!(
+            session.request_switch(SwitchTarget::Branch("other".into())),
+            RefRequest::Refused(
+                "1 unmerged path: mark it resolved before switching branches.".to_string()
+            )
+        );
+        assert_eq!(
+            session.commit_blocker(),
+            Some(CommitBlocker::Unmerged(1)),
+            "the snapshot's unmerged entries block the commit"
+        );
+    }
+
+    #[test]
+    fn continue_and_end_queue_while_skip_and_abort_ask_first() {
+        let mut session = loaded_working();
+        session.apply_progress(
+            running(Ongoing {
+                operation: rebase_of(Some((2, 4)), 2),
+                conflicts: vec![],
+                ours: "main".to_string(),
+                theirs: "feature".to_string(),
+            }),
+            vec![],
+        );
+        assert_eq!(
+            session.request_ongoing(Action::Continue),
+            ActionRequest::Queued
+        );
+        assert_eq!(session.writes_pending(), 1);
+        assert_eq!(
+            session.begin_write(),
+            Some(WriteJob::Ongoing(Action::Continue))
+        );
+        assert_eq!(
+            session.request_ongoing(Action::Continue),
+            ActionRequest::Refused(
+                "Git is still busy with the last change; try again once it settled.".to_string()
+            ),
+            "one write at a time"
+        );
+        assert!(session.finish_write(
+            &WriteJob::Ongoing(Action::Continue),
+            Ok(WriteOutcome {
+                message: "Continued.".to_string(),
+                backup: None
+            })
+        ));
+
+        assert_eq!(
+            session.request_ongoing(Action::Skip),
+            ActionRequest::Confirm
+        );
+        let confirm = session.confirm().cloned().expect("the question");
+        assert_eq!(confirm.title(), "Skip d90e123 Add parser?");
+        assert_eq!(confirm.confirm_label(), "Skip");
+        assert!(confirm.is_discard());
+        assert_eq!(
+            confirm.lines()[0],
+            crate::confirm::Line::Note(
+                "Its changes are left out of the replayed history of feature. The rebase goes \
+                 on: 2 more steps follow."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            session.writes_pending(),
+            0,
+            "nothing runs before the answer"
+        );
+        assert!(session.cancel_confirm());
+        assert_eq!(session.writes_pending(), 0);
+
+        assert_eq!(
+            session.request_ongoing(Action::Abort),
+            ActionRequest::Confirm
+        );
+        let confirm = session.confirm().cloned().expect("the question");
+        assert_eq!(confirm.title(), "Abort the rebase?");
+        assert_eq!(
+            confirm.lines()[0],
+            crate::confirm::Line::Note(
+                "Branch feature goes back to 7c03d1a Add reader. The commits replayed so far \
+                 are dropped, and every resolution made in the working tree is discarded."
+                    .to_string()
+            )
+        );
+        assert!(session.confirm_pending());
+        assert_eq!(
+            session.begin_write(),
+            Some(WriteJob::Ongoing(Action::Abort))
+        );
+    }
+
+    #[test]
+    fn the_commands_offered_are_git_s() {
+        let mut session = loaded_working();
+        session.apply_progress(
+            running(merge_of(&["src/clash.rs"])),
+            vec![conflict("src/clash.rs")],
+        );
+        assert_eq!(
+            session.request_ongoing(Action::Skip),
+            ActionRequest::Refused("Git has no skip for a merge.".to_string())
+        );
+        assert_eq!(
+            session.request_ongoing(Action::Continue),
+            ActionRequest::Refused(
+                "1 path is still unmerged; mark it resolved before continuing.".to_string()
+            )
+        );
+        assert!(session.confirm().is_none());
+        assert_eq!(session.writes_pending(), 0);
+        assert_eq!(
+            session.request_ongoing(Action::Abort),
+            ActionRequest::Confirm
+        );
+        assert_eq!(
+            session.confirm().map(Confirmation::title),
+            Some("Abort the merge?".to_string())
+        );
+        assert!(session.cancel_confirm());
+        session.apply_progress(running(merge_of(&[])), vec![]);
+        assert_eq!(
+            session.request_ongoing(Action::Continue),
+            ActionRequest::Queued
+        );
+        session.apply_progress(
+            running(Ongoing {
+                operation: Operation::Bisect {
+                    started_from: None,
+                    good: 1,
+                    bad: None,
+                },
+                conflicts: vec![],
+                ours: String::new(),
+                theirs: String::new(),
+            }),
+            vec![],
+        );
+        assert_eq!(
+            session.request_ongoing(Action::Continue),
+            ActionRequest::Refused("Git has no continue for a bisect.".to_string())
+        );
+        assert_eq!(session.request_ongoing(Action::End), ActionRequest::Queued);
+        session.apply_progress(Progress::None, vec![]);
+        assert_eq!(
+            session.request_ongoing(Action::Continue),
+            ActionRequest::None
+        );
+    }
+
+    #[test]
+    fn what_was_resolved_is_remembered_until_the_operation_changes() {
+        let mut session = loaded_working();
+        session.apply_progress(
+            running(merge_of(&["src/clash.rs", "docs/usage.md"])),
+            vec![conflict("src/clash.rs"), conflict("docs/usage.md")],
+        );
+        assert!(session.resolved_conflicts().is_empty());
+        // `src/clash.rs` staged: unmerged no more.
+        session.apply_progress(
+            running(merge_of(&["docs/usage.md"])),
+            vec![conflict("docs/usage.md")],
+        );
+        assert_eq!(
+            session.resolved_conflicts()[0].path,
+            GitPath::from("src/clash.rs")
+        );
+        assert_eq!(session.conflicts().len(), 1);
+        // Unmerged again: the list forgets it.
+        session.apply_progress(
+            running(merge_of(&["src/clash.rs", "docs/usage.md"])),
+            vec![conflict("src/clash.rs"), conflict("docs/usage.md")],
+        );
+        assert!(session.resolved_conflicts().is_empty());
+        session.apply_progress(running(merge_of(&[])), vec![]);
+        assert_eq!(session.resolved_conflicts().len(), 2);
+        // The next step of a rebase is another operation.
+        session.apply_progress(
+            running(Ongoing {
+                operation: rebase_of(Some((1, 3)), 2),
+                conflicts: vec![conflict("src/clash.rs")],
+                ours: "main".to_string(),
+                theirs: "feature".to_string(),
+            }),
+            vec![conflict("src/clash.rs")],
+        );
+        assert!(session.resolved_conflicts().is_empty());
+        session.apply_progress(
+            running(Ongoing {
+                operation: rebase_of(Some((2, 3)), 1),
+                conflicts: vec![],
+                ours: "main".to_string(),
+                theirs: "feature".to_string(),
+            }),
+            vec![],
+        );
+        assert!(
+            session.resolved_conflicts().is_empty(),
+            "another step, a clean slate"
+        );
+        session.apply_progress(Progress::None, vec![]);
+        assert!(session.conflicts().is_empty());
+        assert!(session.resolved_conflicts().is_empty());
+    }
+
+    #[test]
+    fn the_assistant_lists_and_selects_and_marks_a_conflict_resolved() {
+        let mut session = loaded_working();
+        assert!(!session.open_assistant(), "nothing to list");
+        session.apply_progress(
+            running(merge_of(&["src/clash.rs", "docs/usage.md"])),
+            vec![conflict("src/clash.rs"), conflict("docs/usage.md")],
+        );
+        assert!(session.open_assistant());
+        assert!(!session.open_assistant(), "already on screen");
+        assert_eq!(session.selected_conflict_row(), Some(0));
+        assert_eq!(
+            session
+                .selected_conflict()
+                .map(|(conflict, _)| conflict.path.as_str()),
+            Some("src/clash.rs")
+        );
+        assert!(session.move_conflict_selection(1));
+        assert!(!session.move_conflict_selection(1), "the end of the list");
+        assert_eq!(session.selected_conflict_row(), Some(1));
+        assert!(!session.select_conflict(Some(5)), "no such row");
+        assert!(session.select_conflict(None));
+        assert!(!session.mark_conflict_resolved(), "nothing selected");
+        assert!(session.select_conflict(Some(0)));
+        assert!(session.mark_conflict_resolved());
+        assert_eq!(
+            session.begin_write(),
+            Some(WriteJob::File(WriteRequest::Stage(vec![GitPath::from(
+                "src/clash.rs"
+            )])))
+        );
+        assert!(!session.mark_conflict_resolved(), "a write is in flight");
+        assert!(session.finish_write(
+            &WriteJob::File(WriteRequest::Stage(vec![GitPath::from("src/clash.rs")])),
+            Ok(WriteOutcome {
+                message: "Staged.".to_string(),
+                backup: None
+            })
+        ));
+        // `src/clash.rs` resolved: the row moves to the done list and the
+        // button goes away for it.
+        session.apply_progress(
+            running(merge_of(&["docs/usage.md"])),
+            vec![conflict("docs/usage.md")],
+        );
+        assert_eq!(session.conflict_rows(), 2);
+        // The selection stays on the row, which now names the path still open.
+        assert_eq!(session.selected_conflict_row(), Some(0));
+        assert_eq!(
+            session.selected_conflict(),
+            Some((&conflict("docs/usage.md"), false))
+        );
+        assert!(session.select_conflict(Some(1)));
+        assert_eq!(
+            session.selected_conflict(),
+            Some((&conflict("src/clash.rs"), true))
+        );
+        assert!(!session.mark_conflict_resolved(), "resolved already");
+        assert!(session.close_assistant());
+        assert!(!session.close_assistant());
+        assert!(!session.mark_conflict_resolved(), "the assistant is closed");
+        // Both resolved: both stay listed as done, the assistant stays, and
+        // closes only when the operation ends.
+        assert!(session.open_assistant());
+        assert!(session.select_conflict(Some(1)));
+        session.apply_progress(running(merge_of(&[])), vec![]);
+        assert_eq!(session.conflict_rows(), 2);
+        assert_eq!(session.selected_conflict_row(), Some(1));
+        assert_eq!(
+            session.selected_conflict(),
+            Some((&conflict("docs/usage.md"), true))
+        );
+        // The selection is dropped when its row goes with the operation.
+        session.apply_progress(
+            running(Ongoing {
+                operation: rebase_of(Some((1, 2)), 1),
+                conflicts: vec![conflict("src/clash.rs")],
+                ours: "main".to_string(),
+                theirs: "feature".to_string(),
+            }),
+            vec![conflict("src/clash.rs")],
+        );
+        assert_eq!(session.conflict_rows(), 1);
+        assert_eq!(session.selected_conflict_row(), None);
+        session.apply_progress(Progress::None, vec![]);
+        assert!(!session.assistant_open());
+        assert_eq!(session.conflict_rows(), 0);
+    }
+
+    #[test]
+    fn a_refused_continue_shows_what_git_said_without_the_command() {
+        let mut session = loaded_working();
+        session.apply_progress(running(merge_of(&[])), vec![]);
+        assert_eq!(
+            session.request_ongoing(Action::Continue),
+            ActionRequest::Queued
+        );
+        let job = session.begin_write().expect("the job");
+        assert!(session.finish_write(
+            &job,
+            Err(WriteFailure::Ongoing(ActionError::Git(GitFailure::new(
+                "git commit --no-edit --no-verify",
+                "error: could not commit: pre-commit hook declined"
+            ))))
+        ));
+        assert_eq!(
+            session.write_failure(),
+            Some("error: could not commit: pre-commit hook declined")
+        );
+        assert!(session.writes_pending() == 0);
+        assert_eq!(
+            session.request_ongoing(Action::Continue),
+            ActionRequest::Queued,
+            "the operation is still on, so it can be tried again"
+        );
+        let job = session.begin_write().expect("the job");
+        assert!(session.finish_write(
+            &job,
+            Err(WriteFailure::Ongoing(ActionError::Unsupported {
+                action: Action::Skip,
+                operation: "merge",
+            }))
+        ));
+        assert_eq!(
+            session.write_failure(),
+            Some("Git has no skip for a merge"),
+            "Git's own words, as the failure prints them"
         );
     }
 }

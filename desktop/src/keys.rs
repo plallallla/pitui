@@ -298,9 +298,10 @@ mod tests {
 
     #[test]
     fn every_palette_action_has_a_shortcut_or_is_reached_without_one() {
-        // The two panes the sidebar already lists, and the remotes the
-        // toolbar's button opens: Fork gives none of them a key.
-        let global_less = ["AllCommits", "LocalChanges", "ShowRemotes"];
+        // The two panes the sidebar already lists, the remotes the toolbar's
+        // button opens, and the conflicts the strip's count opens: Fork gives
+        // none of them a key.
+        let global_less = ["AllCommits", "LocalChanges", "ShowRemotes", "ShowConflicts"];
         for (action, ..) in crate::palette::ACTIONS {
             let listed = global_less.contains(action);
             assert!(

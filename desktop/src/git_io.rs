@@ -15,12 +15,13 @@ use pitui_git::desktop::patch_io::{
     self, ChosenLines, CommitRange, Exported, PatchError, PatchPreview,
 };
 use pitui_git::desktop::{
-    CommitContext, CommitError, CommitReport, CommitRequest, Comparison, Details, DiffEnd,
-    HistoryPage, InitError, InitOptions, InitReport, MAX_PATCH_BYTES, PatchOptions, PatchText,
-    RepoSummary, ScanError, ScanLimits, ScanOutcome, Snapshot,
+    Action, ActionError, CommitContext, CommitError, CommitReport, CommitRequest, Comparison,
+    Conflict, Details, DiffEnd, HistoryPage, InitError, InitOptions, InitReport, MAX_PATCH_BYTES,
+    PatchOptions, PatchText, Progress, RepoSummary, ScanError, ScanLimits, ScanOutcome, Snapshot,
     blob::{self, BlobRead},
     discard,
     discovery::Repository,
+    ongoing,
     ref_ops::{self, RefError, Restore, SwitchError, TagDetails},
     search::{SearchError, SearchOutcome, SearchQuery},
     select,
@@ -82,6 +83,9 @@ pub enum WriteFailure {
     /// The patch was refused before anything was written, or a `git am` that
     /// failed midway and was aborted.
     Patch(PatchError),
+    /// Continuing, skipping or aborting what Git has in progress did not
+    /// happen; the sentence says why, in Git's words when Git said something.
+    Ongoing(ActionError),
 }
 
 impl fmt::Display for WriteFailure {
@@ -90,6 +94,7 @@ impl fmt::Display for WriteFailure {
             Self::Git(failure) => write!(formatter, "{failure}"),
             Self::Selection(error) => write!(formatter, "{error}"),
             Self::Patch(error) => write!(formatter, "{error}"),
+            Self::Ongoing(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -114,6 +119,13 @@ impl From<PatchError> for WriteFailure {
     /// A patch's refusal is its own, whatever Git said about it.
     fn from(error: PatchError) -> Self {
         Self::Patch(error)
+    }
+}
+
+impl From<ActionError> for WriteFailure {
+    /// What Git said about a continue, skip or abort, as it said it.
+    fn from(error: ActionError) -> Self {
+        Self::Ongoing(error)
     }
 }
 
@@ -173,7 +185,60 @@ pub async fn run_write(root: PathBuf, job: WriteJob) -> Result<WriteOutcome, Wri
                 backup: None,
             })
         }
+        WriteJob::Ongoing(action) => {
+            ongoing::execute(&root, action)?;
+            let message = match ongoing::probe(&root) {
+                Ok(Progress::Running(after)) => format!(
+                    "{} Git stopped again: {}.",
+                    action_done(action),
+                    state_line(&after)
+                ),
+                _ => format!("{} Nothing is in progress any more.", action_done(action)),
+            };
+            Ok(WriteOutcome {
+                message,
+                backup: None,
+            })
+        }
     }
+}
+
+/// The first half of the sentence about a continue, skip or abort that went
+/// through.
+fn action_done(action: Action) -> &'static str {
+    match action {
+        Action::Continue => "Continued.",
+        Action::Skip => "Skipped the step.",
+        Action::Abort => "Aborted.",
+        Action::End => "Ended the bisect.",
+    }
+}
+
+/// Where an operation stands, for the sentence after a continue or skip: the
+/// step of a rebase or a patch series, or what remains of a sequence.
+fn state_line(after: &pitui_git::desktop::Ongoing) -> String {
+    use pitui_git::desktop::Operation;
+    let step = match &after.operation {
+        Operation::Rebase(rebase) => rebase.step.map(|(n, total)| format!(" {n}/{total}")),
+        Operation::Apply { step, .. } => step.map(|(n, total)| format!(" {n}/{total}")),
+        Operation::CherryPick { remaining, .. } | Operation::Revert { remaining, .. } => {
+            (*remaining > 0).then(|| format!(" with {remaining} more after this"))
+        }
+        _ => None,
+    };
+    let unresolved = after.conflicts.len();
+    let mut line = format!(
+        "The {}{} is still in progress",
+        after.operation.noun(),
+        step.unwrap_or_default()
+    );
+    if unresolved > 0 {
+        line.push_str(&format!(
+            " with {unresolved} unmerged path{}",
+            if unresolved == 1 { "" } else { "s" }
+        ));
+    }
+    line
 }
 
 /// Why a ref job did not happen: a ref Git would not move, a switch Git
@@ -367,28 +432,55 @@ pub async fn preview(root: PathBuf, patch: Vec<u8>) -> Result<PatchPreview, Patc
     patch_io::inspect(&root, &patch)
 }
 
-/// What [`load_with_context`] brought back: the snapshot, and the commit
-/// context of the worktree it named. `context` is `None` when the snapshot
-/// failed — there is no repository to ask then — and `Err` when the repository
-/// is there but cannot say what a commit would contain.
+/// What [`load_with_context`] brought back: the snapshot, the commit context
+/// of the worktree it named, and what Git has in progress there. `context` is
+/// `None` when the snapshot failed — there is no repository to ask then — and
+/// `Err` when the repository is there but cannot say what a commit would
+/// contain. `progress` is what the state files under the git-dir say, and
+/// `conflicts` the unmerged paths as the index stages classify them — of the
+/// operation when one is in progress, else of the working tree, so a
+/// conflicted `git stash pop` is listed although nothing can be continued.
 pub struct Loaded {
     pub snapshot: Result<Snapshot, GitFailure>,
     pub context: Option<Result<CommitContext, GitFailure>>,
+    pub progress: Progress,
+    pub conflicts: Vec<Conflict>,
 }
 
-/// [`load`] followed by the commit context of the worktree the snapshot named,
-/// so one refresh brings the working tree and everything the commit editor
-/// shows: the commit an amend would replace, what the index holds, whether Git
-/// knows who is committing. The context is asked for only once the snapshot
-/// landed, and from the root it reported rather than from the directory the
-/// request named, so a repository reached through a symlink is asked once.
+/// [`load`] followed by the commit context of the worktree the snapshot named
+/// and by what Git has in progress there, so one refresh brings the working
+/// tree, everything the commit editor shows — the commit an amend would
+/// replace, what the index holds, whether Git knows who is committing — and
+/// the operation strip. Both are asked for only once the snapshot landed, and
+/// from the root it reported rather than from the directory the request named,
+/// so a repository reached through a symlink is asked once.
 pub async fn load_with_context(request: LoadRequest) -> Loaded {
     let snapshot = load(request).await;
-    let context = match &snapshot {
-        Ok(snapshot) => Some(commit_context(snapshot.root.clone()).await),
-        Err(_) => None,
+    let (context, progress, conflicts) = match &snapshot {
+        Ok(snapshot) => {
+            let root = &snapshot.root;
+            let progress = ongoing::probe(root).unwrap_or(Progress::None);
+            let conflicts = match &progress {
+                Progress::Running(ongoing) => ongoing.conflicts.clone(),
+                _ if snapshot.changes.iter().any(|change| change.is_conflicted()) => {
+                    ongoing::conflicts(root).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            (
+                Some(commit_context(root.clone()).await),
+                progress,
+                conflicts,
+            )
+        }
+        Err(_) => (None, Progress::None, Vec::new()),
     };
-    Loaded { snapshot, context }
+    Loaded {
+        snapshot,
+        context,
+        progress,
+        conflicts,
+    }
 }
 
 /// Everything the commit editor shows or refuses on, read from the worktree at

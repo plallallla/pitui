@@ -1,13 +1,16 @@
 //! Local Changes pane: the working tree entries in the file column, grouped
 //! by porcelain state, beside the patch of the selected one and the commit
 //! pane under it. The header says what is listed and carries the actions that
-//! write to Git, each drawn only while it has a file to act on.
+//! write to Git, each drawn only while it has a file to act on. Under the
+//! header sits the strip for an operation Git has in progress, and its
+//! assistant takes the body while it is open.
 
 use gpui::{ClickEvent, Context, Div, Stateful, Window, canvas, div, prelude::*, px};
 
 use crate::commit_pane;
 use crate::details;
 use crate::ignore_menu;
+use crate::operation_bar;
 use crate::patch_menu;
 use crate::state::{ChangeGroup, Session};
 use crate::theme;
@@ -42,8 +45,12 @@ pub(crate) fn render_changes(
         })
         .child(viewer::render_viewer(view, session, window, cx))
     };
-    // The commit pane sits under whatever the column shows above it.
-    let body = body.child(commit_pane::render_commit_pane(view, session, window, cx));
+    // The assistant takes the place of the viewer and the commit pane while
+    // it is open: nothing is committed until every path is resolved.
+    let body = match operation_bar::render_conflict_assistant(session, cx) {
+        Some(assistant) => body.child(assistant),
+        None => body.child(commit_pane::render_commit_pane(view, session, window, cx)),
+    };
     div()
         .flex_1()
         .min_w(px(0.0))
@@ -52,6 +59,7 @@ pub(crate) fn render_changes(
         .flex_col()
         .bg(theme::surface())
         .child(header(view, session, cx))
+        .children(operation_bar::render_operation_bar(session, cx))
         .child(
             // The menu goes last, so it drops over the viewer instead of
             // pushing it down.
