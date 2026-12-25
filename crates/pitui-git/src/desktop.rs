@@ -16,6 +16,7 @@ pub mod discard;
 pub mod discovery;
 pub mod init;
 pub mod patch;
+pub mod patch_io;
 pub mod scan;
 pub mod search;
 pub mod select;

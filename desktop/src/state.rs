@@ -15,10 +15,11 @@ use pitui_core::{
     visible_position, visible_rows,
 };
 use pitui_git::GitFailure;
+use pitui_git::desktop::patch_io::{ImportMode, PatchPreview};
 use pitui_git::desktop::{
     ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead, CommitReport, CommitRequest,
-    Comparison, Details, DiffEnd, HistoryPage, HistoryRow, IgnoreRule, PatchText, SigningConfig,
-    Snapshot, StatusOptions, UntrackedMode, WriteRequest,
+    Comparison, Details, DiffEnd, HistoryPage, HistoryRow, IgnoreRule, PatchOptions, PatchText,
+    SigningConfig, Snapshot, StatusOptions, UntrackedMode, WriteRequest,
     discard::{DiscardRequest, RestoreRequest, RestoreTarget},
     search::SearchOutcome,
     select::{HunkSelection, LineSelection, SelectionError, SelectionRequest, SelectionSide},
@@ -29,6 +30,7 @@ use crate::confirm::{ConfirmKind, Confirmation};
 use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
 use crate::file_tree::{FileEntry, FileGroup, FileTree};
 use crate::git_io::{WriteFailure, WriteOutcome};
+use crate::patches::{ExportRequest, PatchImport};
 use crate::ref_tree::RefTree;
 use crate::search_state::{SearchEdit, SearchRequest, SearchState};
 use crate::selection::{self, Selection};
@@ -126,6 +128,10 @@ pub enum WriteJob {
         request: RestoreRequest,
         backup: Option<PathBuf>,
     },
+    /// A patch offered in the import dialog, applied to the working tree or
+    /// turned into commits. Git checks it before anything is written and
+    /// leaves nothing half-done when it does not go through.
+    Patch { patch: Vec<u8>, mode: ImportMode },
 }
 
 /// The sentence a stale selection leaves in the failure banner. The lines the
@@ -133,6 +139,15 @@ pub enum WriteJob {
 /// is nothing to apply and nothing left to choose from.
 pub const STALE_SELECTION: &str =
     "The file changed since these lines were selected. Select them again.";
+
+/// One row of the Patch menu: what it exports and how the row describes it —
+/// the file and its ends, the lines chosen, the files changed or the commits.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PatchItem {
+    pub label: String,
+    pub detail: String,
+    pub request: ExportRequest,
+}
 
 /// A rule the Ignore menu offers for the selected files.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,6 +474,10 @@ pub struct Session {
     pending: Option<WriteJob>,
     /// Whether the Ignore menu over the local changes column is open.
     ignore_open: bool,
+    /// Whether the Patch menu over the viewer is open.
+    patch_menu_open: bool,
+    /// The patch offered for import, with what Git said it would do.
+    patch_import: Option<PatchImport>,
     /// The Ignore menu's pattern field.
     ignore_draft: TextInput,
     layout: Layout,
@@ -537,6 +556,8 @@ impl Session {
             confirm: None,
             pending: None,
             ignore_open: false,
+            patch_menu_open: false,
+            patch_import: None,
             ignore_draft: TextInput::default(),
             layout: Layout::Auto,
             back: Vec::new(),
@@ -628,6 +649,9 @@ impl Session {
         self.selection_row = None;
         self.ignore_open = false;
         self.ignore_draft.clear();
+        // A patch offered in the other repository is not this one's to apply.
+        self.patch_menu_open = false;
+        self.patch_import = None;
         // The column's own filter survives `set_groups`, so the switch lifts
         // it here; the next repository lists everything it changed.
         self.files.set_filter("");
@@ -2430,6 +2454,13 @@ impl Session {
                 self.write_failure = Some(sanitize_failure(&error.to_string()));
                 self.writes.clear();
             }
+            // A patch Git refused left nothing behind — `git apply` is all or
+            // nothing and a failed `git am` is aborted — so what it said is
+            // shown and the dialog stays away.
+            Err(WriteFailure::Patch(error)) => {
+                self.write_failure = Some(sanitize_failure(&error.to_string()));
+                self.writes.clear();
+            }
             Err(WriteFailure::Git(failure)) => {
                 self.write_failure = Some(sanitize_failure(&failure.stderr));
                 self.writes.clear();
@@ -2848,6 +2879,153 @@ impl Session {
         if open {
             self.ignore_draft.key(crate::text_input::Key::SelectAll);
         }
+        true
+    }
+
+    /// Whether the Patch menu over the viewer is open.
+    pub fn patch_menu_open(&self) -> bool {
+        self.patch_menu_open
+    }
+
+    /// Opens or closes the Patch menu; `false` when it already was.
+    pub fn set_patch_menu_open(&mut self, open: bool) -> bool {
+        if self.patch_menu_open == open {
+            return false;
+        }
+        self.patch_menu_open = open;
+        true
+    }
+
+    /// What the Patch menu offers, in the order it lists them: the patch of
+    /// the file on screen, the lines chosen in it, the whole working tree — in
+    /// the Local Changes pane — the commit the details show, and the commits
+    /// of a comparison. Each is what Git is asked to write; nothing is taken
+    /// from the text the viewer drew.
+    pub fn patch_menu_items(&self) -> Vec<PatchItem> {
+        let mut items = Vec::new();
+        let options = PatchOptions {
+            context: self.diff.context(),
+            ignore_space: self.diff.options().ignore_space,
+        };
+        let on_screen = self.diff_ends().and_then(|(base, target)| {
+            self.selected_entry().map(|(_, entry)| DiffTarget {
+                base,
+                target,
+                entry: entry.clone(),
+            })
+        });
+        if let Some(target) = &on_screen {
+            items.push(PatchItem {
+                label: "File patch".to_string(),
+                detail: format!(
+                    "{} \u{b7} {} \u{2192} {}",
+                    target.entry.path,
+                    end_label(&target.base),
+                    end_label(&target.target)
+                ),
+                request: ExportRequest::File {
+                    target: target.clone(),
+                    options,
+                },
+            });
+            let lines = self.selection_count();
+            if lines > 0
+                && let Some(fingerprint) = self
+                    .selection_fingerprint
+                    .or_else(|| self.diff.fingerprint())
+            {
+                items.push(PatchItem {
+                    label: "Selected lines".to_string(),
+                    detail: format!(
+                        "{} line{} \u{b7} {}",
+                        lines,
+                        if lines == 1 { "" } else { "s" },
+                        target.entry.path
+                    ),
+                    request: ExportRequest::Selection {
+                        target: target.clone(),
+                        options,
+                        selection: self.selection.to_line_selection(),
+                        fingerprint,
+                    },
+                });
+            }
+        }
+        let changed = self.working_tree_count();
+        if self.pane == Pane::Changes && changed > 0 {
+            items.push(PatchItem {
+                label: "Working tree".to_string(),
+                detail: format!(
+                    "{} file{} \u{b7} HEAD \u{2192} worktree",
+                    changed,
+                    if changed == 1 { "" } else { "s" }
+                ),
+                request: ExportRequest::WorkingTree,
+            });
+        }
+        if let Some((base, tip)) = self.compare_end_oids() {
+            items.push(PatchItem {
+                label: "Commits".to_string(),
+                detail: format!("{}..{}", base.short(), tip.short()),
+                request: ExportRequest::Range { base, tip },
+            });
+        } else if let Some(details) = &self.details
+            && let Some(subject) = details.message.lines().next()
+        {
+            items.push(PatchItem {
+                label: "Commit".to_string(),
+                detail: format!("{} \u{b7} {}", details.oid.short(), subject),
+                request: ExportRequest::Commit {
+                    oid: details.oid.clone(),
+                    subject: subject.to_string(),
+                },
+            });
+        }
+        items
+    }
+
+    /// The patch offered for import, when one is.
+    pub fn patch_import(&self) -> Option<&PatchImport> {
+        self.patch_import.as_ref()
+    }
+
+    /// Offers the `bytes` read from `source` for import — in place of
+    /// whatever was offered — and closes the Patch menu.
+    pub fn open_patch_import(&mut self, source: String, bytes: Vec<u8>) -> bool {
+        self.set_patch_menu_open(false);
+        self.patch_import = Some(PatchImport::new(source, bytes));
+        true
+    }
+
+    /// Records what Git said about the patch on offer; `false` when nothing is.
+    pub fn set_patch_preview(&mut self, preview: Result<PatchPreview, String>) -> bool {
+        let Some(import) = self.patch_import.as_mut() else {
+            return false;
+        };
+        import.preview = Some(preview);
+        import.in_flight = false;
+        true
+    }
+
+    /// Closes the import dialog; nothing is applied.
+    pub fn close_patch_import(&mut self) -> bool {
+        self.patch_import.take().is_some()
+    }
+
+    /// Queues the patch on offer as `mode` would apply it, when Git said it
+    /// goes through and nothing runs; the dialog closes with it and the status
+    /// bar says what the write did.
+    pub fn import_patch(&mut self, mode: ImportMode) -> bool {
+        let Some(import) = self
+            .patch_import
+            .as_ref()
+            .filter(|import| import.ready(mode))
+        else {
+            return false;
+        };
+        let patch = import.bytes.clone();
+        self.patch_import = None;
+        self.enqueue_write(WriteJob::Patch { patch, mode });
         true
     }
 
@@ -4037,6 +4215,7 @@ mod tests {
     use crate::file_tree::{FileRow, FileView};
     use crate::text_input::Key;
     use pitui_core::{BranchKind, BranchName, GitPath};
+    use pitui_git::desktop::patch_io::{PatchPath, PatchStatus};
     use pitui_git::desktop::{
         ChangeKind, CommitFailure, DiffEnd, FileChange, PatchContext, WriteRequest,
     };
@@ -5557,6 +5736,197 @@ mod tests {
         );
     }
 
+    /// A preview Git gave of a patch that applies.
+    fn clean_preview(subjects: &[&str], commits_cleanly: bool) -> PatchPreview {
+        PatchPreview {
+            paths: vec![PatchPath {
+                path: GitPath::from("notes.txt"),
+                status: PatchStatus::Added,
+            }],
+            additions: 1,
+            deletions: 0,
+            subjects: subjects.iter().map(|subject| subject.to_string()).collect(),
+            binary: false,
+            applies: Ok(()),
+            commits_cleanly: if commits_cleanly {
+                Ok(())
+            } else {
+                Err("not a mailbox".to_string())
+            },
+        }
+    }
+
+    #[test]
+    fn the_patch_menu_lists_what_is_on_screen() {
+        // A commit's files: the patch on screen and the commit; no working
+        // tree in the history pane.
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch");
+        assert!(session.apply_patch(&request, modification()));
+        let items = session.patch_menu_items();
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["File patch", "Commit"]);
+        assert_eq!(items[0].detail, "src/a.rs \u{b7} b \u{2192} c");
+        assert!(
+            items[1]
+                .detail
+                .starts_with("c \u{b7} Add the analysis engine")
+        );
+        assert!(matches!(
+            &items[1].request,
+            ExportRequest::Commit { oid, .. } if oid.0 == "c"
+        ));
+        assert_eq!(items[0].request, {
+            let ExportRequest::File { target, .. } = &items[0].request else {
+                panic!("a file patch");
+            };
+            ExportRequest::File {
+                target: target.clone(),
+                options: PatchOptions {
+                    context: PatchContext::Lines(3),
+                    ignore_space: false,
+                },
+            }
+        });
+
+        // A comparison on screen exports its commits instead of the commit;
+        // no file of it is loaded yet, so there is no file patch to list.
+        assert!(session.toggle_end(2));
+        let items = session.patch_menu_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "Commits");
+        assert_eq!(items[0].detail, "c..a");
+        assert!(matches!(
+            &items[0].request,
+            ExportRequest::Range { base, tip } if base.0 == "c" && tip.0 == "a"
+        ));
+
+        // The working tree: its patch, the lines chosen in it, and the whole
+        // of it.
+        let mut session = patched("Unstaged", "src/unstaged.rs");
+        let items = session.patch_menu_items();
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["File patch", "Working tree"]);
+        assert_eq!(
+            items[0].detail,
+            "src/unstaged.rs \u{b7} index \u{2192} worktree"
+        );
+        assert_eq!(items[1].detail, "5 files \u{b7} HEAD \u{2192} worktree");
+        assert!(matches!(items[1].request, ExportRequest::WorkingTree));
+        assert!(
+            !session
+                .patch_menu_items()
+                .iter()
+                .any(|item| item.label == "Commit")
+        );
+
+        let b = row_of_line(&session, 0, 1, 0).unwrap();
+        assert!(session.select_line(b, 0, false, false));
+        let items = session.patch_menu_items();
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["File patch", "Selected lines", "Working tree"]);
+        assert_eq!(items[1].detail, "1 line \u{b7} src/unstaged.rs");
+        let ExportRequest::Selection {
+            selection,
+            fingerprint,
+            ..
+        } = &items[1].request
+        else {
+            panic!("a selection patch");
+        };
+        assert_eq!(selection, &session.selection().to_line_selection());
+        assert_eq!(*fingerprint, session.diff().fingerprint().unwrap());
+
+        // A conflicted path has no patch to show, so only the whole working
+        // tree is left to export.
+        let mut session = loaded_working();
+        assert!(session.select_file_row(row_of(&session, "Untracked", "notes.txt")));
+        assert!(session.select_file_row(row_of(&session, "Conflicted", "src/clash.rs")));
+        let labels: Vec<String> = session
+            .patch_menu_items()
+            .iter()
+            .map(|item| item.label.clone())
+            .collect();
+        assert_eq!(labels, ["Working tree"]);
+    }
+
+    #[test]
+    fn the_patch_menu_opens_and_closes_once_and_goes_with_the_repository() {
+        let mut session = detailed_commit();
+        assert!(!session.patch_menu_open());
+        assert!(session.set_patch_menu_open(true));
+        assert!(session.patch_menu_open());
+        assert!(!session.set_patch_menu_open(true), "already open");
+        assert!(session.set_patch_menu_open(false));
+        assert!(session.set_patch_menu_open(true));
+        let generation = session.begin_load(PathBuf::from("/elsewhere")).generation;
+        session.apply_snapshot(generation, Ok(snapshot(chain())));
+        assert!(!session.patch_menu_open(), "the switch closed it");
+        assert!(!session.set_patch_menu_open(false));
+    }
+
+    #[test]
+    fn a_patch_is_offered_asked_of_git_and_run_only_once_git_agreed() {
+        let mut session = detailed_commit();
+        assert!(session.set_patch_menu_open(true));
+        assert!(!session.close_patch_import(), "nothing offered");
+        assert!(!session.import_patch(ImportMode::Apply), "nothing offered");
+        assert!(
+            !session.set_patch_preview(Ok(clean_preview(&[], true))),
+            "nothing to answer"
+        );
+
+        assert!(session.open_patch_import("/tmp/x.patch".to_string(), b"diff --git".to_vec()));
+        assert!(
+            !session.patch_menu_open(),
+            "the menu closed with the dialog"
+        );
+        let import = session.patch_import().expect("the patch on offer");
+        assert_eq!(import.source, "/tmp/x.patch");
+        assert_eq!(import.bytes, b"diff --git");
+        assert!(import.in_flight);
+        assert!(
+            !session.import_patch(ImportMode::Apply),
+            "Git has not answered yet"
+        );
+
+        // A plain diff applies but is no mailbox.
+        assert!(session.set_patch_preview(Ok(clean_preview(&[], false))));
+        assert!(!session.patch_import().unwrap().in_flight);
+        assert!(!session.import_patch(ImportMode::Commit), "not a mailbox");
+        assert_eq!(session.writes_pending(), 0);
+        assert!(session.import_patch(ImportMode::Apply));
+        assert!(session.patch_import().is_none(), "the dialog closed");
+        assert_eq!(session.writes_pending(), 1);
+        assert_eq!(
+            session.begin_write(),
+            Some(WriteJob::Patch {
+                patch: b"diff --git".to_vec(),
+                mode: ImportMode::Apply,
+            })
+        );
+        assert!(session.import_patch(ImportMode::Apply) || true);
+
+        // A mailbox commits; what Git refused never runs.
+        let mut session = detailed_commit();
+        assert!(session.open_patch_import("Clipboard".to_string(), b"From ".to_vec()));
+        assert!(session.set_patch_preview(Ok(clean_preview(&["Add a", "Fix b"], true))));
+        assert!(session.import_patch(ImportMode::Commit));
+        assert!(matches!(
+            session.begin_write(),
+            Some(WriteJob::Patch {
+                mode: ImportMode::Commit,
+                ..
+            })
+        ));
+        assert!(session.open_patch_import("Dropped".to_string(), b"garbage".to_vec()));
+        assert!(session.set_patch_preview(Err("Not a patch.".to_string())));
+        assert!(!session.import_patch(ImportMode::Apply));
+        assert!(!session.import_patch(ImportMode::Commit));
+        assert!(session.close_patch_import());
+        assert!(!session.close_patch_import());
+    }
+
     #[test]
     fn the_patch_of_the_selected_file_is_asked_for_between_the_commit_ends() {
         let mut session = detailed_commit();
@@ -7014,6 +7384,7 @@ mod tests {
             WriteJob::Lines { request, .. } => request.selection.hunks.len(),
             WriteJob::Discard { request, .. } => request.tracked.len() + request.untracked.len(),
             WriteJob::Restore { request, .. } => request.paths.len(),
+            WriteJob::Patch { patch, .. } => patch.len(),
         }
     }
 

@@ -22,14 +22,16 @@ use crate::diff_view::{self, DiffAction, DiffScrolls, wrap_columns};
 use crate::file_tree::FileRow;
 use crate::history::render_history;
 use crate::keys::{
-    CloseTab, ConfirmGo, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus, CycleFocusBack,
-    CycleLayout, Escape, Find, FindNext, FindPrev, FoldAll, FoldMerge, GoBack, GoForward,
-    GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenManager, OpenRepository,
-    OpenReviewWindow, PreviousTab, QuickBranch, QuickLaunch, Quit, Refresh, ReopenTab, SelectNext,
-    SelectPrev, ShowSearch, StageLines, SwapCompareEnds, ToggleDetails, ToggleStage, UnfoldAll,
-    UnfoldMerge, UnstageLines,
+    ApplyPatch, CloseTab, ConfirmGo, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus,
+    CycleFocusBack, CycleLayout, Escape, ExportPatch, Find, FindNext, FindPrev, FoldAll, FoldMerge,
+    GoBack, GoForward, GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenManager,
+    OpenRepository, OpenReviewWindow, PastePatch, PreviousTab, QuickBranch, QuickLaunch, Quit,
+    Refresh, ReopenTab, SelectNext, SelectPrev, ShowSearch, StageLines, SwapCompareEnds,
+    ToggleDetails, ToggleStage, UnfoldAll, UnfoldMerge, UnstageLines,
 };
 use crate::palette::{self, Palette, render_palette};
+use crate::patch_dialog;
+use crate::patches::{self, Destination, ExportRequest};
 use crate::quick_launch::{LaunchId, LaunchItem, Outcome as LaunchOutcome};
 use crate::ref_tree::Sort;
 use crate::search_page::render_search;
@@ -39,6 +41,7 @@ use crate::state::{DetailsPage, IgnoreEdit, IgnoreKind, Pane, Session};
 use crate::tabs::{TabId, WindowId};
 use crate::text_input::{Key, Outcome, is_paste, key_from_keystroke};
 use crate::theme;
+use pitui_git::desktop::patch_io::ImportMode;
 
 pub struct Workspace {
     focus_handle: FocusHandle,
@@ -87,6 +90,8 @@ pub struct Workspace {
     /// Bounds of the Ignore button as last painted, so the menu it opens can
     /// leave a press on it alone.
     ignore_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Bounds of the Patch button as last painted, for the same reason.
+    patch_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Bounds of the Recent button as last painted, for the menu it opens.
     recent_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where the commit editor's caret was last painted: the window the input
@@ -144,6 +149,7 @@ impl Workspace {
             split_bounds: Rc::new(Cell::new(None)),
             diff_bounds: Rc::new(Cell::new(None)),
             ignore_button_bounds: Rc::new(Cell::new(None)),
+            patch_button_bounds: Rc::new(Cell::new(None)),
             recent_button_bounds: Rc::new(Cell::new(None)),
             commit_caret_bounds: Rc::new(Cell::new(None)),
             commit_first_line: Rc::new(Cell::new(0)),
@@ -277,6 +283,16 @@ impl Workspace {
     /// Cell the Ignore button writes its bounds into at paint time.
     pub(crate) fn ignore_button_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
         self.ignore_button_bounds.clone()
+    }
+
+    /// Bounds of the Patch button as last painted, if it was.
+    pub(crate) fn patch_button_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.patch_button_bounds.get()
+    }
+
+    /// Cell the Patch button writes its bounds into at paint time.
+    pub(crate) fn patch_button_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.patch_button_bounds.clone()
     }
 
     /// Scroll handles of the active tab's patch column.
@@ -778,10 +794,19 @@ impl Workspace {
     }
 
     /// Folders dropped on the window: the first is opened as if it was picked,
-    /// the rest are ignored.
+    /// the rest are ignored. A patch file dropped on it — by its extension — is
+    /// offered for import into the active tab instead.
     pub(crate) fn dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let window = self.window;
+        if let Some(path) = paths
+            .paths()
+            .iter()
+            .find(|path| patches::is_patch_path(path))
+        {
+            self.with_app(cx, |app, cx| app.offer_patch_file(window, path.clone(), cx));
+            return;
+        }
         if let Some(path) = paths.0.first() {
-            let window = self.window;
             self.with_app(cx, |app, cx| app.open_path(window, path.clone(), false, cx));
         }
     }
@@ -1189,6 +1214,9 @@ impl Workspace {
             "CopySubject" => self.copy_subject(cx),
             "CopyMessage" => self.copy_message(cx),
             "CopyAuthor" => self.copy_author(cx),
+            "ExportPatch" => self.toggle_patch_menu(cx),
+            "ApplyPatch" => self.apply_patch_file(cx),
+            "PastePatch" => self.paste_patch(cx),
             "Quit" => cx.quit(),
             _ => {}
         }
@@ -1989,6 +2017,73 @@ impl Workspace {
         self.files_focus.focus(window, cx);
     }
 
+    /// Opens the Patch menu over the viewer, or closes it; ⌘/Ctrl+⇧E.
+    pub(crate) fn toggle_patch_menu(&mut self, cx: &mut Context<Self>) {
+        let open = !self
+            .session(cx)
+            .is_some_and(|session| session.patch_menu_open());
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.set_patch_menu_open(id, open, cx));
+    }
+
+    /// Closes the Patch menu.
+    pub(crate) fn close_patch_menu(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.set_patch_menu_open(id, false, cx));
+    }
+
+    /// Exports row `index` of the Patch menu to the clipboard or into a file.
+    pub(crate) fn choose_patch(
+        &mut self,
+        index: usize,
+        destination: Destination,
+        cx: &mut Context<Self>,
+    ) {
+        let request = self
+            .session(cx)
+            .and_then(|session| session.patch_menu_items().into_iter().nth(index))
+            .map(|item| item.request);
+        let Some(request) = request else {
+            return;
+        };
+        self.export_patch(request, destination, cx);
+    }
+
+    /// Exports what `request` names; Git writes the patch on the background.
+    pub(crate) fn export_patch(
+        &mut self,
+        request: ExportRequest,
+        destination: Destination,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.export_patch(id, request, destination, cx));
+    }
+
+    /// "Apply Patch…": asks for a file and shows what it would do.
+    pub(crate) fn apply_patch_file(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.choose_patch_file(id, cx));
+    }
+
+    /// ⌘/Ctrl+V outside a text field: the clipboard is offered as a patch.
+    pub(crate) fn paste_patch(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.paste_patch(id, cx));
+    }
+
+    /// Applies the patch on offer, or turns it into commits.
+    pub(crate) fn import_patch(&mut self, mode: ImportMode, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.import_patch(id, mode, cx));
+    }
+
+    /// Closes the patch dialog without applying anything.
+    pub(crate) fn close_patch_import(&mut self, cx: &mut Context<Self>) {
+        let id = self.window;
+        self.with_app(cx, |app, cx| app.close_patch_import(id, cx));
+    }
+
     /// Queues a rule of `kind` for the marked or selected files; the menu it
     /// was chosen from closes, so the focus goes back to the column.
     pub(crate) fn choose_ignore(
@@ -2597,6 +2692,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &StageLines, _, cx| view.stage_lines(cx)))
             .on_action(cx.listener(|view, _: &UnstageLines, _, cx| view.unstage_lines(cx)))
             .on_action(cx.listener(|view, _: &ConfirmGo, _, cx| view.confirm_go(cx)))
+            .on_action(cx.listener(|view, _: &ExportPatch, _, cx| view.toggle_patch_menu(cx)))
+            .on_action(cx.listener(|view, _: &ApplyPatch, _, cx| view.apply_patch_file(cx)))
+            .on_action(cx.listener(|view, _: &PastePatch, _, cx| view.paste_patch(cx)))
             .on_action(
                 cx.listener(|view, _: &CycleFocus, window, cx| view.cycle_focus(1, window, cx)),
             )
@@ -2634,9 +2732,10 @@ impl Render for Workspace {
             )
             // The palette goes last so it paints over everything, dimmed
             // backdrop included; a question waiting for its answer goes over
-            // even the palette.
+            // even the palette, and a patch waiting to be applied over that.
             .children(palette_open.then(|| render_palette(self, window, cx)))
             .children(confirm_dialog::render_confirm(self, cx))
+            .children(patch_dialog::render_patch_dialog(self, cx))
     }
 }
 

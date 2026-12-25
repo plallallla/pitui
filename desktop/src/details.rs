@@ -10,6 +10,7 @@ use pitui_git::desktop::{ChangeKind, Details, FileChange};
 
 use std::rc::Rc;
 
+use crate::patch_menu;
 use crate::state::{self, Copied, DetailsPage, Session};
 use crate::theme;
 use crate::viewer;
@@ -162,6 +163,11 @@ fn commit_body(
             "open-review",
             "Open in Window",
             cx.listener(|view, _, _, cx| view.open_review(cx)),
+        ))
+        .child(patch_menu::patch_button(
+            view,
+            session.patch_menu_open(),
+            cx,
         ));
     let content: AnyElement = match (session.details(), session.details_failure()) {
         (Some(details), _) if session.details_page() == DetailsPage::Commit => {
@@ -303,6 +309,11 @@ fn comparison_body(
             "clear-compare",
             "× Close",
             cx.listener(|view, _, _, cx| view.clear_compare(cx)),
+        ))
+        .child(patch_menu::patch_button(
+            view,
+            session.patch_menu_open(),
+            cx,
         ));
     let content: AnyElement = match (session.comparison(), session.comparison_failure()) {
         (Some(comparison), _) if session.details_page() == DetailsPage::Commit => {

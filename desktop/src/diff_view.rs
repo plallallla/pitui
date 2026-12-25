@@ -36,7 +36,7 @@ const MONO: &str = if cfg!(target_os = "macos") {
     "Consolas"
 };
 /// Height of the strip above the patch.
-const HEADER_HEIGHT: f32 = 32.0;
+pub(crate) const HEADER_HEIGHT: f32 = 32.0;
 /// Width of the `+`/`-` marker column of a row.
 const MARKER_WIDTH: f32 = 16.0;
 /// Padding a line-number cell keeps around its digits.

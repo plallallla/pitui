@@ -20,6 +20,7 @@ use pitui_git::desktop::search::SearchHit;
 use crate::changes;
 use crate::details;
 use crate::keys::RemoveSearchHit;
+use crate::patch_menu;
 use crate::search_state::{self, SEARCH_LIMIT, SearchField, SearchState};
 use crate::state::{self, DetailsPage, Session};
 use crate::text_input;
@@ -687,6 +688,11 @@ fn hit_details(
             "hit-open-review",
             "Open in Window",
             cx.listener(|view, _, _, cx| view.open_review(cx)),
+        ))
+        .child(patch_menu::patch_button(
+            view,
+            session.patch_menu_open(),
+            cx,
         ));
     let shown = session.details().filter(|details| details.oid.0 == hit.oid);
     let content: AnyElement = match (shown, session.details_failure()) {

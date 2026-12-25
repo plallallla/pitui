@@ -46,7 +46,10 @@ actions!(
         StageLines,
         UnstageLines,
         ConfirmGo,
-        RemoveSearchHit
+        RemoveSearchHit,
+        ExportPatch,
+        ApplyPatch,
+        PastePatch
     ]
 );
 
@@ -96,6 +99,9 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("StageLines", "cmd-s", "ctrl-s"),
     ("UnstageLines", "cmd-alt-s", "ctrl-alt-s"),
     ("ConfirmGo", "cmd-enter", "ctrl-enter"),
+    ("ExportPatch", "cmd-shift-e", "ctrl-shift-e"),
+    ("ApplyPatch", "cmd-alt-p", "ctrl-alt-p"),
+    ("PastePatch", "cmd-v", "ctrl-v"),
 ];
 
 /// The keys `action` of [`BINDINGS`] is bound to on this platform; `""` for a
@@ -158,6 +164,9 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(keys("StageLines"), StageLines, None),
         KeyBinding::new(keys("UnstageLines"), UnstageLines, None),
         KeyBinding::new(keys("ConfirmGo"), ConfirmGo, None),
+        KeyBinding::new(keys("ExportPatch"), ExportPatch, None),
+        KeyBinding::new(keys("ApplyPatch"), ApplyPatch, None),
+        KeyBinding::new(keys("PastePatch"), PastePatch, None),
         // Space stages or unstages the selected files where the file column of
         // the Local Changes pane has the focus — the only element that carries
         // the `FileColumn` context. Everywhere else the key stays free for the
@@ -174,9 +183,11 @@ pub fn install(cx: &mut App) {
     // is among them because the file column's own filter field sits inside the
     // `FileColumn` context, where the key would otherwise stage; the deeper
     // `TextInput` context outranks it. Delete is among them for the same
-    // reason, for the search form beside the results list.
+    // reason, for the search form beside the results list, and so is the
+    // paste shortcut: in a field it always inserts text, and only outside one
+    // does it offer the clipboard as a patch.
     #[cfg(target_os = "macos")]
-    let field_keys: [&str; 10] = [
+    let field_keys: [&str; 11] = [
         "escape",
         "left",
         "right",
@@ -187,9 +198,10 @@ pub fn install(cx: &mut App) {
         "cmd-c",
         "cmd-left",
         "cmd-right",
+        "cmd-v",
     ];
     #[cfg(not(target_os = "macos"))]
-    let field_keys: [&str; 10] = [
+    let field_keys: [&str; 11] = [
         "escape",
         "left",
         "right",
@@ -200,6 +212,7 @@ pub fn install(cx: &mut App) {
         "ctrl-c",
         "alt-left",
         "alt-right",
+        "ctrl-v",
     ];
     bindings.extend(
         field_keys

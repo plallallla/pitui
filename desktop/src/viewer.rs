@@ -1,6 +1,7 @@
 //! The diff viewer the Changes page of the details pane and the Local Changes
-//! pane share: the file column beside the patch of the selected file, and
-//! the find bar over the patch while a find is open.
+//! pane share: the file column beside the patch of the selected file, the
+//! find bar over the patch while a find is open, and the Patch menu over the
+//! column while it is open.
 
 use std::{ops::Range, rc::Rc};
 
@@ -9,6 +10,7 @@ use gpui::{App, Context, Div, Window, canvas, div, prelude::*, px};
 use crate::diff_state::DiffRow;
 use crate::diff_view::{self, DiffAction, RowSource};
 use crate::file_column::render_file_column;
+use crate::patch_menu;
 use crate::state::Session;
 use crate::text_input;
 use crate::theme;
@@ -42,6 +44,7 @@ fn patch_column(
     let diff_focus = view.diff_focus();
     let bounds_cell = view.diff_bounds_cell();
     let find_open = session.find_open();
+    let patch_menu_open = session.patch_menu_open();
     let input = session.find_input().clone();
     let find_focus = view.find_focus();
     let rows = view.rows_source();
@@ -86,6 +89,16 @@ fn patch_column(
                  cx: &mut Context<Workspace>| view.find_key(keystroke, window, cx),
             );
             this.child(diff_view::render_find_bar(&diff, field, on_action, cx))
+        })
+        // The menu goes last, so it drops over the patch under the strip
+        // instead of pushing it down.
+        .when(patch_menu_open, |this| {
+            this.child(
+                patch_menu::render_patch_menu(session, cx)
+                    .absolute()
+                    .top(px(diff_view::HEADER_HEIGHT))
+                    .right(px(0.0)),
+            )
         })
 }
 

@@ -75,6 +75,12 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ),
     ("CopyAuthor", "Copy Author", "The selected commit's author"),
     (
+        "ExportPatch",
+        "Export Patch",
+        "Copy or save a patch of what is on screen",
+    ),
+    ("ApplyPatch", "Apply Patch…", "Choose a patch file to apply"),
+    (
         "QuickBranch",
         "Go to Branch…",
         "Locate a branch in the history",

@@ -10,6 +10,9 @@ use std::{fmt, path::PathBuf};
 
 use pitui_core::CommitHash;
 use pitui_git::GitFailure;
+use pitui_git::desktop::patch_io::{
+    self, ChosenLines, CommitRange, Exported, PatchError, PatchPreview,
+};
 use pitui_git::desktop::{
     CommitContext, CommitError, CommitReport, CommitRequest, Comparison, Details, DiffEnd,
     HistoryPage, InitError, InitOptions, InitReport, MAX_PATCH_BYTES, PatchOptions, PatchText,
@@ -28,6 +31,7 @@ use pitui_git::desktop::select::SelectionError;
 use pitui_git::desktop::patch as patches;
 
 use crate::diff_state::PatchRequest;
+use crate::patches::ExportRequest;
 use crate::state::{LoadRequest, PageRequest, WriteJob};
 
 /// Resolves the repository and worktree identity of `cwd`; see
@@ -58,8 +62,8 @@ pub async fn load(request: LoadRequest) -> Result<Snapshot, GitFailure> {
     }
 }
 
-/// What a write could not do: a Git that failed, or a selection of lines that
-/// could not be applied as it was chosen.
+/// What a write could not do: a Git that failed, a selection of lines that
+/// could not be applied as it was chosen, or a patch Git would not take.
 ///
 /// A selection that failed inside its own Git call stays a selection failure:
 /// the lines were what was refused, not the command, and the session clears
@@ -70,6 +74,9 @@ pub enum WriteFailure {
     Git(GitFailure),
     /// The lines were refused before or by `git apply`.
     Selection(SelectionError),
+    /// The patch was refused before anything was written, or a `git am` that
+    /// failed midway and was aborted.
+    Patch(PatchError),
 }
 
 impl fmt::Display for WriteFailure {
@@ -77,6 +84,7 @@ impl fmt::Display for WriteFailure {
         match self {
             Self::Git(failure) => write!(formatter, "{failure}"),
             Self::Selection(error) => write!(formatter, "{error}"),
+            Self::Patch(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -94,6 +102,13 @@ impl From<SelectionError> for WriteFailure {
     /// The lines were what was refused, whatever Git said about them.
     fn from(error: SelectionError) -> Self {
         Self::Selection(error)
+    }
+}
+
+impl From<PatchError> for WriteFailure {
+    /// A patch's refusal is its own, whatever Git said about it.
+    fn from(error: PatchError) -> Self {
+        Self::Patch(error)
     }
 }
 
@@ -146,7 +161,65 @@ pub async fn run_write(root: PathBuf, job: WriteJob) -> Result<WriteOutcome, Wri
                 backup: report.backup,
             })
         }
+        WriteJob::Patch { patch, mode } => {
+            let report = patch_io::import(&root, &patch, mode)?;
+            Ok(WriteOutcome {
+                message: report.message,
+                backup: None,
+            })
+        }
     }
+}
+
+/// Writes the patch `request` names, as Git writes it from the repository at
+/// `root`: a file between two ends, the chosen lines of that file, the whole
+/// working tree, one commit or a range of commits. Nothing is taken from the
+/// viewer, so the patch is never a truncated or re-flowed one; see
+/// [`pitui_git::desktop::patch_io`].
+pub async fn export(root: PathBuf, request: ExportRequest) -> Result<Exported, PatchError> {
+    match &request {
+        ExportRequest::File { target, options } => patch_io::export_file(
+            &root,
+            &target.base,
+            &target.target,
+            &target.entry.path,
+            options,
+        ),
+        ExportRequest::Selection {
+            target,
+            options,
+            selection,
+            fingerprint,
+        } => patch_io::export_selection(
+            &root,
+            &ChosenLines {
+                base: target.base.clone(),
+                target: target.target.clone(),
+                path: target.entry.path.clone(),
+                options: *options,
+                selection: selection.clone(),
+                fingerprint: *fingerprint,
+            },
+        ),
+        ExportRequest::WorkingTree => patch_io::export_worktree(&root),
+        ExportRequest::Commit { oid, .. } => {
+            patch_io::export_commits(&root, &CommitRange::One(oid.clone()))
+        }
+        ExportRequest::Range { base, tip } => patch_io::export_commits(
+            &root,
+            &CommitRange::Since {
+                base: base.clone(),
+                tip: tip.clone(),
+            },
+        ),
+    }
+}
+
+/// Asks Git what the `patch` would do to the worktree at `root` — which paths,
+/// which lines, whether it applies, and whether it would go through `git am`
+/// — before anything is written; see [`pitui_git::desktop::patch_io::inspect`].
+pub async fn preview(root: PathBuf, patch: Vec<u8>) -> Result<PatchPreview, PatchError> {
+    patch_io::inspect(&root, &patch)
 }
 
 /// What [`load_with_context`] brought back: the snapshot, and the commit

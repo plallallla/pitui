@@ -450,7 +450,7 @@ fn strip_present(path: String, prefix: &str) -> String {
 
 /// Removes the quotes of a C-style quoted path and decodes its escapes; the
 /// octal escapes hold raw bytes, so they are joined before decoding as UTF-8.
-fn unquote_path(raw: &str) -> String {
+pub fn unquote_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     if !(bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"') {
         return raw.to_string();

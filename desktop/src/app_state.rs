@@ -4,7 +4,11 @@
 //! the generation and commit it was requested for, so a closed tab, a tab
 //! moved between windows or a superseded request can never receive stale data.
 
-use std::{collections::HashMap, path::PathBuf, time::Instant};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use gpui::{
     App, AppContext as _, Bounds, ClipboardItem, Context, Entity, PathPromptOptions,
@@ -13,6 +17,7 @@ use gpui::{
 };
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
+use pitui_git::desktop::patch_io::{Exported, ImportMode, PatchError};
 use pitui_git::desktop::{
     CommitContext, CommitError, CommitReport, DiffEnd, HistoryPage, discard::RestoreTarget,
     discovery::Repository, select::SelectionSide,
@@ -25,6 +30,7 @@ use crate::file_tree::{FileSort, FileView};
 use crate::git_io;
 use crate::manager::Manager;
 use crate::manager_window::ManagerWindow;
+use crate::patches::{self, Destination, ExportRequest};
 use crate::search_state::{SEARCH_LIMIT, SearchEdit, SearchField, SearchRequest};
 use crate::state::{
     self, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome,
@@ -1238,6 +1244,270 @@ impl AppState {
         cx.notify();
     }
 
+    /// Exports what `request` names from the active tab's repository — Git
+    /// writes the patch, never the viewer — to `destination`: the clipboard
+    /// takes it as text, a file is asked for first, named after what is
+    /// exported, and written where the user said. The Patch menu closes with
+    /// the choice.
+    pub(crate) fn export_patch(
+        &mut self,
+        window: WindowId,
+        request: ExportRequest,
+        destination: Destination,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self
+            .session(window)
+            .and_then(Session::root)
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        if let Some(tab) = self.active_tab(window)
+            && let Some(session) = self.session_mut(tab)
+        {
+            session.set_patch_menu_open(false);
+        }
+        let name = patches::suggested_name(&request, &root);
+        let task = cx.background_spawn(git_io::export(root, request));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                app.accept_patch_export(window, outcome, destination, &name, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Hands an exported patch to the clipboard, or asks where to save it and
+    /// writes it there; what Git refused to export is said in the notice.
+    fn accept_patch_export(
+        &mut self,
+        window: WindowId,
+        outcome: Result<Exported, PatchError>,
+        destination: Destination,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let exported = match outcome {
+            Ok(exported) => exported,
+            Err(error) => {
+                self.notify(window, &error.to_string(), cx);
+                return;
+            }
+        };
+        if destination == Destination::Clipboard {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                String::from_utf8_lossy(&exported.bytes).into_owned(),
+            ));
+            self.notify(window, "Copied the patch to the clipboard.", cx);
+            return;
+        }
+        let Some(root) = self
+            .session(window)
+            .and_then(Session::root)
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        let answer = cx.prompt_for_new_path(&root, Some(name));
+        cx.spawn(async move |this, cx| {
+            let picked = match answer.await {
+                Ok(Ok(Some(path))) => Some(path),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    _ = this.update(cx, |app, cx| {
+                        app.notify(
+                            window,
+                            &format!("Could not read the save dialog: {error}"),
+                            cx,
+                        )
+                    });
+                    None
+                }
+                Err(error) => {
+                    _ = this.update(cx, |app, cx| {
+                        app.notify(
+                            window,
+                            &format!("Could not read the save dialog: {error}"),
+                            cx,
+                        )
+                    });
+                    None
+                }
+            };
+            let Some(path) = picked else {
+                return;
+            };
+            let shown = display_path(&path);
+            let written = cx
+                .background_spawn(async move {
+                    std::fs::write(&path, &exported.bytes)
+                        .map_err(|error| format!("{}: {error}", path.display()))
+                })
+                .await;
+            _ = this.update(cx, |app, cx| match written {
+                Ok(()) => {
+                    app.notify(window, &format!("Saved the patch to {shown}."), cx);
+                }
+                Err(error) => app.notify(window, &error, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// "Apply Patch…": asks for a patch file and offers it for import.
+    pub(crate) fn choose_patch_file(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a patch".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = match answer.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    _ = this.update(cx, |app, cx| {
+                        app.notify(
+                            window,
+                            &format!("Could not read the file picker: {error}"),
+                            cx,
+                        )
+                    });
+                    None
+                }
+                Err(error) => {
+                    _ = this.update(cx, |app, cx| {
+                        app.notify(
+                            window,
+                            &format!("Could not read the file picker: {error}"),
+                            cx,
+                        )
+                    });
+                    None
+                }
+            };
+            if let Some(path) = picked {
+                _ = this.update(cx, |app, cx| app.offer_patch_file(window, path, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Offers the patch file at `path` — picked or dropped — for import: read
+    /// in the background, then asked of Git.
+    pub(crate) fn offer_patch_file(
+        &mut self,
+        window: WindowId,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_spawn(async move {
+            let read = patches::read_patch_file(&path);
+            (path, read)
+        });
+        cx.spawn(async move |this, cx| {
+            let (path, read) = task.await;
+            _ = this.update(cx, |app, cx| match read {
+                Ok(bytes) => app.open_patch_import(window, path.display().to_string(), bytes, cx),
+                Err(error) => app.notify(window, &error, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Offers `bytes` from `source` for import and asks Git what they would
+    /// do; the dialog shows the answer once it lands.
+    pub(crate) fn open_patch_import(
+        &mut self,
+        window: WindowId,
+        source: String,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if bytes.len() > patches::MAX_PATCH_BYTES {
+            self.notify(
+                window,
+                &format!(
+                    "The patch is larger than the {} MiB Git is asked to read.",
+                    patches::MAX_PATCH_BYTES / (1024 * 1024)
+                ),
+                cx,
+            );
+            return;
+        }
+        if !self
+            .session_mut(tab)
+            .is_some_and(|session| session.open_patch_import(source, bytes))
+        {
+            return;
+        }
+        self.run_patch_preview(tab, cx);
+        cx.notify();
+    }
+
+    /// Asks Git what the patch on offer would do to the repository; the
+    /// answer lands in the dialog.
+    fn run_patch_preview(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some((root, patch)) = self.session_mut(tab).and_then(|session| {
+            Some((
+                session.root()?.to_path_buf(),
+                session.patch_import()?.bytes.clone(),
+            ))
+        }) else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::preview(root, patch));
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                let shown = app.session_mut(tab).is_some_and(|session| {
+                    session.set_patch_preview(outcome.map_err(|error| error.to_string()))
+                });
+                if shown {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Closes the import dialog without applying anything.
+    pub(crate) fn close_patch_import(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_session_action(window, Session::close_patch_import, cx);
+    }
+
+    /// Applies the patch on offer, or turns it into commits, when Git said it
+    /// goes through: the dialog closes and the queue runs the write.
+    pub(crate) fn import_patch(
+        &mut self,
+        window: WindowId,
+        mode: ImportMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_write_action(window, |session| session.import_patch(mode), cx);
+    }
+
+    /// ⌘/Ctrl+V outside a text field: the clipboard is offered as a patch when
+    /// it holds one, and the notice says when it holds none.
+    pub(crate) fn paste_patch(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|text| patches::looks_like_patch(text));
+        let Some(text) = text else {
+            self.notify(window, "The clipboard holds no patch.", cx);
+            return;
+        };
+        self.open_patch_import(window, "Clipboard".to_string(), text.into_bytes(), cx);
+    }
+
     /// Folds or opens the details pane; a held preview ends with it.
     pub(crate) fn toggle_details(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
@@ -1439,10 +1709,11 @@ impl AppState {
     }
 
     /// Escape answers a waiting question with no first — nothing runs and the
-    /// chosen lines stay — then closes the Ignore menu, then the file filter,
-    /// then the find field, then clears the comparison, then a held preview,
-    /// then the chosen lines, then the notice, so one key steps back through
-    /// whatever is on top.
+    /// chosen lines stay — then closes the patch waiting for import, then the
+    /// Patch menu, then the Ignore menu, then the file filter, then the find
+    /// field, then clears the comparison, then a held preview, then the chosen
+    /// lines, then the notice, so one key steps back through whatever is on
+    /// top.
     pub(crate) fn escape(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
             return;
@@ -1453,6 +1724,8 @@ impl AppState {
         };
         let mut moved = false;
         if session.cancel_confirm()
+            || session.close_patch_import()
+            || session.set_patch_menu_open(false)
             || session.set_ignore_open(false)
             || session.set_file_filter_open(false)
             || session.set_find_open(false)
@@ -2293,6 +2566,24 @@ impl AppState {
         if self
             .session_mut(tab)
             .is_some_and(|session| session.set_ignore_open(open))
+        {
+            cx.notify();
+        }
+    }
+
+    /// Opens or closes the Patch menu over the viewer.
+    pub(crate) fn set_patch_menu_open(
+        &mut self,
+        window: WindowId,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_patch_menu_open(open))
         {
             cx.notify();
         }

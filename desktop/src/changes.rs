@@ -8,6 +8,7 @@ use gpui::{ClickEvent, Context, Div, Stateful, Window, canvas, div, prelude::*, 
 use crate::commit_pane;
 use crate::details;
 use crate::ignore_menu;
+use crate::patch_menu;
 use crate::state::{ChangeGroup, Session};
 use crate::theme;
 use crate::viewer;
@@ -168,6 +169,11 @@ fn header(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
             view,
             session.can_ignore_selected(),
             menu_open,
+            cx,
+        ))
+        .child(patch_menu::patch_button(
+            view,
+            session.patch_menu_open(),
             cx,
         ))
         .children(session.write_in_flight().then(|| {
