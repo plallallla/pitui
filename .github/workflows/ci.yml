@@ -34,10 +34,35 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    # The Windows runner spawns every Git process of the suite slowly: the
-    # full run takes well over twenty minutes there, under two on Ubuntu.
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Select stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - name: Run all tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --all-targets 2>&1 | tee test-output.txt
+      - name: Run documentation tests
+        run: cargo test --workspace --doc
+
+  test-windows:
+    name: Test (windows-latest, part ${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    runs-on: windows-latest
+    # The Windows runner starts every Git process of the suite slowly: the
+    # whole suite takes the better part of an hour there, so the test programs
+    # run in three parts, each on its own runner, one program at a time with a
+    # time limit, and every program's time is reported as an annotation.
     timeout-minutes: 45
     steps:
       - name: Check out repository
@@ -47,15 +72,44 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
       - name: Run all tests
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --all-targets 2>&1 | tee test-output.txt
-      - name: Run all tests (Windows)
-        if: runner.os == 'Windows'
         shell: pwsh
-        run: cargo test --workspace --all-targets 2>&1 | Tee-Object -FilePath test-output.txt; exit $LASTEXITCODE
+        run: |
+          cargo test --workspace --all-targets --no-run --message-format=json 2>&1 |
+            ForEach-Object { $_ | ConvertFrom-Json -ErrorAction SilentlyContinue } |
+            Where-Object { $_.executable } |
+            Select-Object -ExpandProperty executable |
+            Sort-Object -Unique |
+            Set-Content -Path executables.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $part = ${{ matrix.part }} - 1
+          $index = 0
+          $failed = $false
+          foreach ($exe in Get-Content executables.txt) {
+            $mine = ($index % 3) -eq $part
+            $index++
+            if (-not $mine) { continue }
+            $name = [IO.Path]::GetFileName($exe)
+            $info = [Diagnostics.ProcessStartInfo]::new($exe)
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            $info.UseShellExecute = $false
+            $info.WorkingDirectory = $PWD.Path
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $process = [Diagnostics.Process]::Start($info)
+            $out = $process.StandardOutput.ReadToEndAsync()
+            $err = $process.StandardError.ReadToEndAsync()
+            $timedOut = -not $process.WaitForExit(12 * 60 * 1000)
+            if ($timedOut) { $process.Kill($true) }
+            $process.WaitForExit()
+            $watch.Stop()
+            $seconds = [int]$watch.Elapsed.TotalSeconds
+            $verdict = if ($timedOut) { 'TIMEOUT' } elseif ($process.ExitCode -ne 0) { 'FAILED' } else { 'ok' }
+            Add-Content -Path test-output.txt -Value $out.Result, $err.Result
+            Write-Output "$name ${seconds}s $verdict"
+            Write-Output "::notice title=$name::${seconds}s $verdict"
+            if ($verdict -ne 'ok') { $failed = $true }
+          }
+          if ($failed) { exit 1 }
       # The anonymous API cannot read job logs, so the failing tests are also
       # put into a step summary and an annotation.
       - name: Report failing tests
@@ -71,8 +125,6 @@ jobs:
           summary=$(grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' \
             | sed 's/\r//g; s/%/%25/g' | tr '\n' ' ' | cut -c1-3800)
           echo "::error title=Failing tests::$summary"
-      - name: Run documentation tests
-        run: cargo test --workspace --doc
 
   desktop:
     name: Desktop client (${{ matrix.os }})
