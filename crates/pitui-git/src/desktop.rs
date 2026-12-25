@@ -10,13 +10,16 @@
 //! resolves repository and worktree identity before anything is loaded, and the
 //! modules that change anything are [`writes`], through [`writes::write`]
 //! alone, [`commit`], which creates commits, [`discard`], [`patch_io`] and
-//! [`ref_ops`], which move refs and the worktree.
+//! [`ref_ops`], which move refs and the worktree. [`ongoing`] reads what Git
+//! has in progress — a merge, a rebase, a cherry-pick, a revert, `git am` or
+//! a bisect started anywhere — and continues, skips or aborts it on request.
 
 pub mod blob;
 pub mod commit;
 pub mod discard;
 pub mod discovery;
 pub mod init;
+pub mod ongoing;
 pub mod patch;
 pub mod patch_io;
 pub mod ref_ops;
@@ -32,6 +35,10 @@ pub use commit::{
     CommitRequest, SigningConfig, commit, commit_context,
 };
 pub use init::{InitError, InitOptions, InitReport, init};
+pub use ongoing::{
+    Action, ActionError, Commit, Conflict, ConflictKind, Ongoing, Operation, Progress, Rebase,
+    Version, conflicts, execute, probe,
+};
 pub use patch::{
     MAX_PATCH_BYTES, PatchContext, PatchOptions, PatchText, file_sizes, patch, patch_with_limit,
     untracked, untracked_patch,
@@ -873,6 +880,9 @@ where
 /// The Git process every call of this module spawns: no repository environment
 /// of the caller, hardened against repository hooks, never spawning a console
 /// window, and with stdout and stderr piped. Stdin is left to the caller.
+/// Git never opens an editor from here: messages come in through `-F` or `-m`,
+/// and a `--continue` keeps the message Git prepared, so `GIT_EDITOR` is Git's
+/// own no-op editor whatever the caller's environment or configuration says.
 fn git_command(cwd: &Path, args: &[OsString]) -> Command {
     let mut command = Command::new("git");
     command
@@ -882,6 +892,7 @@ fn git_command(cwd: &Path, args: &[OsString]) -> Command {
         .args(args)
         .current_dir(cwd)
         .env("GIT_PAGER", "cat")
+        .env("GIT_EDITOR", ":")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
