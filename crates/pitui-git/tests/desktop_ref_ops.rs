@@ -233,7 +233,13 @@ fn git_refusal(error: &RefError) -> &GitFailure {
 /// real path of a worktree, macOS temp directories sit behind a symlink, and
 /// Windows canonical paths carry a prefix of their own.
 fn same_path(left: Option<&Path>, right: &Path) -> bool {
-    left.and_then(|left| fs::canonicalize(left).ok()) == fs::canonicalize(right).ok()
+    match (
+        left.and_then(|left| fs::canonicalize(left).ok()),
+        fs::canonicalize(right),
+    ) {
+        (Some(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 #[test]
