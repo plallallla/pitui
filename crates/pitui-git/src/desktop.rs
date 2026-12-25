@@ -20,6 +20,7 @@ pub mod init;
 pub mod patch;
 pub mod patch_io;
 pub mod ref_ops;
+pub mod remote_ops;
 pub mod scan;
 pub mod search;
 pub mod select;
