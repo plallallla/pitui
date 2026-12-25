@@ -5,11 +5,12 @@
 
 use std::{ops::Range, rc::Rc};
 
-use gpui::{App, Context, Div, Window, canvas, div, prelude::*, px};
+use gpui::{App, Context, Div, Size, Window, canvas, div, prelude::*, px};
 
 use crate::diff_state::DiffRow;
 use crate::diff_view::{self, DiffAction, RowSource};
 use crate::file_column::render_file_column;
+use crate::image_view::Images;
 use crate::patch_menu;
 use crate::state::Session;
 use crate::text_input;
@@ -49,6 +50,17 @@ fn patch_column(
     let find_focus = view.find_focus();
     let rows = view.rows_source();
     let lines = view.lines_source();
+    let images = Images {
+        image: session.image(),
+        gpu: view.image_cache(),
+        // The pictures get the column under the header, as it was last
+        // painted.
+        area: view.diff_bounds().map(|bounds| Size {
+            width: bounds.size.width,
+            height: bounds.size.height - px(diff_view::HEADER_HEIGHT),
+        }),
+        swipe_bounds: view.image_bounds_cell(),
+    };
     let on_action = |view: &mut Workspace,
                      action: DiffAction,
                      _: &mut Window,
@@ -74,7 +86,14 @@ fn patch_column(
             .size_full(),
         )
         .child(diff_view::render_diff(
-            &diff, &scrolls, window, lines, rows, on_action, cx,
+            &diff,
+            &scrolls,
+            window,
+            Some(images),
+            lines,
+            rows,
+            on_action,
+            cx,
         ))
         .when(find_open, |this| {
             let field = text_input::render_input(

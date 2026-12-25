@@ -8,7 +8,7 @@
 
 use std::{fmt, path::PathBuf};
 
-use pitui_core::CommitHash;
+use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
 use pitui_git::desktop::patch_io::{
     self, ChosenLines, CommitRange, Exported, PatchError, PatchPreview,
@@ -16,7 +16,9 @@ use pitui_git::desktop::patch_io::{
 use pitui_git::desktop::{
     CommitContext, CommitError, CommitReport, CommitRequest, Comparison, Details, DiffEnd,
     HistoryPage, InitError, InitOptions, InitReport, MAX_PATCH_BYTES, PatchOptions, PatchText,
-    RepoSummary, ScanError, ScanLimits, ScanOutcome, Snapshot, discard,
+    RepoSummary, ScanError, ScanLimits, ScanOutcome, Snapshot,
+    blob::{self, BlobRead},
+    discard,
     discovery::Repository,
     search::{SearchError, SearchOutcome, SearchQuery},
     select,
@@ -324,6 +326,19 @@ pub async fn patch(root: PathBuf, request: PatchRequest) -> Result<PatchText, Gi
         ignore_space: request.ignore_space,
     };
     patches::patch(&root, &target.base, &target.target, path, &options)
+}
+
+/// The bytes of one file on one end of a comparison, cut at `limit` bytes:
+/// what the image view decodes when a patch says nothing about the file. An
+/// end without the file is [`BlobRead::Missing`] and a file past the limit is
+/// reported by its size; see [`pitui_git::desktop::blob::read`].
+pub async fn blob(
+    root: PathBuf,
+    end: DiffEnd,
+    path: GitPath,
+    limit: usize,
+) -> Result<BlobRead, GitFailure> {
+    blob::read(&root, &end, &path, limit)
 }
 
 /// The commits of the worktree at `root` that match `query`; see

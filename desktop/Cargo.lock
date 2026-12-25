@@ -3458,11 +3458,14 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "image",
  "notify",
  "pitui-core",
  "pitui-git",
+ "pitui-image",
  "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
 ]
 
@@ -3471,6 +3474,13 @@ name = "pitui-git"
 version = "0.1.0"
 dependencies = [
  "pitui-core",
+]
+
+[[package]]
+name = "pitui-image"
+version = "0.1.0"
+dependencies = [
+ "image",
 ]
 
 [[package]]

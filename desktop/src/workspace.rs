@@ -2,13 +2,19 @@
 //! sidebar and the active pane. The Git state itself lives in [`AppState`],
 //! which every window shares; this view only reads it and forwards actions.
 
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Div, Entity, EntityInputHandler, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, KeyDownEvent, KeyUpEvent, Keystroke, Pixels, Point,
-    ScrollStrategy, Subscription, UTF16Selection, Window, WindowId as NativeWindowId, div,
-    prelude::*, px, rgb,
+    App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity, EntityInputHandler,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, KeyDownEvent, KeyUpEvent, Keystroke, Pixels,
+    Point, RenderImage, ScrollStrategy, Subscription, UTF16Selection, Window,
+    WindowId as NativeWindowId, div, prelude::*, px, rgb,
 };
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::{discard::RestoreTarget, select::SelectionSide};
@@ -21,6 +27,8 @@ use crate::diff_state::{DiffOptions, DiffTarget, next_context};
 use crate::diff_view::{self, DiffAction, DiffScrolls, wrap_columns};
 use crate::file_tree::FileRow;
 use crate::history::render_history;
+use crate::image_state::ImageMode;
+use crate::image_view::to_render_image;
 use crate::keys::{
     ApplyPatch, CloseTab, ConfirmGo, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus,
     CycleFocusBack, CycleLayout, Escape, ExportPatch, Find, FindNext, FindPrev, FoldAll, FoldMerge,
@@ -105,6 +113,14 @@ pub struct Workspace {
     /// The patch the column drew last, per tab: its scroll offset belongs to
     /// it until another patch is drawn.
     rendered_diff: Option<(TabId, DiffTarget)>,
+    /// Bounds of the swipe box of a binary file's pictures as last painted,
+    /// for the divider drag.
+    image_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The pictures on screen as the GPU takes them, by picture number: the
+    /// conversion runs off the UI thread and lands a frame later.
+    image_cache: HashMap<u64, Arc<RenderImage>>,
+    /// The pictures whose conversion is running, so none is started twice.
+    image_uploading: HashSet<u64>,
     /// Keeps the selected file on screen while the column is stepped through
     /// with the keyboard.
     file_scroll: gpui::UniformListScrollHandle,
@@ -155,6 +171,9 @@ impl Workspace {
             commit_first_line: Rc::new(Cell::new(0)),
             commit_menu_open: false,
             rendered_diff: None,
+            image_bounds: Rc::new(Cell::new(None)),
+            image_cache: HashMap::new(),
+            image_uploading: HashSet::new(),
             file_scroll: gpui::UniformListScrollHandle::new(),
             window,
             app,
@@ -317,6 +336,11 @@ impl Workspace {
     /// Bounds of the list/divider/details container as last painted.
     pub(crate) fn split_bounds(&self) -> Option<Bounds<Pixels>> {
         self.split_bounds.get()
+    }
+
+    /// Bounds of the patch column as last painted.
+    pub(crate) fn diff_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.diff_bounds.get()
     }
 
     pub(crate) fn split_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
@@ -1710,6 +1734,80 @@ impl Workspace {
             DiffAction::UnstageLines => self.unstage_lines(cx),
             DiffAction::DiscardLines => self.discard_lines(cx),
             DiffAction::ClearSelection => self.clear_selection(cx),
+            DiffAction::ImageMode(mode) => self.set_image_mode(mode, cx),
+            DiffAction::Swipe { fraction } => self.set_image_swipe(fraction, cx),
+            DiffAction::RetryImage => self.retry_image(cx),
+            DiffAction::RevealFile => self.reveal_selected_file(cx),
+        }
+    }
+
+    /// Shows the pictures of the binary file on screen in `mode`.
+    pub(crate) fn set_image_mode(&mut self, mode: ImageMode, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_image_mode(window, mode, cx));
+    }
+
+    /// Moves the divider of a swipe to `fraction` of the width from the left.
+    pub(crate) fn set_image_swipe(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_image_swipe(window, fraction, cx));
+    }
+
+    /// Asks for the pictures of the binary file on screen again.
+    pub(crate) fn retry_image(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.retry_image(window, cx));
+    }
+
+    /// Reveals the file on screen in the system's file manager.
+    pub(crate) fn reveal_selected_file(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.reveal_selected_file(window, cx));
+    }
+
+    /// The pictures on screen as the GPU takes them, by picture number.
+    pub(crate) fn image_cache(&self) -> &HashMap<u64, Arc<RenderImage>> {
+        &self.image_cache
+    }
+
+    /// The bounds of the swipe box as last painted, kept between frames.
+    pub(crate) fn image_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.image_bounds.clone()
+    }
+
+    /// Before the column is drawn: every picture on screen without a GPU copy
+    /// gets one, converted off the UI thread; the copies of pictures no longer
+    /// on screen are dropped, so a long session does not hold every picture it
+    /// showed.
+    fn prepare_images(&mut self, cx: &mut Context<Self>) {
+        let pictures = self
+            .session(cx)
+            .map(|session| session.image().pictures())
+            .unwrap_or_default();
+        let live: HashSet<u64> = pictures.iter().map(|picture| picture.id).collect();
+        self.image_cache.retain(|id, _| live.contains(id));
+        self.image_uploading.retain(|id| live.contains(id));
+        for picture in pictures {
+            if self.image_cache.contains_key(&picture.id)
+                || self.image_uploading.contains(&picture.id)
+            {
+                continue;
+            }
+            self.image_uploading.insert(picture.id);
+            let decoded = Arc::clone(&picture.decoded);
+            let id = picture.id;
+            let task = cx.background_spawn(async move { to_render_image(&decoded) });
+            cx.spawn(async move |this, cx| {
+                let rendered = task.await;
+                _ = this.update(cx, |view, cx| {
+                    view.image_uploading.remove(&id);
+                    if let Some(rendered) = rendered {
+                        view.image_cache.insert(id, rendered);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -2595,6 +2693,7 @@ impl Render for Workspace {
             self.set_previewing(false, cx);
         }
         self.sync_diff_view(window, cx);
+        self.prepare_images(cx);
         // The history pane may have been shown from outside the list, leaving
         // the focus in a pane that is gone; the list takes it back.
         if std::mem::take(&mut self.list_focus_pending) {

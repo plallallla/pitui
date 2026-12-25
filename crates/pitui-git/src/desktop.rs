@@ -11,6 +11,7 @@
 //! two modules that change anything are [`writes`], through [`writes::write`]
 //! alone, and [`commit`], which creates commits.
 
+pub mod blob;
 pub mod commit;
 pub mod discard;
 pub mod discovery;

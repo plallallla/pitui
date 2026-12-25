@@ -266,7 +266,7 @@ pub fn untracked_patch(root: &Path, path: &GitPath, limit: usize) -> Result<Patc
 /// climbs out of it and an absolute path replaces it outright. The paths of a
 /// comparison need no such check because Git resolves them inside the
 /// repository, but this patch reads the file system directly.
-fn refuse_outside_worktree(shown: &str, path: &GitPath) -> Result<(), GitFailure> {
+pub(super) fn refuse_outside_worktree(shown: &str, path: &GitPath) -> Result<(), GitFailure> {
     let inside = Path::new(&path.to_os_string())
         .components()
         .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
@@ -510,7 +510,7 @@ fn diff_output(
 /// The pathspec of `path` with the magic that keeps `*`, `?`, `[` and `\` of a
 /// file name literal; `--literal-pathspecs` is a global option, which Git
 /// rejects after `diff`.
-fn pathspec(path: &GitPath) -> OsString {
+pub(super) fn pathspec(path: &GitPath) -> OsString {
     let mut pathspec = OsString::from(":(literal)");
     pathspec.push(path.to_os_string());
     pathspec
@@ -531,7 +531,7 @@ fn end_size(root: &Path, end: &DiffEnd, path: &GitPath) -> Result<Option<u64>, G
 
 /// The tree an end is read through, for every end but the index and the
 /// working tree.
-fn tree_of(root: &Path, end: &DiffEnd) -> Result<Option<OsString>, GitFailure> {
+pub(super) fn tree_of(root: &Path, end: &DiffEnd) -> Result<Option<OsString>, GitFailure> {
     Ok(match end {
         DiffEnd::EmptyTree => Some(empty_tree(root)?),
         DiffEnd::Commit(_) | DiffEnd::Stash(_) => revision(end),
@@ -590,7 +590,7 @@ fn index_size(root: &Path, path: &GitPath) -> Result<Option<u64>, GitFailure> {
 
 /// Size of the blob `oid` names, which only complete object ids can make Git
 /// read.
-fn blob_size(root: &Path, oid: &str) -> Result<u64, GitFailure> {
+pub(super) fn blob_size(root: &Path, oid: &str) -> Result<u64, GitFailure> {
     let output = run(root, ["cat-file", "-s", oid])?;
     let size = lossy(strip_newline(&output.stdout));
     size.parse::<u64>().map_err(|_| {
@@ -642,7 +642,7 @@ fn tree_size(root: &Path, revision: &OsStr, path: &GitPath) -> Result<Option<u64
 }
 
 /// The NUL-separated records of a `-z` listing.
-fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty())
@@ -650,7 +650,7 @@ fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// Splits one record of a `-z` listing into its fields and the raw path Git
 /// prints after a tab.
-fn split_record(record: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(super) fn split_record(record: &[u8]) -> Option<(&[u8], &[u8])> {
     let tab = record.iter().position(|byte| *byte == b'\t')?;
     Some((&record[..tab], &record[tab + 1..]))
 }
@@ -745,7 +745,7 @@ fn read_diff(root: &Path, args: &[OsString], limit: usize) -> Result<DiffOutput,
 
 /// Reads until EOF or until `limit + 1` bytes have arrived, and reports whether
 /// there was more; nothing beyond that first extra byte is read.
-fn read_up_to<R: Read>(reader: &mut R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+pub(super) fn read_up_to<R: Read>(reader: &mut R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     while bytes.len() <= limit {

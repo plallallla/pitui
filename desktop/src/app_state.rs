@@ -28,6 +28,8 @@ use crate::diff_view::DiffScrolls;
 use crate::drafts::{self, Drafts};
 use crate::file_tree::{FileSort, FileView};
 use crate::git_io;
+use crate::image_io;
+use crate::image_state::{CompositeParts, ImageMode, ImageRequest};
 use crate::manager::Manager;
 use crate::manager_window::ManagerWindow;
 use crate::patches::{self, Destination, ExportRequest};
@@ -1827,15 +1829,187 @@ impl AppState {
     }
 
     /// Requests the patch of the selected file unless it is already on screen
-    /// or already in flight for it.
+    /// or already in flight for it, and keeps the pictures of a binary file in
+    /// step with what the patch says about it.
     fn sync_patch(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let request = self.session_mut(tab).and_then(Session::begin_patch);
+        if let Some(request) = request {
+            self.run_patch(tab, request, cx);
+        }
+        self.sync_image(tab, cx);
+    }
+
+    /// Brings the pictures of a binary file on screen, or clears them when the
+    /// file on screen is text, and runs whatever jobs the view queued.
+    fn sync_image(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        if let Some(session) = self.session_mut(tab) {
+            session.begin_image();
+        }
+        self.run_image_requests(tab, cx);
+    }
+
+    /// Drains the jobs the image view queued, each on the background executor;
+    /// a response applies the layers or the load and the next job is looked
+    /// for, as a landed load queues the layers of the current mode.
+    fn run_image_requests(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        loop {
+            let Some(session) = self.session_mut(tab) else {
+                return;
+            };
+            let Some(request) = session.take_image_request() else {
+                return;
+            };
+            let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+                return;
+            };
+            let parts = session.image_parts();
+            match &request {
+                ImageRequest::Load { target, .. } => {
+                    self.run_image_load(tab, root, request.clone(), target.clone(), cx)
+                }
+                ImageRequest::Composite { mode, .. } => {
+                    let Some(parts) = parts else {
+                        return;
+                    };
+                    self.run_image_composite(tab, request.clone(), parts, *mode, cx)
+                }
+            }
+        }
+    }
+
+    /// Reads and decodes both ends of `target` off the UI thread; a late
+    /// answer is dropped by the session.
+    fn run_image_load(
+        &mut self,
+        tab: TabId,
+        root: PathBuf,
+        request: ImageRequest,
+        target: DiffTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_spawn(image_io::load(root, target));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                let Some(session) = app.session_mut(tab) else {
+                    return;
+                };
+                if session.apply_image_load(&request, outcome) {
+                    app.run_image_requests(tab, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Builds the layers of `mode` from the pictures on screen off the UI
+    /// thread; a late answer is dropped by the session.
+    fn run_image_composite(
+        &mut self,
+        tab: TabId,
+        request: ImageRequest,
+        parts: CompositeParts,
+        mode: ImageMode,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx
+            .background_spawn(async move { image_io::composite(parts.0, parts.1, parts.2, mode) });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let layers = task.await;
+            _ = this.update(cx, |app, cx| {
+                let Some(session) = app.session_mut(tab) else {
+                    return;
+                };
+                if session.apply_image_layers(&request, layers) {
+                    app.run_image_requests(tab, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows the pictures of the binary file on screen in `mode`; the layers
+    /// the mode needs are requested when they are not on screen.
+    pub(crate) fn set_image_mode(
+        &mut self,
+        window: WindowId,
+        mode: ImageMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_image_mode(mode));
+        if changed {
+            self.run_image_requests(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Moves the divider of a swipe to `fraction` of the width from the left.
+    pub(crate) fn set_image_swipe(
+        &mut self,
+        window: WindowId,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_image_swipe(fraction));
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Asks for the pictures of the file on screen again after Git failed.
+    pub(crate) fn retry_image(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if let Some(session) = self.session_mut(tab) {
+            session.retry_image();
+        }
+        self.run_image_requests(tab, cx);
+        cx.notify();
+    }
+
+    /// Reveals the file on screen in Finder or Explorer when the working tree
+    /// has it; otherwise the status bar says it does not.
+    pub(crate) fn reveal_selected_file(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
         let Some(session) = self.session_mut(tab) else {
             return;
         };
-        let Some(request) = session.begin_patch() else {
+        let Some(target) = session.diff().target() else {
             return;
         };
-        self.run_patch(tab, request, cx);
+        let Some(root) = session.root() else {
+            return;
+        };
+        let path = root.join(target.entry.path.to_os_string());
+        let notice =
+            (!path.is_file()).then(|| String::from("The file is not in the working tree."));
+        if notice.is_none() {
+            cx.reveal_path(&path);
+        }
+        let _ = session;
+        if let Some(notice) = notice {
+            if let Some(session) = self.session_mut(tab) {
+                session.set_notice(Some(notice));
+            }
+            cx.notify();
+        }
     }
 
     /// Runs one patch request; a late answer is dropped by the session.
@@ -1855,6 +2029,8 @@ impl AppState {
                     return;
                 };
                 if session.apply_patch(&request, outcome) {
+                    let _ = session;
+                    app.sync_image(tab, cx);
                     cx.notify();
                 }
             });

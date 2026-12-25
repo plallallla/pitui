@@ -21,6 +21,8 @@ use crate::diff_state::{
     DiffCell, DiffLayout, DiffOptions, DiffRow, DiffView, FindState, NoNewline,
 };
 use crate::file_tree::FileEntry;
+use crate::image_state::{ImageMode, ImageStatus};
+use crate::image_view::{self, Images};
 use crate::selection::{Ops, Selection};
 use crate::syntax::{Scope, Span};
 use crate::theme;
@@ -115,7 +117,7 @@ impl DiffScrolls {
 
 /// What the host does about a control of the column: it applies the change to
 /// its `DiffView` and repaints.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DiffAction {
     ToggleLayout,
     CycleContext,
@@ -163,6 +165,16 @@ pub enum DiffAction {
     DiscardLines,
     /// The selection strip's close button: the choice is forgotten.
     ClearSelection,
+    /// The header of a binary file's pictures: show them in `mode`.
+    ImageMode(ImageMode),
+    /// The divider of a swipe moved to `fraction` of the width from the left.
+    Swipe {
+        fraction: f32,
+    },
+    /// The pictures of the binary file are asked for again after Git failed.
+    RetryImage,
+    /// The file on screen is revealed in the system's file manager.
+    RevealFile,
 }
 
 /// Reads the rows of the visible range out of the host view while the list
@@ -211,7 +223,7 @@ pub fn line_click(event: &MouseDownEvent) -> (bool, bool) {
 
 /// The host callback every control of the column reports its [`DiffAction`]
 /// to, shared by the controls through an `Rc`.
-type OnAction<V> = Rc<dyn Fn(&mut V, DiffAction, &mut Window, &mut Context<V>)>;
+pub(crate) type OnAction<V> = Rc<dyn Fn(&mut V, DiffAction, &mut Window, &mut Context<V>)>;
 
 /// What the gutters of the rows share: where a press on one is held until the
 /// release, and where every action of the rows goes.
@@ -254,14 +266,18 @@ struct Sources<V: 'static> {
 /// * `scrolls`, which it keeps between frames and consults for the per-file
 ///   scroll memory: `scroll_row()` to remember the position, `scroll_to_row`
 ///   to restore it or to jump to a hunk or a find match, and the gutter a
-///   press is held on while a selection is dragged.
+///   press is held on while a selection is dragged;
+/// * `images`, what a binary file's pictures are drawn with — `None` where
+///   the host keeps none, in which case a binary file gets a word only.
 ///
 /// The find bar is a separate [`render_find_bar`] the host overlays when its
 /// find field is open.
+#[allow(clippy::too_many_arguments)]
 pub fn render_diff<V: 'static>(
     diff: &DiffView,
     scrolls: &DiffScrolls,
     window: &Window,
+    images: Option<Images<'_>>,
     lines: LineSource<V>,
     row_source: RowSource<V>,
     on_action: impl Fn(&mut V, DiffAction, &mut Window, &mut Context<V>) + 'static,
@@ -291,8 +307,21 @@ pub fn render_diff<V: 'static>(
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .child(header_strip(diff, sources.gutter.on_action.clone(), cx))
-        .child(rows_area(diff, scrolls, &sources, options, metrics, cx))
+        .child(header_strip(
+            diff,
+            images.as_ref(),
+            sources.gutter.on_action.clone(),
+            cx,
+        ))
+        .child(rows_area(
+            diff,
+            images.as_ref(),
+            scrolls,
+            &sources,
+            options,
+            metrics,
+            cx,
+        ))
 }
 
 /// The find bar that floats over the patch: the field the host renders and
@@ -486,8 +515,14 @@ fn newline_mark(rows: &[DiffRow], sides: NoNewline, layout: DiffLayout) -> Newli
 }
 
 /// The strip above the patch: the file and what happened to it, the notices of
-/// its patch, and the options that shape the rows.
-fn header_strip<V: 'static>(diff: &DiffView, on_action: OnAction<V>, cx: &Context<V>) -> Div {
+/// its patch, and the options that shape the rows — or, for a binary file with
+/// pictures, what the pictures are and the modes they draw in.
+fn header_strip<V: 'static>(
+    diff: &DiffView,
+    images: Option<&Images<'_>>,
+    on_action: OnAction<V>,
+    cx: &Context<V>,
+) -> Div {
     let options = diff.options();
     let mut head: Vec<AnyElement> = Vec::new();
     if let Some(target) = diff.target() {
@@ -565,14 +600,40 @@ fn header_strip<V: 'static>(diff: &DiffView, on_action: OnAction<V>, cx: &Contex
             .into_any_element(),
         );
     }
-    if diff.binary() {
-        head.push(theme::hint("Binary file").into_any_element());
+    if shows_pictures(diff, images) {
+        // The pictures say more about the file than the word does.
+        let pictures = images.is_some_and(|images| {
+            head.extend(image_view::header_badges(images.image));
+            images.image.status() == ImageStatus::Ready
+        });
+        if !pictures {
+            head.push(theme::hint("Binary file").into_any_element());
+        }
     }
     if diff.truncated() {
         head.push(theme::hint(truncated_text()).into_any_element());
     }
 
     let mut tail: Vec<AnyElement> = Vec::new();
+    if shows_pictures(diff, images) {
+        // Nothing of the text options applies to a binary file: its pictures'
+        // modes and the way to the file do.
+        match images {
+            Some(images) => tail.extend(image_view::header_controls(images.image, on_action, cx)),
+            None => tail.push(
+                option_button(
+                    "binary-reveal",
+                    image_view::reveal_label(),
+                    false,
+                    DiffAction::RevealFile,
+                    on_action,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+        }
+        return header_frame(head, tail);
+    }
     let (added, deleted) = change_counts(diff.rows());
     if added + deleted > 0 {
         tail.push(
@@ -683,6 +744,12 @@ fn header_strip<V: 'static>(diff: &DiffView, on_action: OnAction<V>, cx: &Contex
         .into_any_element(),
     );
 
+    header_frame(head, tail)
+}
+
+/// The strip itself: what the file is on the left, what can be done about it
+/// on the right.
+fn header_frame(head: Vec<AnyElement>, tail: Vec<AnyElement>) -> Div {
     div()
         .flex_none()
         .h(px(HEADER_HEIGHT))
@@ -702,7 +769,7 @@ fn header_strip<V: 'static>(diff: &DiffView, on_action: OnAction<V>, cx: &Contex
 
 /// A flat button of the options; `active` fills it with the accent, so an
 /// option that is on reads as on.
-fn option_button<V: 'static>(
+pub(crate) fn option_button<V: 'static>(
     id: &'static str,
     label: impl Into<SharedString>,
     active: bool,
@@ -723,24 +790,50 @@ fn action_listener<V: 'static>(
     cx.listener(move |view, _: &ClickEvent, window, cx| on_action(view, action, window, cx))
 }
 
-/// The area under the header: the rows when there is a patch to show, else a
-/// quiet word about why there is none.
+/// Whether the file on screen is shown as its pictures: a patch that says
+/// binary, or one on its way for a file whose pictures are already on screen
+/// — a refresh reads the same patch again, and they stay until it lands.
+fn shows_pictures(diff: &DiffView, images: Option<&Images<'_>>) -> bool {
+    diff.binary()
+        || (diff.pending()
+            && images.is_some_and(|images| {
+                images.image.status() == ImageStatus::Ready
+                    && images.image.target() == diff.target()
+            }))
+}
+
+/// The area under the header: the rows when there is a patch to show, the
+/// pictures of a binary file, else a quiet word about why there is none.
 fn rows_area<V: 'static>(
     diff: &DiffView,
+    images: Option<&Images<'_>>,
     scrolls: &DiffScrolls,
     sources: &Sources<V>,
     options: DiffOptions,
     metrics: Metrics,
     cx: &Context<V>,
 ) -> Div {
+    if shows_pictures(diff, images) {
+        return match images {
+            Some(images) => image_view::render_images(
+                images,
+                diff.sizes(),
+                sources.gutter.on_action.clone(),
+                cx,
+            ),
+            None => empty_state(vec![theme::hint("Binary file").into_any_element()]),
+        };
+    }
     if diff.pending() {
         return empty_state(vec![theme::hint("Loading…").into_any_element()]);
     }
     if let Some(failure) = diff.failure() {
-        return failure_state(failure, sources.gutter.on_action.clone(), cx);
-    }
-    if diff.binary() {
-        return empty_state(vec![theme::hint("Binary file").into_any_element()]);
+        return failure_state(
+            failure,
+            DiffAction::Retry,
+            sources.gutter.on_action.clone(),
+            cx,
+        );
     }
     if diff.rows().is_empty() {
         return empty_state(vec![theme::hint("No differences").into_any_element()]);
@@ -1013,7 +1106,7 @@ fn mark_center(mark: &(f32, f32), y: f32) -> f32 {
 }
 
 /// A quiet column for a state without rows, with whatever `notice` says.
-fn empty_state(notice: Vec<AnyElement>) -> Div {
+pub(crate) fn empty_state(notice: Vec<AnyElement>) -> Div {
     div()
         .flex_1()
         .min_h(px(0.0))
@@ -1025,8 +1118,14 @@ fn empty_state(notice: Vec<AnyElement>) -> Div {
         .children(notice)
 }
 
-/// The patch failed: what Git said, and the button that asks again.
-fn failure_state<V: 'static>(failure: &str, on_action: OnAction<V>, cx: &Context<V>) -> Div {
+/// Something failed: what was said, and the button that asks again — the
+/// patch, or the pictures of a binary file.
+pub(crate) fn failure_state<V: 'static>(
+    failure: &str,
+    action: DiffAction,
+    on_action: OnAction<V>,
+    cx: &Context<V>,
+) -> Div {
     empty_state(vec![
         div()
             .max_w(px(420.0))
@@ -1035,15 +1134,7 @@ fn failure_state<V: 'static>(failure: &str, on_action: OnAction<V>, cx: &Context
             .text_color(theme::danger())
             .child(failure.to_string())
             .into_any_element(),
-        option_button(
-            "diff-retry",
-            "Retry",
-            false,
-            DiffAction::Retry,
-            on_action,
-            cx,
-        )
-        .into_any_element(),
+        option_button("diff-retry", "Retry", false, action, on_action, cx).into_any_element(),
     ])
 }
 
@@ -1779,7 +1870,7 @@ fn renamed_text(similarity: Option<u8>) -> Option<String> {
 
 /// The sizes of the two ends as the header reads them, or nothing when the
 /// patch carries none: `120 B → 96 B` for a change, `120 B` when one end only.
-fn sizes_text(sizes: (Option<u64>, Option<u64>)) -> Option<String> {
+pub(crate) fn sizes_text(sizes: (Option<u64>, Option<u64>)) -> Option<String> {
     let (base, target) = sizes;
     let base = base.map(format_size);
     let target = target.map(format_size);
@@ -1796,7 +1887,7 @@ fn sizes_text(sizes: (Option<u64>, Option<u64>)) -> Option<String> {
 
 /// A byte count the way a file manager writes it: small counts in bytes,
 /// larger ones in KB and MB.
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }

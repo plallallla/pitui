@@ -15,6 +15,7 @@ members = [
     "crates/pitui-data",
     "crates/pitui-ecs",
     "crates/pitui-git",
+    "crates/pitui-image",
     "crates/pitui-config",
     "crates/pitui-tui",
 ]

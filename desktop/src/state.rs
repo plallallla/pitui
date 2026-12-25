@@ -30,6 +30,7 @@ use crate::confirm::{ConfirmKind, Confirmation};
 use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
 use crate::file_tree::{FileEntry, FileGroup, FileTree};
 use crate::git_io::{WriteFailure, WriteOutcome};
+use crate::image_state::{CompositeParts, ImageLoad, ImageMode, ImageRequest, ImageView, Layers};
 use crate::patches::{ExportRequest, PatchImport};
 use crate::ref_tree::RefTree;
 use crate::search_state::{SearchEdit, SearchRequest, SearchState};
@@ -432,6 +433,9 @@ pub struct Session {
     file_row: Option<usize>,
     /// The patch on screen and the options that shape it.
     diff: DiffView,
+    /// The pictures that stand in for the patch while the file on screen is a
+    /// picture, and the mode they are shown in.
+    image: ImageView,
     /// Whether the find bar over the patch is on screen.
     find_open: bool,
     /// The find field's text; the query the patch rows are matched by.
@@ -537,6 +541,7 @@ impl Session {
             files: FileTree::new(),
             file_row: None,
             diff: DiffView::new(),
+            image: ImageView::default(),
             find_open: false,
             find: TextInput::default(),
             file_filter_open: false,
@@ -1816,13 +1821,98 @@ impl Session {
         outcome: Result<PatchText, GitFailure>,
     ) -> bool {
         let applied = self.diff.apply(request, outcome);
-        if applied
-            && !self.selection.is_empty()
-            && self.selection_fingerprint != self.diff.fingerprint()
-        {
-            self.clear_selection();
+        if applied {
+            // A binary file's patch says nothing about its content, so a patch
+            // read again may describe other bytes than the pictures on screen;
+            // a text file has no pictures to show at all.
+            if self.diff.binary() {
+                self.image.mark_stale();
+            } else {
+                self.image.clear();
+            }
+            if !self.selection.is_empty() && self.selection_fingerprint != self.diff.fingerprint() {
+                self.clear_selection();
+            }
         }
         applied
+    }
+
+    /// The pictures that stand in for the patch while the file on screen is a
+    /// picture, and the mode they are shown in.
+    pub fn image(&self) -> &ImageView {
+        &self.image
+    }
+
+    /// Shows the pictures of the file on screen when its patch is binary and
+    /// the ones on screen are not its own; a text file, or none, takes the
+    /// pictures away. Whatever job that means is taken by
+    /// [`Session::take_image_request`].
+    pub fn begin_image(&mut self) {
+        match self.diff.target() {
+            Some(target) if self.diff.binary() => self.image.begin(target),
+            // A patch on its way may be the one on screen read again after a
+            // refresh, and only its answer says whether the file is still a
+            // picture: the pictures stay until it lands.
+            Some(target) if self.diff.pending() && self.image.target() == Some(target) => {
+                self.image.mark_stale();
+            }
+            _ => {
+                self.image.clear();
+            }
+        }
+    }
+
+    /// The image job to run now, if any: a load, a blend the mode switched
+    /// to, or a load asked for again after Git failed.
+    pub fn take_image_request(&mut self) -> Option<ImageRequest> {
+        self.image.take_request()
+    }
+
+    /// Returns whether the response was applied; one to a superseded request
+    /// is dropped.
+    pub fn apply_image_load(
+        &mut self,
+        request: &ImageRequest,
+        outcome: Result<ImageLoad, GitFailure>,
+    ) -> bool {
+        self.image.apply_load(
+            request,
+            outcome.map_err(|failure| sanitize_failure(&failure.stderr)),
+        )
+    }
+
+    /// Returns whether the layers were applied; one to a superseded request,
+    /// or to a mode switched away from meanwhile, is dropped.
+    pub fn apply_image_layers(&mut self, request: &ImageRequest, layers: Layers) -> bool {
+        self.image.apply_layers(request, layers)
+    }
+
+    /// Shows the pictures in `mode`; whether the mode changed.
+    pub fn set_image_mode(&mut self, mode: ImageMode) -> bool {
+        self.image.set_mode(mode)
+    }
+
+    /// Moves the swipe divider; whether it moved.
+    pub fn set_image_swipe(&mut self, fraction: f32) -> bool {
+        self.image.set_swipe(fraction)
+    }
+
+    /// Asks for the pictures again after Git failed to read them.
+    pub fn retry_image(&mut self) {
+        self.image.retry();
+    }
+
+    /// The decoded sides and the canvas a blend is built on, once both sides
+    /// are known.
+    pub fn image_parts(&self) -> Option<CompositeParts> {
+        let canvas = self.image.canvas()?;
+        let side = |old: bool| {
+            self.image
+                .side_of(old)
+                .and_then(|side| side.picture())
+                .map(|picture| picture.decoded.clone())
+        };
+        Some((side(true), side(false), canvas))
     }
 
     /// New options for the patch: `Some(request)` when Git must be asked again
@@ -4107,7 +4197,7 @@ fn is_conflicted_pair(index_status: char, worktree_status: char) -> bool {
 }
 
 /// How a comparison end is named in the column's section label.
-fn end_label(end: &DiffEnd) -> String {
+pub(crate) fn end_label(end: &DiffEnd) -> String {
     match end {
         DiffEnd::Commit(oid) => oid.short().to_string(),
         DiffEnd::EmptyTree => "empty".to_string(),
@@ -4213,12 +4303,15 @@ mod tests {
     use crate::confirm::Line as ConfirmLine;
     use crate::diff_state::{DiffLayout, DiffTarget};
     use crate::file_tree::{FileRow, FileView};
+    use crate::image_state::{ImageStatus, Picture, Side};
     use crate::text_input::Key;
     use pitui_core::{BranchKind, BranchName, GitPath};
     use pitui_git::desktop::patch_io::{PatchPath, PatchStatus};
     use pitui_git::desktop::{
         ChangeKind, CommitFailure, DiffEnd, FileChange, PatchContext, WriteRequest,
     };
+    use pitui_image::Decoded;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn row(oid: &str, parents: &[&str]) -> HistoryRow {
@@ -9207,5 +9300,182 @@ mod tests {
             crate::text_input::Outcome::Escape
         );
         assert_eq!(session.commit_draft(), Some("a"));
+    }
+
+    fn binary_patch() -> Result<PatchText, GitFailure> {
+        Ok(PatchText {
+            text: String::new(),
+            binary: true,
+            truncated: false,
+            old_size: Some(120),
+            new_size: Some(96),
+        })
+    }
+
+    fn text_patch() -> Result<PatchText, GitFailure> {
+        Ok(PatchText {
+            text: String::from("@@ -1 +1 @@\n-a\n+b\n"),
+            binary: false,
+            truncated: false,
+            old_size: Some(2),
+            new_size: Some(2),
+        })
+    }
+
+    fn pictures(old: (u32, u32), new: (u32, u32)) -> Result<ImageLoad, GitFailure> {
+        let decoded = |(width, height)| {
+            Arc::new(Decoded {
+                width,
+                height,
+                kind: pitui_image::ImageKind::Png,
+                rgba: [0, 0, 0, 255].repeat((width * height) as usize),
+                frames: 1,
+            })
+        };
+        let (old, new) = (decoded(old), decoded(new));
+        let comparison = pitui_image::compare(Some(&old), Some(&new));
+        let side = |decoded| Side::Picture(Picture { id: 0, decoded });
+        Ok(ImageLoad::Loaded {
+            old: side(old),
+            new: side(new),
+            comparison,
+        })
+    }
+
+    #[test]
+    fn a_binary_patch_brings_the_pictures_and_a_text_patch_takes_them_away() {
+        let mut session = loaded_working();
+        assert!(session.select_file_row(row_of(&session, "Unstaged", "src/unstaged.rs")));
+        session.begin_image();
+        assert_eq!(session.image().status(), ImageStatus::Empty);
+        assert!(
+            session.take_image_request().is_none(),
+            "no patch on screen yet"
+        );
+
+        // The patch lands as binary: both ends are asked for.
+        let request = session.begin_patch().expect("a patch to run");
+        assert!(session.apply_patch(&request, binary_patch()));
+        assert_eq!(session.image().status(), ImageStatus::Empty, "until asked");
+        session.begin_image();
+        assert_eq!(session.image().status(), ImageStatus::Pending);
+        let load = session.take_image_request().expect("a load");
+        assert!(session.image_parts().is_none(), "nothing to blend yet");
+        assert!(session.apply_image_load(&load, pictures((2, 2), (3, 2))));
+        assert_eq!(session.image().status(), ImageStatus::Ready);
+        assert!(
+            session.take_image_request().is_none(),
+            "side by side needs no layers"
+        );
+        assert_eq!(session.image().canvas(), Some((3, 2)));
+
+        // A refresh (apply_snapshot → clear_details → the files listed again →
+        // sync_patch) clears the patch and asks for it again: the pictures stay
+        // on screen meanwhile, and the patch landing asks for them again; a
+        // request already answered is dropped by its number.
+        let key = session.selected_file_key();
+        session.clear_details();
+        assert!(session.diff().target().is_none());
+        session.refresh_files_with(key);
+        let request = session.begin_patch().expect("the patch is read again");
+        session.begin_image();
+        assert_eq!(
+            session.image().status(),
+            ImageStatus::Ready,
+            "kept across the refresh"
+        );
+        assert!(
+            session.take_image_request().is_none(),
+            "not before the patch says binary"
+        );
+        assert!(session.apply_patch(&request, binary_patch()));
+        session.begin_image();
+        let reload = session.take_image_request().expect("a reload");
+        assert_ne!(reload.sequence(), load.sequence());
+        assert!(
+            !session.apply_image_load(&load, pictures((2, 2), (2, 2))),
+            "the old load is late"
+        );
+        assert!(session.apply_image_load(&reload, pictures((2, 2), (3, 2))));
+        assert_eq!(session.image().canvas(), Some((3, 2)));
+
+        // Another file is selected (sync_patch asks for its patch, then the
+        // pictures): a text file takes the pictures and the queued overlay
+        // away; the mode stays.
+        assert!(session.set_image_mode(ImageMode::Overlay));
+        assert!(
+            session.take_image_request().is_some(),
+            "the overlay was queued"
+        );
+        assert!(session.select_file_row(row_of(&session, "Staged", "src/staged.rs")));
+        let request = session.begin_patch().expect("the text patch");
+        session.begin_image();
+        assert_eq!(session.image().status(), ImageStatus::Empty);
+        assert_eq!(session.image().mode(), ImageMode::Overlay);
+        assert!(session.image_parts().is_none());
+        assert!(
+            session.take_image_request().is_none(),
+            "the queued overlay went with the pictures"
+        );
+        assert!(session.apply_patch(&request, text_patch()));
+        session.begin_image();
+        assert_eq!(
+            session.image().status(),
+            ImageStatus::Empty,
+            "a text patch has no pictures"
+        );
+
+        // Back to the binary file with the patch on screen: the pictures are
+        // asked for and, once they land, the overlay the mode asks for.
+        assert!(session.select_file_row(row_of(&session, "Unstaged", "src/unstaged.rs")));
+        let request = session.begin_patch().expect("the binary patch again");
+        assert!(session.apply_patch(&request, binary_patch()));
+        session.begin_image();
+        let load = session.take_image_request().expect("a load");
+        assert!(session.apply_image_load(&load, pictures((2, 2), (3, 2))));
+        let blend = session.take_image_request().expect("the overlay is queued");
+        assert!(
+            session.image().layers_pending(),
+            "nothing to blend until it lands"
+        );
+        let (old, new, canvas) = session.image_parts().expect("both sides");
+        assert!(old.is_some() && new.is_some());
+        assert_eq!(canvas, (3, 2));
+        assert!(session.apply_image_layers(&blend, Layers::default()));
+        assert!(
+            !session.image().layers_pending(),
+            "whatever came back is drawn"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_is_retried_and_a_non_picture_shows_the_summary() {
+        let mut session = loaded_working();
+        assert!(session.select_file_row(row_of(&session, "Unstaged", "src/unstaged.rs")));
+        let request = session.begin_patch().expect("a patch to run");
+        assert!(session.apply_patch(&request, binary_patch()));
+        session.begin_image();
+        let load = session.take_image_request().expect("a load");
+        let failure = GitFailure::new("git cat-file", "fatal: not a valid object name");
+        assert!(session.apply_image_load(&load, Err(failure)));
+        assert!(matches!(session.image().status(), ImageStatus::Failed(_)));
+        assert!(session.image_parts().is_none());
+        session.begin_image();
+        assert!(
+            session.take_image_request().is_none(),
+            "a failure is not asked for again by itself"
+        );
+        session.retry_image();
+        let retry = session.take_image_request().expect("a retry");
+        assert!(session.apply_image_load(&retry, Ok(ImageLoad::NotImage)));
+        assert_eq!(session.image().status(), ImageStatus::NotImage);
+        assert!(session.take_image_request().is_none());
+        assert!(session.set_image_mode(ImageMode::Difference));
+        assert!(
+            session.take_image_request().is_none(),
+            "no pictures to blend"
+        );
+        session.retry_image();
+        assert!(session.take_image_request().is_none(), "nothing failed");
     }
 }
