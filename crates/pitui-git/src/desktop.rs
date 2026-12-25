@@ -894,6 +894,27 @@ fn git_command(cwd: &Path, args: &[OsString]) -> Command {
     command
 }
 
+/// Ends a Git process started by [`git_command`] that is still running, with
+/// everything it started, and waits for it. On Windows the `git` on the `PATH`
+/// is usually a launcher that runs the real Git as its child: ending only the
+/// launcher leaves Git going — holding its pipes open and, for a clone, writing
+/// into a directory the caller believes is gone — so the whole tree is ended.
+fn stop_git(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let mut command = Command::new("taskkill");
+        command.args(["/F", "/T", "/PID", pid.as_str()]);
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::null());
+        command.stderr(Stdio::null());
+        hide_console(&mut command);
+        let _ = command.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Same boundary as the crate-level `run_git`, but isolated from a caller's Git
 /// environment, hardened against repository hooks, never spawning a console
 /// window, and bounded in memory regardless of what Git prints. `input` is

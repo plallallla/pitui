@@ -760,7 +760,10 @@ fn cloning_copies_the_repository_and_reports_progress() {
             head: Some(repo.head()),
         }
     );
-    assert_eq!(fs::read_to_string(target.join("a.txt")).unwrap(), "a\n");
+    // The clone's line endings follow the host's configuration — a Windows
+    // host often checks out with `\r\n` — so only the text is compared.
+    let contents = fs::read_to_string(target.join("a.txt")).unwrap();
+    assert_eq!(contents.replace("\r\n", "\n"), "a\n");
     assert_eq!(repo.git_in(&target, &["rev-parse", "HEAD"]), repo.head());
     assert_eq!(
         repo.git_in(&target, &["config", "remote.origin.url"]),

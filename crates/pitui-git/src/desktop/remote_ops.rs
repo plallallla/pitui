@@ -28,7 +28,7 @@ use std::{
     fmt, fs,
     io::{self, BufReader, Read},
     path::{Component, Path, PathBuf},
-    process::{Child, Stdio},
+    process::Stdio,
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
@@ -933,6 +933,15 @@ fn resolve_target(cwd: &Path, target: &Path) -> Result<PathBuf, RemoteError> {
             "The directory cannot be above the one it starts in.",
         ));
     }
+    // A drive without its root (`C:tools`, and `a:b` on Windows) is not a
+    // name under the working directory but wherever that drive was last left.
+    if !target.is_absolute()
+        && target
+            .components()
+            .any(|part| matches!(part, Component::Prefix(_)))
+    {
+        return Err(invalid("The directory needs a name files can have."));
+    }
     Ok(if target.is_absolute() {
         target.to_path_buf()
     } else {
@@ -1187,20 +1196,23 @@ fn run_streaming(
     });
     let status = loop {
         drain(&line_receiver, on_line);
+        // A cancel that came with one of the lines read just now counts, even
+        // when Git finished in the same breath: whoever asked to stop is told
+        // the operation was stopped.
+        if cancel.load(Ordering::SeqCst) {
+            super::stop_git(&mut child);
+            return Err(StreamExit::Cancelled);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
-                kill(&mut child);
+                super::stop_git(&mut child);
                 return Err(StreamExit::Git(GitFailure::new(shown, error.to_string())));
             }
         }
-        if cancel.load(Ordering::SeqCst) {
-            kill(&mut child);
-            return Err(StreamExit::Cancelled);
-        }
         if timeout.is_some_and(|limit| started.elapsed() >= limit) {
-            kill(&mut child);
+            super::stop_git(&mut child);
             return Err(StreamExit::Timeout);
         }
         thread::sleep(POLL);
@@ -1234,6 +1246,10 @@ fn run_streaming(
             format!("Git response exceeded {MAX_OUTPUT_BYTES} bytes"),
         )));
     }
+    // The last lines may have been read only now, after Git exited.
+    if cancel.load(Ordering::SeqCst) {
+        return Err(StreamExit::Cancelled);
+    }
     if status.success() {
         return Ok(stdout);
     }
@@ -1245,11 +1261,6 @@ fn drain(receiver: &mpsc::Receiver<String>, on_line: &mut dyn FnMut(&str)) {
     while let Ok(line) = receiver.try_recv() {
         on_line(&line);
     }
-}
-
-fn kill(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Reads stderr to its end, sending every line as it arrives, and returns the

@@ -193,6 +193,8 @@ GPUI 只挂载可见行及少量预取行。列表统一滚动源驱动图线、
 | 差异上块 / 下块 | ⌘↑ / ⌘↓ | Ctrl+↑ / Ctrl+↓ |
 | 历史中切换 reflog；变更中切换忽略项 | ⇧⌘. | Ctrl+Shift+. |
 | 非编辑区粘贴补丁进入预览 | ⌘V | Ctrl+V |
+| 抓取当前上游 / 抓取全部远端 | ⇧⌘U / ⌥⇧⌘U（Fork 为 ⇧⌘F；本项目该键已是提交搜索，故改绑） | Ctrl+Shift+U / Ctrl+Alt+Shift+U |
+| 克隆仓库 / 活动面板 | ⇧⌘N / ⇧⌘J（活动面板为项目补充） | Ctrl+Shift+N / Ctrl+Shift+J |
 
 项目补充规则：
 

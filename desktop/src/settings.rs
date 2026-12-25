@@ -468,7 +468,9 @@ mod tests {
 
     #[test]
     fn the_clone_target_is_the_chosen_directory_or_the_home_directory() {
-        let home = |name: &str| (name == "HOME").then(|| "/Users/me".into());
+        // The home directory under the name each platform keeps it.
+        let home =
+            |name: &str| (name == "HOME" || name == "USERPROFILE").then(|| "/Users/me".into());
         let chosen = Settings {
             auto_fetch_minutes: None,
             clone_directory: Some(PathBuf::from("/Volumes/Work/src")),
@@ -494,7 +496,8 @@ mod tests {
             std::env::current_dir().unwrap()
         );
         // An empty variable counts as unset, the way an empty XDG one does.
-        let empty = |name: &str| (name == "HOME").then(|| String::new().into());
+        let empty =
+            |name: &str| (name == "HOME" || name == "USERPROFILE").then(|| String::new().into());
         assert_eq!(
             default.clone_target_from(empty),
             std::env::current_dir().unwrap()

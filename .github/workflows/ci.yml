@@ -51,6 +51,22 @@ jobs:
           cargo test --workspace --all-targets 2>&1 | tee test-output.txt
       - name: Run documentation tests
         run: cargo test --workspace --doc
+      # The anonymous API cannot read job logs, so the failing tests are also
+      # put into a step summary and an annotation.
+      - name: Report failing tests
+        if: failure()
+        shell: bash
+        run: |
+          touch test-output.txt
+          {
+            echo "## Failing tests"
+            echo '```'
+            grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' | head -80 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          summary=$(grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' \
+            | sed 's/\r//g; s/%/%25/g' | tr '\n' ' ' | cut -c1-3800 || true)
+          echo "::error title=Failing tests::$summary"
 
   test-windows:
     name: Test (windows-latest, part ${{ matrix.part }})

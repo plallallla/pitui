@@ -6,7 +6,7 @@
 ## 新方向：Pitui Desktop（开发中）
 
 目标是在 macOS 和 Windows 上用 Rust + GPUI 做个人 Git 客户端，先对齐 Fork 的操作与结果，再做个人调整。
-桌面端是 [独立 Cargo 工作区](desktop/Cargo.toml)，首批只读，尚不能替代 Fork。见
+桌面端是 [独立 Cargo 工作区](desktop/Cargo.toml)：已能浏览历史与差异、暂存与提交、管理分支/标签/远端、抓取与克隆；推送、拉取、变基与冲突处理尚未接入，尚不能替代 Fork。见
 [设计与进度](docs/desktop/README.md) · [功能对标](docs/desktop/parity.md) · [交互线框](docs/desktop/interaction.md) · [技术方案](docs/desktop/architecture.md) · [分阶段任务](docs/desktop/roadmap.md)。
 
 ## 原有版本：Pitui TUI

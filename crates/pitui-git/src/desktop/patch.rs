@@ -116,6 +116,7 @@ const WHOLE_FILE_CONTEXT: usize = 1_000_000;
 /// The mode Git reports for a working-tree file that is not executable.
 const REGULAR_FILE_MODE: u32 = 0o100644;
 /// The mode Git reports for a working-tree file with an executable bit.
+#[cfg(unix)]
 const EXECUTABLE_FILE_MODE: u32 = 0o100755;
 /// The mode Git reports for a symlink, whose blob holds the path it names.
 const SYMLINK_MODE: u32 = 0o120000;
@@ -722,7 +723,7 @@ fn read_diff(root: &Path, args: &[OsString], limit: usize) -> Result<DiffOutput,
     // its exit status is no longer what this call reports. A process that
     // already ended cannot be killed, and is waited for either way.
     if !matches!(&read, Ok((_, false))) {
-        let _ = child.kill();
+        super::stop_git(&mut child);
     }
     let status = child
         .wait()
