@@ -4,14 +4,16 @@
 //! each enabled only where Git would take it. The menu is an overlay over the
 //! whole window at the pointer, closing on a press anywhere outside it.
 //!
-//! Merging, rebasing, pushing and pull requests come with their own packages;
-//! the menu lists a command only once its Git side exists.
+//! Merging, rebasing and pull requests come with their own packages; the menu
+//! lists a command only once its Git side exists.
 
 use std::path::PathBuf;
 
 use gpui::{Context, Div, MouseDownEvent, Pixels, Point, Stateful, div, prelude::*, px};
+use pitui_git::desktop::ref_ops::Track;
 
 use crate::state::display_path;
+use crate::sync_dialogs::remote_of;
 use crate::theme;
 use crate::workspace::Workspace;
 
@@ -34,6 +36,9 @@ pub enum MenuKind {
         name: String,
         is_current: bool,
         upstream: Option<String>,
+        /// The branch against its upstream, as the last fetch left it: what
+        /// decides whether a fast-forward would do anything.
+        track: Track,
         worktree: Option<PathBuf>,
     },
     /// A remote-tracking branch, `origin/main`.
@@ -65,6 +70,11 @@ pub enum MenuId {
     Rename,
     SetUpstream,
     UnsetUpstream,
+    /// Move the branch to its upstream, when it is only behind; the branch
+    /// is not checked out for it.
+    FastForward,
+    /// The push dialog, on this branch alone — or on the tag the menu is about.
+    Push,
     /// Delete local branches, or the remote-tracking ref alone.
     Delete,
     NewBranch,
@@ -102,6 +112,7 @@ impl MenuItem {
 
 const CURRENT: &str = "the current branch";
 const ELSEWHERE: &str = "checked out in another worktree";
+const UP_TO_DATE: &str = "up to date";
 
 /// The commands for the ref, frequent first; the ones Git would refuse are
 /// listed greyed with the reason, so the menu never hides why.
@@ -111,6 +122,7 @@ pub fn menu_items(target: &MenuTarget) -> Vec<MenuItem> {
             name,
             is_current,
             upstream,
+            track,
             worktree,
         } => {
             let mut items = Vec::new();
@@ -134,6 +146,28 @@ pub fn menu_items(target: &MenuTarget) -> Vec<MenuItem> {
             if upstream.is_some() {
                 items.push(MenuId::UnsetUpstream.item("Unset upstream"));
             }
+            // The fast-forward needs an upstream with something to pull; a
+            // push is offered whatever the counts, since the dialog shows what
+            // Git would do before anything moves.
+            let tracking = upstream
+                .as_deref()
+                .and_then(|upstream| remote_of(Some(upstream)))
+                .unwrap_or_else(|| "origin".to_string());
+            let fast_forward =
+                MenuId::FastForward.item(format!("Fast-forward to {tracking}/{name}"));
+            items.push(if upstream.is_none() {
+                fast_forward.greyed("no upstream")
+            } else {
+                match track {
+                    Track::Behind(_) => fast_forward,
+                    Track::UpToDate => fast_forward.greyed(UP_TO_DATE),
+                    Track::Ahead(_) => fast_forward.greyed("nothing to pull"),
+                    Track::Diverged { .. } => fast_forward.greyed("diverged; merge or rebase"),
+                    Track::Gone => fast_forward.greyed("upstream is gone"),
+                    Track::None => fast_forward.greyed("no upstream"),
+                }
+            });
+            items.push(MenuId::Push.item(format!("Push to {tracking}\u{2026}")));
             items.push(MenuId::NewBranch.item(format!("New branch from {name}\u{2026}")));
             items.push(MenuId::NewTag.item(format!("New tag at {name}\u{2026}")));
             let delete = MenuId::Delete.item("Delete").danger();
@@ -155,6 +189,7 @@ pub fn menu_items(target: &MenuTarget) -> Vec<MenuItem> {
             MenuId::TagDetails.item("Tag details\u{2026}"),
             MenuId::Checkout.item(format!("Checkout {name} (detached)")),
             MenuId::NewBranch.item(format!("New branch from {name}\u{2026}")),
+            MenuId::Push.item("Push tag\u{2026}"),
             MenuId::Delete.item("Delete").danger(),
         ],
     }
@@ -285,12 +320,23 @@ mod tests {
         upstream: Option<&str>,
         worktree: Option<&str>,
     ) -> MenuTarget {
+        tracked(name, is_current, upstream, Track::UpToDate, worktree)
+    }
+
+    fn tracked(
+        name: &str,
+        is_current: bool,
+        upstream: Option<&str>,
+        track: Track,
+        worktree: Option<&str>,
+    ) -> MenuTarget {
         MenuTarget {
             full_ref: format!("refs/heads/{name}"),
             kind: MenuKind::Local {
                 name: name.to_string(),
                 is_current,
                 upstream: upstream.map(str::to_string),
+                track,
                 worktree: worktree.map(PathBuf::from),
             },
         }
@@ -318,6 +364,9 @@ mod tests {
                 (MenuId::Rename, true),
                 (MenuId::SetUpstream, true),
                 (MenuId::UnsetUpstream, true),
+                // Up to date: nothing for a fast-forward to do.
+                (MenuId::FastForward, false),
+                (MenuId::Push, true),
                 (MenuId::NewBranch, true),
                 (MenuId::NewTag, true),
                 (MenuId::Delete, true)
@@ -325,8 +374,78 @@ mod tests {
         );
         let items = menu_items(&target);
         assert_eq!(items[0].label, "Checkout feature/x");
-        assert!(items[6].danger);
-        assert_eq!(items[6].reason, None);
+        assert_eq!(items[4].label, "Fast-forward to origin/feature/x");
+        assert_eq!(items[4].reason, Some(UP_TO_DATE));
+        assert_eq!(items[5].label, "Push to origin\u{2026}");
+        assert!(items[8].danger);
+        assert_eq!(items[8].reason, None);
+    }
+
+    #[test]
+    fn a_branch_that_is_only_behind_fast_forwards_and_one_without_an_upstream_does_not() {
+        let behind = tracked(
+            "main",
+            true,
+            Some("refs/remotes/origin/main"),
+            Track::Behind(2),
+            None,
+        );
+        assert_eq!(
+            menu_items(&behind)
+                .iter()
+                .find(|item| item.id == MenuId::FastForward),
+            Some(&MenuId::FastForward.item("Fast-forward to origin/main"))
+        );
+        for (track, reason) in [
+            (
+                Track::Diverged {
+                    ahead: 1,
+                    behind: 1,
+                },
+                "diverged; merge or rebase",
+            ),
+            (Track::Ahead(1), "nothing to pull"),
+            (Track::Gone, "upstream is gone"),
+        ] {
+            let target = tracked("main", true, Some("refs/remotes/origin/main"), track, None);
+            let item = menu_items(&target)
+                .into_iter()
+                .find(|item| item.id == MenuId::FastForward)
+                .expect("listed");
+            assert_eq!(item.reason, Some(reason));
+        }
+        // Without an upstream there is no UnsetUpstream row, and whatever the
+        // session counts, nothing names a branch to fast-forward to.
+        let loose = local("main", true, None, None);
+        let items = menu_items(&loose);
+        assert_eq!(items[3].label, "Fast-forward to origin/main");
+        assert_eq!(items[3].reason, Some("no upstream"));
+        assert_eq!(items[4].label, "Push to origin\u{2026}");
+        assert_eq!(items[4].reason, None);
+    }
+
+    #[test]
+    fn a_tag_is_pushed_from_its_menu() {
+        let target = MenuTarget {
+            full_ref: "refs/tags/v1".to_string(),
+            kind: MenuKind::Tag {
+                name: "v1".to_string(),
+            },
+        };
+        let ids: Vec<MenuId> = menu_items(&target)
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                MenuId::TagDetails,
+                MenuId::Checkout,
+                MenuId::NewBranch,
+                MenuId::Push,
+                MenuId::Delete
+            ]
+        );
     }
 
     #[test]
@@ -394,6 +513,7 @@ mod tests {
                 (MenuId::TagDetails, true),
                 (MenuId::Checkout, true),
                 (MenuId::NewBranch, true),
+                (MenuId::Push, true),
                 (MenuId::Delete, true)
             ]
         );

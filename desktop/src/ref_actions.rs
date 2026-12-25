@@ -119,6 +119,12 @@ pub enum RefJob {
     DeleteTags {
         names: Vec<String>,
     },
+    /// Moves the local branch to its upstream, in the worktree that has it
+    /// checked out or through a local fetch; refused by Git when the two
+    /// diverged or the upstream is gone.
+    FastForward {
+        branch: String,
+    },
 }
 
 /// What Git did with a ref job, as the status bar tells it.

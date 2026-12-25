@@ -25,9 +25,11 @@ use pitui_git::desktop::{
     discovery::Repository,
     ref_ops::{Changes, Start, SwitchTarget, Which},
     select::SelectionSide,
+    sync_ops::PushOptions,
 };
 
 use crate::activity::{ActivityId, ActivityLog};
+use crate::activity_jobs::{SyncJob, SyncLanded, SyncRequest};
 use crate::diff_state::{DiffOptions, DiffTarget, PatchRequest};
 use crate::diff_view::DiffScrolls;
 use crate::drafts::{self, Drafts};
@@ -45,6 +47,7 @@ use crate::state::{
     self, ActionRequest, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind,
     Outcome, PageRequest, Pane, RefEdit, RefRequest, RefSubmit, Session, display_path,
 };
+use crate::sync_dialogs::{PushCandidate, remote_of};
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
 use crate::text_input::{Key, Outcome as EditOutcome};
 use crate::watcher::{POLL, WorktreeWatcher};
@@ -75,11 +78,17 @@ pub struct AppState {
     /// what the palette's "Reopen Closed Tab" is offered on. Only a count is
     /// kept here; the closed tabs themselves belong to the window strips.
     closed_tabs: usize,
-    /// Every fetch and clone the app runs or ran, newest first: the jobs the
-    /// activity list shows. The app owns them, so closing a tab or a window
-    /// never cancels one; only the list's own button does. See
+    /// Every fetch, push, pull and clone the app runs or ran, newest first:
+    /// the jobs the activity list shows. The app owns them, so closing a tab
+    /// or a window never cancels one; only the list's own button does. See
     /// [`crate::activity`] and [`crate::activity_jobs`].
     pub(crate) activity: ActivityLog,
+    /// What each push or pull was asked as, by activity, so a retry runs the
+    /// same request again; see [`crate::activity_jobs::SyncRequest`].
+    pub(crate) sync_requests: HashMap<ActivityId, SyncRequest>,
+    /// The answer to each push or pull, by activity, for the dialog that asked
+    /// to show once it lands; see [`crate::activity_jobs::SyncLanded`].
+    pub(crate) sync_landed: HashMap<ActivityId, SyncLanded>,
     /// The cancel flag of every live activity, handed to its Git process.
     pub(crate) cancels: HashMap<ActivityId, Arc<AtomicBool>>,
     /// The jobs waiting for a free slot of [`crate::activity_jobs::MAX_CONCURRENT`],
@@ -137,6 +146,8 @@ impl AppState {
             manager_window: None,
             closed_tabs: 0,
             activity: ActivityLog::default(),
+            sync_requests: HashMap::new(),
+            sync_landed: HashMap::new(),
             cancels: HashMap::new(),
             queued: HashMap::new(),
             settings: Settings::load(),
@@ -3503,6 +3514,9 @@ impl AppState {
             {
                 session.set_notice(Some(notice));
             }
+            // The push the switch asks for is an activity: it shows in the
+            // list, and a refusal there says the commit exists.
+            self.push_after_commit(tab, cx);
         }
         self.pump_writes(tab, cx);
         // A ref job that waited for the commit runs now.
@@ -3586,6 +3600,74 @@ impl AppState {
             session.toggle_signoff();
             cx.notify();
         }
+    }
+
+    /// Flips the switch that pushes the branch to its upstream after every
+    /// commit of the window's active tab.
+    pub(crate) fn toggle_push_after(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if let Some(session) = self.session_mut(tab) {
+            session.toggle_push_after();
+            cx.notify();
+        }
+    }
+
+    /// Commits the window's active tab and pushes the branch afterwards, as
+    /// the switch asks: it is switched on for the commits to come, so the pane
+    /// says so.
+    pub(crate) fn commit_and_push(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab(window)
+            && let Some(session) = self.session_mut(tab)
+            && !session.push_after()
+        {
+            session.toggle_push_after();
+        }
+        self.commit(window, cx);
+    }
+
+    /// The push the commit of `tab` asked for: the current branch to its
+    /// upstream's remote, never forced and with no lease. A branch without an
+    /// upstream is said in the banner; the commit is in the repository.
+    fn push_after_commit(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(tab) = self.windows.tab(tab) else {
+            return;
+        };
+        if !tab.session.push_after() {
+            return;
+        }
+        let Some(state) = tab.session.current_branch_state().cloned() else {
+            return;
+        };
+        let Some(root) = tab.session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        let Some(remote) = remote_of(state.upstream.as_deref()) else {
+            let branch = state.name.clone();
+            if let Some(session) = self.session_mut(tab.id) {
+                session.set_write_failure(format!(
+                    "The commit was created; {branch} has no upstream to push to."
+                ));
+            }
+            return;
+        };
+        let request = SyncRequest {
+            job: SyncJob::Push {
+                root,
+                remote: remote.clone(),
+                targets: vec![
+                    PushCandidate::new(&state.name, state.upstream.as_deref(), state.track, None)
+                        .target(),
+                ],
+                options: PushOptions::default(),
+            },
+            repo_key: tab.worktree.repo.as_path().to_path_buf(),
+            label: tab.session.repository_label(),
+            remote,
+            after_commit: true,
+        };
+        self.start_sync(request, cx);
     }
 
     /// Closes the banner of a refused commit.

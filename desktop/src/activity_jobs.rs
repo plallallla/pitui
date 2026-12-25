@@ -1,17 +1,22 @@
-//! The network jobs the app runs — fetches and clones — as activities: how
-//! they start, how their progress reaches the list, how a cancel reaches the
-//! process, and what happens when they land. The app owns every job, so a
-//! closed tab or window never cancels one; see [`crate::activity`] for the
-//! list itself.
+//! The network jobs the app runs — fetches, pushes, pulls and clones — as
+//! activities: how they start, how their progress reaches the list, how a
+//! cancel reaches the process, and what happens when they land. The app owns
+//! every job, so a closed tab or window never cancels one; see
+//! [`crate::activity`] for the list itself.
 //!
 //! A fetch of a repository that is already being fetched is not started again
 //! by the automatic fetch: the one running counts for every tab of that
 //! repository. A manual fetch is queued behind it instead, since the user
 //! asked. A cancel kills the Git process and waits for it, so a `Cancelled`
 //! row means the process is gone — never that a future was dropped.
+//!
+//! A push or a pull keeps what it was asked as a [`SyncRequest`], so the list's
+//! Retry runs the same request again — never the commit a push was asked
+//! after — and its answer is kept as a [`SyncLanded`] for the dialog that
+//! asked, which the window reads once the activity ended.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,11 +28,16 @@ use std::{
 use gpui::{AppContext as _, Context};
 
 use pitui_git::desktop::remote_ops::{FetchError, FetchEvent, FetchReport, RefUpdate};
+use pitui_git::desktop::sync_ops::{
+    Autostash, PullError, PullOptions, PullOutcome, PullReport, PullStrategy, PushError,
+    PushOptions, PushOutcome, PushReport, PushTarget, PushUpdate,
+};
 
 use crate::activity::{ActivityId, ActivityKind, ActivityState, Failure, ProgressLine};
 use crate::app_state::AppState;
 use crate::git_io;
 use crate::state::Session;
+use crate::sync_dialogs::{outcome_text, refusal_hint};
 use crate::tabs::WindowId;
 
 /// How many network jobs run at once; the rest wait as `Queued` and start
@@ -60,6 +70,57 @@ pub(crate) enum QueuedJob {
         /// The window that asked, where the clone opens once it landed.
         open_in: Option<WindowId>,
     },
+    Push {
+        root: PathBuf,
+        remote: String,
+        targets: Vec<PushTarget>,
+        options: PushOptions,
+    },
+    Pull {
+        root: PathBuf,
+        options: PullOptions,
+    },
+}
+
+/// What a push or a pull runs, as the dialog that asked put it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SyncJob {
+    Push {
+        root: PathBuf,
+        remote: String,
+        targets: Vec<PushTarget>,
+        /// The leases of a protected push name the commit the remote has to be
+        /// at; there is never a forced push without one.
+        options: PushOptions,
+    },
+    Pull {
+        root: PathBuf,
+        options: PullOptions,
+    },
+}
+
+/// A push or a pull the app is asked for: what runs, and what the activity
+/// says of it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SyncRequest {
+    pub job: SyncJob,
+    /// The repository's common dir, so every tab of it reloads once it landed.
+    pub repo_key: PathBuf,
+    /// What the window calls the repository.
+    pub label: String,
+    /// The remote's name, for the activity's label.
+    pub remote: String,
+    /// A push a commit that just succeeded asked for: a failure says that the
+    /// commit exists, and a retry pushes again without committing.
+    pub after_commit: bool,
+}
+
+/// Git's answer to a push or a pull, for the dialog that asked: the report,
+/// or the failure in a sentence, sanitized like everything the list shows.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SyncLanded {
+    Push(Result<PushReport, String>),
+    Pull(Result<PullReport, String>),
 }
 
 /// The repository a fetch runs in, as the active tab of a window names it.
@@ -218,6 +279,19 @@ impl AppState {
     /// again; `false` when there is nothing to retry or no tab of the
     /// repository is open any more.
     pub(crate) fn retry_activity(&mut self, id: ActivityId, cx: &mut Context<Self>) -> bool {
+        let Some(activity) = self.activity.get(id) else {
+            return false;
+        };
+        // A push or a pull runs the same request again: the refs, the options
+        // and the leases as they were asked — a lease whose commit the remote
+        // left since is refused by Git again, which is the point of it.
+        if matches!(activity.kind, ActivityKind::Push | ActivityKind::Pull) {
+            let Some(request) = self.sync_requests.get(&id).cloned() else {
+                return false;
+            };
+            self.start_sync(request, cx);
+            return true;
+        }
         let Some((ActivityKind::Fetch { .. }, remote, repo_key)) =
             self.activity.get(id).and_then(|activity| {
                 Some((
@@ -255,7 +329,80 @@ impl AppState {
     /// Forgets the finished activities; the live ones stay.
     pub(crate) fn clear_finished_activities(&mut self, cx: &mut Context<Self>) {
         self.activity.clear_finished();
+        let kept: Vec<ActivityId> = self
+            .activity
+            .items()
+            .iter()
+            .map(|activity| activity.id)
+            .collect();
+        self.sync_requests.retain(|id, _| kept.contains(id));
+        self.sync_landed.retain(|id, _| kept.contains(id));
         cx.notify();
+    }
+
+    /// Forgets the answer of activity `id` once the dialog that asked for it
+    /// closed, so nothing is kept for a window that shows it no more.
+    pub(crate) fn forget_landed(&mut self, id: ActivityId) {
+        self.sync_landed.remove(&id);
+    }
+
+    /// Reloads every tab of the repository at `repo_key` that is on screen:
+    /// what the push dialog asks for once its fetch landed, so the rows and
+    /// the sidebar speak of the refs as they are now.
+    pub(crate) fn reload_tabs(&mut self, repo_key: &Path, cx: &mut Context<Self>) {
+        self.reload_repo_tabs(Some(repo_key), true, cx);
+    }
+
+    /// Remembers how a pull integrates the upstream, the choice the pull
+    /// dialog offers; it is saved with the settings.
+    pub(crate) fn set_pull_strategy(&mut self, strategy: PullStrategy, cx: &mut Context<Self>) {
+        if self.settings.pull_strategy == strategy {
+            return;
+        }
+        self.settings.pull_strategy = strategy;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    /// Starts a push or a pull as an activity, or queues it behind the jobs
+    /// running; the request is kept for the list's Retry and the answer for
+    /// the dialog.
+    pub(crate) fn start_sync(
+        &mut self,
+        request: SyncRequest,
+        cx: &mut Context<Self>,
+    ) -> ActivityId {
+        let kind = match request.job {
+            SyncJob::Push { .. } => ActivityKind::Push,
+            SyncJob::Pull { .. } => ActivityKind::Pull,
+        };
+        let id = self.activity.enqueue(
+            kind,
+            request.label.clone(),
+            Some(request.repo_key.clone()),
+            Some(request.remote.clone()),
+            Instant::now(),
+        );
+        let job = match &request.job {
+            SyncJob::Push {
+                root,
+                remote,
+                targets,
+                options,
+            } => QueuedJob::Push {
+                root: root.clone(),
+                remote: remote.clone(),
+                targets: targets.clone(),
+                options: options.clone(),
+            },
+            SyncJob::Pull { root, options } => QueuedJob::Pull {
+                root: root.clone(),
+                options: *options,
+            },
+        };
+        self.sync_requests.insert(id, request);
+        self.start_or_queue(id, job, cx);
+        id
     }
 
     /// Sets the automatic fetch interval — `None` switches it off — and keeps
@@ -377,6 +524,28 @@ impl AppState {
                 })
                 .detach();
             }
+            QueuedJob::Push {
+                root,
+                remote,
+                targets,
+                options,
+            } => {
+                let task = cx
+                    .background_spawn(git_io::push(root, remote, targets, options, cancel, events));
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    _ = this.update(cx, |app, cx| app.finish_push(id, outcome, cx));
+                })
+                .detach();
+            }
+            QueuedJob::Pull { root, options } => {
+                let task = cx.background_spawn(git_io::pull(root, options, cancel, events));
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    _ = this.update(cx, |app, cx| app.finish_pull(id, outcome, cx));
+                })
+                .detach();
+            }
         }
         self.poll_progress(id, progress, cx);
     }
@@ -476,17 +645,7 @@ impl AppState {
                 self.activity.finish(id, Err(failure), now);
             }
         }
-        if landed && let Some(key) = repo_key {
-            for tab in self.repo_tabs(&key) {
-                if self
-                    .windows
-                    .tab(tab)
-                    .is_some_and(|tab| !tab.session.is_loading())
-                {
-                    self.load(tab, cx);
-                }
-            }
-        }
+        self.reload_repo_tabs(repo_key.as_deref(), landed, cx);
         self.pump_queued(cx);
         cx.notify();
     }
@@ -551,6 +710,167 @@ impl AppState {
         cx.notify();
     }
 
+    /// Applies Git's answer to the push of activity `id`: the per-ref lines go
+    /// to the list, a push that moved anything reloads every tab of the
+    /// repository — the tracking refs moved with the branches — and a push
+    /// Git partly refused is a failure that says what went and what stayed.
+    /// The answer is kept for the dialog; a push a commit asked for says that
+    /// the commit exists whatever came of the push. A queued job takes the
+    /// freed slot.
+    fn finish_push(
+        &mut self,
+        id: ActivityId,
+        outcome: Result<PushReport, PushError>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let repo_key = self
+            .activity
+            .get(id)
+            .and_then(|activity| activity.repo_key.clone());
+        let after_commit = self
+            .sync_requests
+            .get(&id)
+            .is_some_and(|request| request.after_commit);
+        self.cancels.remove(&id);
+        let mut landed = false;
+        let answer = match &outcome {
+            Ok(report) => {
+                for update in &report.updates {
+                    self.activity.note(id, push_line(report, update));
+                }
+                let moved = report.moved();
+                let rejected = report.rejected();
+                if rejected > 0 {
+                    let refused: Vec<String> = report
+                        .updates
+                        .iter()
+                        .filter(|update| matches!(update.outcome, PushOutcome::Rejected { .. }))
+                        .map(|update| {
+                            format!("{}: {}", update.name(), outcome_text(&update.outcome))
+                        })
+                        .collect();
+                    let failure = Failure {
+                        kind: "Rejected".to_string(),
+                        message: crate::activity::sanitize(&format!(
+                            "{} rejected of {}: {}",
+                            rejected,
+                            report.updates.len(),
+                            refused.join(", ")
+                        )),
+                        hint: refusal_hint(report).unwrap_or_else(|| {
+                            "Fetch and review the remote commits, then push again.".to_string()
+                        }),
+                    };
+                    self.activity.finish(id, Err(failure), now);
+                } else {
+                    let summary = if moved == 0 {
+                        "Up to date".to_string()
+                    } else {
+                        format!("{moved} ref{} pushed", if moved == 1 { "" } else { "s" })
+                    };
+                    self.activity.finish(id, Ok(Some(summary)), now);
+                }
+                landed = moved > 0;
+                SyncLanded::Push(Ok(report.clone()))
+            }
+            Err(PushError::Cancelled) => {
+                self.activity
+                    .note(id, "Cancelled: the Git process was stopped.");
+                self.activity.cancelled(id, now);
+                SyncLanded::Push(Err(String::new()))
+            }
+            Err(error) => {
+                let failure = push_failure(after_commit, error);
+                self.activity.finish(id, Err(failure.clone()), now);
+                SyncLanded::Push(Err(failure.message))
+            }
+        };
+        self.sync_landed.insert(id, answer);
+        self.reload_repo_tabs(repo_key.as_deref(), landed, cx);
+        self.pump_queued(cx);
+        cx.notify();
+    }
+
+    /// Applies Git's answer to the pull of activity `id`: what it did to the
+    /// branch goes to the list, every tab of the repository reloads — the
+    /// working tree and the history moved — and a pull that stopped on a
+    /// conflict is a failure that points at the assistant, which the reload
+    /// brings up. A queued job takes the freed slot.
+    fn finish_pull(
+        &mut self,
+        id: ActivityId,
+        outcome: Result<PullReport, PullError>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let repo_key = self
+            .activity
+            .get(id)
+            .and_then(|activity| activity.repo_key.clone());
+        self.cancels.remove(&id);
+        let mut landed = false;
+        let answer = match &outcome {
+            Ok(report) => {
+                self.activity.note(id, pull_line(report));
+                if report.autostash == Autostash::Conflict {
+                    self.activity.note(
+                        id,
+                        "The stashed changes could not be put back; the entry stays in the stash list.",
+                    );
+                }
+                if report.outcome == PullOutcome::Conflict {
+                    let failure = Failure {
+                        kind: "Conflict".to_string(),
+                        message: crate::activity::sanitize(&pull_line(report)),
+                        hint: "Resolve the conflicted files in the assistant, then finish or abort the operation."
+                            .to_string(),
+                    };
+                    self.activity.finish(id, Err(failure), now);
+                } else {
+                    let summary = pull_summary(report).to_string();
+                    self.activity.finish(id, Ok(Some(summary)), now);
+                }
+                landed = true;
+                SyncLanded::Pull(Ok(report.clone()))
+            }
+            Err(PullError::Cancelled) => {
+                self.activity
+                    .note(id, "Cancelled: the Git process was stopped.");
+                self.activity.cancelled(id, now);
+                SyncLanded::Pull(Err(String::new()))
+            }
+            Err(error) => {
+                let failure = pull_failure(error);
+                self.activity.finish(id, Err(failure.clone()), now);
+                SyncLanded::Pull(Err(failure.message))
+            }
+        };
+        self.sync_landed.insert(id, answer);
+        self.reload_repo_tabs(repo_key.as_deref(), landed, cx);
+        self.pump_queued(cx);
+        cx.notify();
+    }
+
+    /// Reloads every tab of `repo_key` that is on screen, once a job landed.
+    fn reload_repo_tabs(&mut self, repo_key: Option<&Path>, landed: bool, cx: &mut Context<Self>) {
+        if !landed {
+            return;
+        }
+        let Some(key) = repo_key else {
+            return;
+        };
+        for tab in self.repo_tabs(key) {
+            if self
+                .windows
+                .tab(tab)
+                .is_some_and(|tab| !tab.session.is_loading())
+            {
+                self.load(tab, cx);
+            }
+        }
+    }
+
     /// Starts the queued jobs that a freed slot allows.
     fn pump_queued(&mut self, cx: &mut Context<Self>) {
         let running = self.activity.live_count() - self.queued.len();
@@ -578,17 +898,8 @@ impl AppState {
 /// The failure the list shows: its kind, Git's words scrubbed, and what the
 /// user can do about it.
 fn failure_of(kind: &pitui_git::desktop::remote_ops::FailureKind, message: &str) -> Failure {
-    use pitui_git::desktop::remote_ops::FailureKind;
-    let label = match kind {
-        FailureKind::Auth => "Authentication",
-        FailureKind::HostKey => "Host key",
-        FailureKind::Network => "Network",
-        FailureKind::Timeout => "Timeout",
-        FailureKind::NotFound => "Not found",
-        FailureKind::Other => "Git",
-    };
     Failure {
-        kind: label.to_string(),
+        kind: failure_label(kind).to_string(),
         message: crate::activity::sanitize(message),
         hint: kind.hint().to_string(),
     }
@@ -614,5 +925,144 @@ fn clone_message(error: &pitui_git::desktop::remote_ops::CloneError) -> String {
         CloneError::Git(failure, _) => failure.stderr.clone(),
         CloneError::Timeout(_) => "Git did not finish in time.".to_string(),
         CloneError::Cancelled(_) => String::new(),
+    }
+}
+
+/// One ref of a push as the list reads it: `main → origin/main: fast-forward
+/// a1b2c3d..d4e5f6a`.
+fn push_line(report: &PushReport, update: &PushUpdate) -> String {
+    let source = update
+        .source
+        .as_deref()
+        .map(|source| {
+            source
+                .strip_prefix("refs/heads/")
+                .or_else(|| source.strip_prefix("refs/tags/"))
+                .unwrap_or(source)
+        })
+        .unwrap_or("-");
+    let mut line = format!(
+        "{} \u{2192} {}/{}: {}",
+        source,
+        report.remote,
+        update.name(),
+        outcome_text(&update.outcome)
+    );
+    if let (Some(from), Some(to)) = (update.from.as_deref(), update.to.as_deref()) {
+        let separator = match update.outcome {
+            PushOutcome::Forced => "...",
+            _ => "..",
+        };
+        line.push_str(&format!(" {from}{separator}{to}"));
+    }
+    line
+}
+
+/// What a pull did, as the list reads it.
+fn pull_line(report: &PullReport) -> String {
+    match &report.outcome {
+        PullOutcome::AlreadyUpToDate => {
+            format!("Already up to date with {}.", report.upstream)
+        }
+        PullOutcome::FastForward { from, to } => match from {
+            Some(from) => format!("Fast-forwarded {}..{}.", from.short(), to.short()),
+            None => format!("Fast-forwarded to {}.", to.short()),
+        },
+        PullOutcome::Merged => format!("Merged {}.", report.upstream),
+        PullOutcome::Rebased => format!("Rebased onto {}.", report.upstream),
+        PullOutcome::Conflict => {
+            "Stopped on a conflict; the merge or rebase is in progress.".to_string()
+        }
+    }
+}
+
+/// The few words the list shows of a pull that landed.
+fn pull_summary(report: &PullReport) -> &'static str {
+    match report.outcome {
+        PullOutcome::AlreadyUpToDate => "Up to date",
+        PullOutcome::FastForward { .. } => "Fast-forwarded",
+        PullOutcome::Merged => "Merged",
+        PullOutcome::Rebased => "Rebased",
+        PullOutcome::Conflict => "Conflict",
+    }
+}
+
+/// Why a push did not happen, in the list's words; a push a commit asked for
+/// says first that the commit exists.
+fn push_failure(after_commit: bool, error: &PushError) -> Failure {
+    let mut text = match error {
+        PushError::Git(failure) => failure.stderr.clone(),
+        PushError::Timeout => "Git did not finish in time.".to_string(),
+        PushError::Cancelled => String::new(),
+        PushError::Remote(problem) => format!("{problem}"),
+        PushError::Ref(problem) => format!("{problem}"),
+    };
+    if after_commit && !text.is_empty() {
+        text = format!("The commit was created; the push did not go through: {text}");
+    } else if after_commit {
+        text = "The commit was created; the push did not go through.".to_string();
+    }
+    Failure {
+        kind: failure_label(&error.kind()).to_string(),
+        message: crate::activity::sanitize(&text),
+        hint: if after_commit {
+            "The commit is in the repository; Retry pushes it again and commits nothing."
+                .to_string()
+        } else {
+            error.kind().hint().to_string()
+        },
+    }
+}
+
+/// Why a pull did not happen, in the list's words, by what stood in the way.
+fn pull_failure(error: &PullError) -> Failure {
+    let (kind, hint) = match error {
+        PullError::Detached => ("Detached", "Check out a branch to pull into."),
+        PullError::NoUpstream { .. } => {
+            ("No upstream", "Set an upstream on the branch, then pull.")
+        }
+        PullError::Diverged => (
+            "Diverged",
+            "Merge or rebase instead of fast-forwarding; nothing changed.",
+        ),
+        PullError::LocalChanges(_) => (
+            "Local changes",
+            "Commit or stash the changes, or tick Autostash in the pull dialog.",
+        ),
+        PullError::Invalid(_) => ("Configuration", "Fix the branch's upstream configuration."),
+        PullError::Git(_) | PullError::Timeout | PullError::Cancelled => {
+            (failure_label(&error.kind()), error.kind().hint())
+        }
+    };
+    let kind = kind.to_string();
+    let hint = hint.to_string();
+    let mut text = match error {
+        PullError::Git(failure) => failure.stderr.clone(),
+        PullError::Timeout => "Git did not finish in time.".to_string(),
+        PullError::Cancelled => String::new(),
+        PullError::LocalChanges(line) => line.trim_start_matches("error:").trim().to_string(),
+        other => other.to_string(),
+    };
+    if let PullError::LocalChanges(_) = error {
+        text = format!("Nothing was pulled: {text}");
+    }
+    Failure {
+        kind,
+        message: crate::activity::sanitize(&text),
+        hint,
+    }
+}
+
+/// The category a sync failure sorts by: the remote's kinds as the fetch reads
+/// them, and Git's own words otherwise.
+fn failure_label(kind: &pitui_git::desktop::remote_ops::FailureKind) -> &'static str {
+    use pitui_git::desktop::remote_ops::FailureKind;
+    match kind {
+        FailureKind::Auth => "Authentication",
+        FailureKind::HostKey => "Host key",
+        FailureKind::Network => "Network",
+        FailureKind::Timeout => "Timeout",
+        FailureKind::NotFound => "Not found",
+        FailureKind::Other => "Git",
     }
 }

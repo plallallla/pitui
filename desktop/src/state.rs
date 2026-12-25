@@ -372,6 +372,9 @@ pub struct CommitState {
     /// Append a `Signed-off-by:` line for the committer. A preference, so it
     /// survives a repository switch.
     signoff: bool,
+    /// Push the branch to its upstream once the commit lands, as an activity;
+    /// never forced. A preference, like the sign-off.
+    push_after: bool,
     /// What Git said about the index, the identity and the commit an amend
     /// would replace, as of the last load.
     commit_context: Option<CommitContext>,
@@ -787,9 +790,11 @@ impl Session {
         self.clear_details();
         // The message belongs to the repository it was written in, and so do
         // the commit it would amend and the reasons of the last failure. The
-        // sign-off is how the user signs every commit, so it stays.
+        // sign-off is how the user signs every commit and the push after it
+        // how they publish it, so both stay.
         self.commit = CommitState {
             signoff: self.commit.signoff,
+            push_after: self.commit.push_after,
             ..CommitState::default()
         };
     }
@@ -2719,6 +2724,13 @@ impl Session {
         self.write_failure.take().is_some()
     }
 
+    /// Shows the failure banner with `message`: what a job outside the write
+    /// queue — a pull or a push a commit asked for — says when it could not
+    /// start.
+    pub fn set_write_failure(&mut self, message: String) {
+        self.write_failure = Some(sanitize_failure(&message));
+    }
+
     /// Takes the sentence saying what the last write did, for the notice
     /// shown once the reload landed.
     pub fn take_write_notice(&mut self) -> Option<String> {
@@ -4134,6 +4146,17 @@ impl Session {
     pub fn toggle_signoff(&mut self) -> bool {
         self.commit.signoff = !self.commit.signoff;
         self.commit.signoff
+    }
+
+    /// Whether the next commit is pushed to its upstream once it lands.
+    pub fn push_after(&self) -> bool {
+        self.commit.push_after
+    }
+
+    /// Flips the push-after-commit switch and returns whether it is on now.
+    pub fn toggle_push_after(&mut self) -> bool {
+        self.commit.push_after = !self.commit.push_after;
+        self.commit.push_after
     }
 
     /// What the configuration says about signing commits, `None` until Git has

@@ -46,6 +46,16 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
         "Every remote, and prune stale tracking refs",
     ),
     (
+        "Pull",
+        "Pull…",
+        "Fetch and integrate the upstream of the current branch",
+    ),
+    (
+        "Push",
+        "Push…",
+        "Branches and tags to a remote, with what Git would do first",
+    ),
+    (
         "Clone",
         "Clone Repository…",
         "Clone a URL into a new directory",

@@ -68,7 +68,15 @@ pub(crate) fn render_commit_pane(
         .children(failure.map(|message| failure_block(&message, draft_offer, cx)))
         .children(output.map(|message| output_block(&message, cx)))
         .child(status_row(view, session, cx))
-        .child(editor_box(view, session, window, cx))
+        // The editor carries the `TextInput` context itself; this wrapper adds
+        // the one ⌘/Ctrl+Enter and ⌘/Ctrl+⇧Enter are bound to, so they commit
+        // only from here and answer no confirmation elsewhere.
+        .child(
+            div()
+                .key_context("CommitEditor")
+                .flex_none()
+                .child(editor_box(view, session, window, cx)),
+        )
 }
 
 /// Why the last commit did not happen, in Git's or the hook's own words, with
@@ -198,6 +206,11 @@ fn status_row(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> D
             .snapshot()
             .is_some_and(|snapshot| snapshot.head.is_some());
     let signing = session.signing().is_some_and(|signing| signing.enabled);
+    // The push after a commit goes to the branch's upstream; the switch is
+    // offered only where there is one.
+    let push_after = session
+        .current_branch_state()
+        .is_some_and(|state| state.upstream.is_some());
     let has_recent = !session.recent_messages().is_empty() || !session.recent_authors().is_empty();
     let blocker = session.commit_blocker();
     // A commit waiting for the writes in flight is under way as far as the
@@ -257,6 +270,14 @@ fn status_row(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> D
             session.signoff(),
             cx.listener(|view: &mut Workspace, _, _, cx| view.toggle_signoff(cx)),
         ))
+        .children(push_after.then(|| {
+            changes::toggle(
+                "commit-push",
+                "Push",
+                session.push_after(),
+                cx.listener(|view: &mut Workspace, _, _, cx| view.toggle_push_after(cx)),
+            )
+        }))
         .children(signing.then(|| {
             // The padlock is an emoji whatever the font does with it; the word
             // beside it is what carries the muted tone.

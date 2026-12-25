@@ -50,6 +50,8 @@ mod selection;
 mod settings;
 mod sidebar;
 mod state;
+mod sync_dialog;
+mod sync_dialogs;
 mod syntax;
 mod tabs;
 mod text_input;

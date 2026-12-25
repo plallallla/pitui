@@ -1,5 +1,6 @@
-//! The activity list of the desktop client: every fetch, clone and connection
-//! test the app runs, with its progress, its cancel and its outcome.
+//! The activity list of the desktop client: every fetch, push, pull, clone and
+//! connection test the app runs, with its progress, its cancel and its
+//! outcome.
 //!
 //! The log is the model behind the activity panel and nothing else: it holds
 //! what was heard about a job and never runs Git — the jobs run elsewhere and
@@ -40,6 +41,11 @@ pub enum ActivityKind {
     Fetch { all: bool, automatic: bool },
     /// A clone into the clone directory.
     Clone,
+    /// A push to the remote [`Activity::remote`] names.
+    Push,
+    /// A pull of the current branch's upstream on the remote
+    /// [`Activity::remote`] names.
+    Pull,
 }
 
 /// Where a job is. The first three are live — the panel shows them as running
@@ -382,8 +388,8 @@ impl ActivityLog {
     }
 
     /// What the panel calls the activity: `Fetch origin`, `Fetch all remotes`,
-    /// `Fetch origin (auto)`, `Clone kit`. A fetch of one remote it does not
-    /// name reads `Fetch` alone.
+    /// `Fetch origin (auto)`, `Clone kit`, `Push origin`, `Pull origin`. A job
+    /// of one remote it does not name reads the verb alone.
     pub fn label(&self, activity: &Activity) -> String {
         let automatic = matches!(
             activity.kind,
@@ -399,6 +405,14 @@ impl ActivityLog {
                 None => "Fetch".to_owned(),
             },
             ActivityKind::Clone => format!("Clone {}", activity.repo_label),
+            ActivityKind::Push => match &activity.remote {
+                Some(remote) => format!("Push {remote}"),
+                None => "Push".to_owned(),
+            },
+            ActivityKind::Pull => match &activity.remote {
+                Some(remote) => format!("Pull {remote}"),
+                None => "Pull".to_owned(),
+            },
         };
         if automatic {
             format!("{what} (auto)")

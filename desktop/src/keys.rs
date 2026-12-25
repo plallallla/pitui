@@ -54,9 +54,13 @@ actions!(
         PastePatch,
         Fetch,
         FetchAll,
+        Pull,
+        Push,
         Clone,
         ShowRemotes,
-        ShowActivity
+        ShowActivity,
+        Commit,
+        CommitAndPush
     ]
 );
 
@@ -93,7 +97,11 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("CopyAuthor", "cmd-shift-a", "ctrl-shift-a"),
     ("OpenReviewWindow", "cmd-shift-o", "ctrl-shift-o"),
     ("OpenManager", "cmd-shift-m", "ctrl-shift-m"),
-    ("CycleLayout", "cmd-shift-l", "ctrl-shift-l"),
+    // Fork pulls with ⌘⇧L and pushes with ⌘⇧K; the layout cycle, a project
+    // supplement, moves to ⌘⌥⇧L for it, as the fetch of every remote sits.
+    ("CycleLayout", "cmd-alt-shift-l", "ctrl-alt-shift-l"),
+    ("Pull", "cmd-shift-l", "ctrl-shift-l"),
+    ("Push", "cmd-shift-k", "ctrl-shift-k"),
     ("CycleFocus", "tab", "tab"),
     ("CycleFocusBack", "shift-tab", "shift-tab"),
     ("Find", "cmd-f", "ctrl-f"),
@@ -119,6 +127,19 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("Clone", "cmd-shift-n", "ctrl-shift-n"),
     ("ShowActivity", "cmd-shift-j", "ctrl-shift-j"),
 ];
+
+/// The keys of the two contextual commit bindings on this platform: ⌘/Ctrl+Enter
+/// commits, ⌘/Ctrl+⇧Enter commits and pushes. Kept apart from [`BINDINGS`],
+/// as the global ⌘/Ctrl+Enter answers a confirmation.
+fn commit_keys(action: &str) -> &'static str {
+    let macos = cfg!(target_os = "macos");
+    match action {
+        "Commit" if macos => "cmd-enter",
+        "Commit" => "ctrl-enter",
+        "CommitAndPush" if macos => "cmd-shift-enter",
+        _ => "ctrl-shift-enter",
+    }
+}
 
 /// The keys `action` of [`BINDINGS`] is bound to on this platform; `""` for a
 /// name the table does not hold, which binds nothing.
@@ -187,6 +208,8 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(keys("PastePatch"), PastePatch, None),
         KeyBinding::new(keys("Fetch"), Fetch, None),
         KeyBinding::new(keys("FetchAll"), FetchAll, None),
+        KeyBinding::new(keys("Pull"), Pull, None),
+        KeyBinding::new(keys("Push"), Push, None),
         KeyBinding::new(keys("Clone"), Clone, None),
         KeyBinding::new(keys("ShowActivity"), ShowActivity, None),
         // Space stages or unstages the selected files where the file column of
@@ -197,6 +220,15 @@ pub fn install(cx: &mut App) {
         // Delete removes the selected hit from the results list, and only
         // there: the `SearchList` context is the list's alone.
         KeyBinding::new("delete", RemoveSearchHit, Some("SearchList")),
+        // ⌘/Ctrl+Enter commits from the message editor and ⌘/Ctrl+⇧Enter
+        // commits and pushes; only there, where the message is — the
+        // `CommitEditor` context is the editor's own.
+        KeyBinding::new(commit_keys("Commit"), Commit, Some("CommitEditor")),
+        KeyBinding::new(
+            commit_keys("CommitAndPush"),
+            CommitAndPush,
+            Some("CommitEditor"),
+        ),
     ];
     // A text field edits through a key-down listener, but gpui runs the
     // bindings before any listener and a handled action keeps the key from
@@ -325,6 +357,12 @@ mod tests {
             assert_eq!(shortcut("FetchAll").as_deref(), Some("⌘⌥⇧U"));
             assert_eq!(shortcut("Clone").as_deref(), Some("⌘⇧N"));
             assert_eq!(shortcut("ShowActivity").as_deref(), Some("⌘⇧J"));
+            // Pull and push are Fork's; the layout cycle moved for them.
+            assert_eq!(shortcut("Pull").as_deref(), Some("⌘⇧L"));
+            assert_eq!(shortcut("Push").as_deref(), Some("⌘⇧K"));
+            assert_eq!(shortcut("CycleLayout").as_deref(), Some("⌘⌥⇧L"));
+            assert_eq!(commit_keys("Commit"), "cmd-enter");
+            assert_eq!(commit_keys("CommitAndPush"), "cmd-shift-enter");
         } else {
             assert_eq!(shortcut("ShowSearch").as_deref(), Some("Ctrl+Shift+F"));
             assert_eq!(shortcut("GoBack").as_deref(), Some("Alt+Left"));
@@ -336,6 +374,11 @@ mod tests {
             assert_eq!(shortcut("Fetch").as_deref(), Some("Ctrl+Shift+U"));
             assert_eq!(shortcut("FetchAll").as_deref(), Some("Ctrl+Alt+Shift+U"));
             assert_eq!(shortcut("ShowActivity").as_deref(), Some("Ctrl+Shift+J"));
+            assert_eq!(shortcut("Pull").as_deref(), Some("Ctrl+Shift+L"));
+            assert_eq!(shortcut("Push").as_deref(), Some("Ctrl+Shift+K"));
+            assert_eq!(shortcut("CycleLayout").as_deref(), Some("Ctrl+Alt+Shift+L"));
+            assert_eq!(commit_keys("Commit"), "ctrl-enter");
+            assert_eq!(commit_keys("CommitAndPush"), "ctrl-shift-enter");
         }
         assert_eq!(shortcut("Nope"), None);
         assert_eq!(shortcut("AllCommits"), None);

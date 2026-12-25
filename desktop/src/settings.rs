@@ -1,5 +1,6 @@
 //! The user's settings of the desktop client, kept in `settings.json` under
-//! the data directory: the automatic fetch interval and where clones go.
+//! the data directory: the automatic fetch interval, where clones go and how
+//! a pull integrates the upstream.
 //!
 //! Nothing here asks the user anything. [`Settings::load`] reads the file and
 //! answers the built-in settings for anything it cannot make sense of — a
@@ -16,6 +17,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use pitui_git::desktop::sync_ops::PullStrategy;
 use serde::{Deserialize, Serialize};
 
 use crate::drafts::data_local_dir;
@@ -33,8 +35,8 @@ const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const AUTO_FETCH_CHOICES: [Option<u32>; 6] =
     [None, Some(1), Some(5), Some(10), Some(30), Some(60)];
 
-/// The user's settings: how often the app fetches by itself, and where a clone
-/// goes.
+/// The user's settings: how often the app fetches by itself, where a clone
+/// goes and how a pull integrates the upstream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// How many minutes to wait between two automatic fetches; `None` when the
@@ -43,14 +45,18 @@ pub struct Settings {
     /// The directory a clone is offered; `None` for the user's home directory,
     /// whatever [`clone_target`](Self::clone_target) finds that to be.
     pub clone_directory: Option<PathBuf>,
+    /// How a pull integrates the upstream: the last choice of the pull dialog,
+    /// what its next pull offers.
+    pub pull_strategy: PullStrategy,
 }
 
 impl Default for Settings {
-    /// A fetch every ten minutes and clones in the home directory.
+    /// A fetch every ten minutes, clones in the home directory and merges.
     fn default() -> Self {
         Self {
             auto_fetch_minutes: Some(10),
             clone_directory: None,
+            pull_strategy: PullStrategy::default(),
         }
     }
 }
@@ -146,6 +152,8 @@ struct FileSettings {
     schema_version: u32,
     auto_fetch_minutes: Option<u32>,
     clone_directory: Option<PathBuf>,
+    /// `merge`, `rebase` or `ff-only`; anything else reads as `merge`.
+    pull_strategy: String,
 }
 
 impl FileSettings {
@@ -155,6 +163,7 @@ impl FileSettings {
             schema_version: SCHEMA_VERSION,
             auto_fetch_minutes: settings.auto_fetch_minutes,
             clone_directory: settings.clone_directory.clone(),
+            pull_strategy: strategy_name(settings.pull_strategy).to_string(),
         }
     }
 }
@@ -187,8 +196,28 @@ fn read_at(path: &Path) -> Settings {
         .map(|file| Settings {
             auto_fetch_minutes: file.auto_fetch_minutes,
             clone_directory: file.clone_directory,
+            pull_strategy: strategy_named(&file.pull_strategy),
         })
         .unwrap_or_default()
+}
+
+/// `strategy` as the file names it.
+fn strategy_name(strategy: PullStrategy) -> &'static str {
+    match strategy {
+        PullStrategy::Merge => "merge",
+        PullStrategy::Rebase => "rebase",
+        PullStrategy::FastForwardOnly => "ff-only",
+    }
+}
+
+/// The strategy the file names; a name this app does not know reads as the
+/// merge, so a file from elsewhere never keeps a pull from running.
+fn strategy_named(name: &str) -> PullStrategy {
+    match name {
+        "rebase" => PullStrategy::Rebase,
+        "ff-only" => PullStrategy::FastForwardOnly,
+        _ => PullStrategy::Merge,
+    }
 }
 
 /// The settings file under the user data directory `base`.
@@ -275,6 +304,7 @@ mod tests {
             Settings {
                 auto_fetch_minutes: Some(10),
                 clone_directory: None,
+                pull_strategy: PullStrategy::Merge,
             }
         );
     }
@@ -286,6 +316,7 @@ mod tests {
         let settings = Settings {
             auto_fetch_minutes: Some(30),
             clone_directory: Some(PathBuf::from("/Users/me/src")),
+            pull_strategy: PullStrategy::Merge,
         };
         settings.save_to(&path).unwrap();
         assert_eq!(load_from(&path), settings);
@@ -293,6 +324,7 @@ mod tests {
         let off = Settings {
             auto_fetch_minutes: None,
             clone_directory: None,
+            pull_strategy: PullStrategy::Merge,
         };
         off.save_to(&path).unwrap();
         assert_eq!(load_from(&path), off);
@@ -371,6 +403,7 @@ mod tests {
             Settings {
                 auto_fetch_minutes: None,
                 clone_directory: None,
+                pull_strategy: PullStrategy::Merge,
             }
         );
     }
@@ -386,6 +419,7 @@ mod tests {
             Settings {
                 auto_fetch_minutes: Some(10),
                 clone_directory: Some(PathBuf::from("/Users/me/src")),
+                pull_strategy: PullStrategy::Merge,
             }
         );
         let (_dir, path) = file_with("{\"schema_version\": 1, \"auto_fetch_minutes\": 1}");
@@ -394,6 +428,7 @@ mod tests {
             Settings {
                 auto_fetch_minutes: Some(1),
                 clone_directory: None,
+                pull_strategy: PullStrategy::Merge,
             }
         );
     }
@@ -409,6 +444,7 @@ mod tests {
             Settings {
                 auto_fetch_minutes: Some(5),
                 clone_directory: Some(PathBuf::from("/srv")),
+                pull_strategy: PullStrategy::Merge,
             }
         );
     }
@@ -418,6 +454,7 @@ mod tests {
         let with = |minutes: Option<u32>| Settings {
             auto_fetch_minutes: minutes,
             clone_directory: None,
+            pull_strategy: PullStrategy::Merge,
         };
         assert_eq!(
             with(Some(1)).auto_fetch_interval(),
@@ -447,6 +484,7 @@ mod tests {
                 Settings {
                     auto_fetch_minutes: *minutes,
                     clone_directory: None,
+                    pull_strategy: PullStrategy::Merge,
                 }
                 .auto_fetch_interval()
             })
@@ -474,6 +512,7 @@ mod tests {
         let chosen = Settings {
             auto_fetch_minutes: None,
             clone_directory: Some(PathBuf::from("/Volumes/Work/src")),
+            pull_strategy: PullStrategy::Merge,
         };
         // A chosen directory wins, whatever the machine says.
         assert_eq!(
@@ -529,6 +568,7 @@ mod tests {
         let settings = Settings {
             auto_fetch_minutes: Some(5),
             clone_directory: None,
+            pull_strategy: PullStrategy::Merge,
         };
         settings.save_to(&path).unwrap();
         assert_eq!(names_in(&dir.path().join("pitui")), ["settings.json"]);
@@ -545,6 +585,7 @@ mod tests {
         let settings = Settings {
             auto_fetch_minutes: Some(10),
             clone_directory: None,
+            pull_strategy: PullStrategy::Merge,
         };
         settings.save_to(&path).unwrap();
         let value: serde_json::Value =
@@ -555,8 +596,32 @@ mod tests {
                 "schema_version": 1,
                 "auto_fetch_minutes": 10,
                 "clone_directory": null,
+                "pull_strategy": "merge",
             })
         );
+    }
+
+    #[test]
+    fn a_pull_strategy_the_file_names_is_kept_and_another_name_is_the_merge() {
+        for (text, strategy) in [
+            ("rebase", PullStrategy::Rebase),
+            ("ff-only", PullStrategy::FastForwardOnly),
+            ("merge", PullStrategy::Merge),
+            ("squash", PullStrategy::Merge),
+        ] {
+            let (_dir, path) = file_with(&format!(
+                "{{\"schema_version\": 1, \"pull_strategy\": \"{text}\"}}"
+            ));
+            assert_eq!(load_from(&path).pull_strategy, strategy, "{text}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings {
+            pull_strategy: PullStrategy::Rebase,
+            ..Settings::default()
+        };
+        settings.save_to(&path).unwrap();
+        assert_eq!(load_from(&path), settings);
     }
 
     #[test]

@@ -17,7 +17,8 @@ use pitui_git::desktop::patch_io::{
 use pitui_git::desktop::{
     Action, ActionError, CommitContext, CommitError, CommitReport, CommitRequest, Comparison,
     Conflict, Details, DiffEnd, HistoryPage, InitError, InitOptions, InitReport, MAX_PATCH_BYTES,
-    PatchOptions, PatchText, Progress, RepoSummary, ScanError, ScanLimits, ScanOutcome, Snapshot,
+    PatchOptions, PatchText, Progress, Refs, RepoSummary, ScanError, ScanLimits, ScanOutcome,
+    Snapshot,
     blob::{self, BlobRead},
     discard,
     discovery::Repository,
@@ -247,6 +248,9 @@ fn state_line(after: &pitui_git::desktop::Ongoing) -> String {
 pub enum RefFailure {
     Ref(RefError),
     Switch(SwitchError),
+    /// A fast-forward Git could not make: a diverged upstream, one that is
+    /// gone, or local changes in the way.
+    FastForward(FastForwardError),
     Git(GitFailure),
 }
 
@@ -257,6 +261,8 @@ impl RefFailure {
         match self {
             Self::Ref(RefError::Git(failure)) | Self::Git(failure) => failure.stderr.clone(),
             Self::Ref(error) => error.to_string(),
+            Self::FastForward(FastForwardError::Git(failure)) => failure.stderr.clone(),
+            Self::FastForward(error) => error.to_string(),
             Self::Switch(SwitchError::Ref(RefError::Git(failure))) => failure.stderr.clone(),
             Self::Switch(SwitchError::LocalChanges(line)) => {
                 line.trim_start_matches("error:").trim().to_string()
@@ -278,8 +284,15 @@ impl fmt::Display for RefFailure {
         match self {
             Self::Ref(error) => write!(formatter, "{error}"),
             Self::Switch(error) => write!(formatter, "{error}"),
+            Self::FastForward(error) => write!(formatter, "{error}"),
             Self::Git(failure) => write!(formatter, "{failure}"),
         }
+    }
+}
+
+impl From<FastForwardError> for RefFailure {
+    fn from(error: FastForwardError) -> Self {
+        Self::FastForward(error)
     }
 }
 
@@ -371,6 +384,24 @@ pub async fn run_ref(root: PathBuf, job: RefJob) -> Result<RefOutcome, RefFailur
         RefJob::DeleteTags { names } => {
             let deleted = ref_ops::delete_tags(&root, names)?;
             Ok(RefOutcome::deletions(deleted, "tag"))
+        }
+        RefJob::FastForward { branch } => {
+            let report = sync_ops::fast_forward(&root, branch)?;
+            Ok(RefOutcome::done(match report.outcome() {
+                sync_ops::FastForwardOutcome::FastForwarded => format!(
+                    "Fast-forwarded {} to {} ({} \u{2192} {}).",
+                    report.branch,
+                    report.upstream,
+                    report.from.short(),
+                    report.to.short()
+                ),
+                sync_ops::FastForwardOutcome::AlreadyUpToDate => {
+                    format!(
+                        "{} is already up to date with {}.",
+                        report.branch, report.upstream
+                    )
+                }
+            }))
         }
     }
 }
@@ -606,6 +637,12 @@ pub async fn remotes(root: PathBuf) -> Result<Vec<Remote>, RemoteError> {
     remote_ops::remotes(&root)
 }
 
+/// The refs of the repository at `root` as the sidebar lists them, with the
+/// upstream state of every local branch: what the push dialog lists.
+pub async fn refs(root: PathBuf) -> Result<Refs, GitFailure> {
+    pitui_git::desktop::refs(&root)
+}
+
 /// The validation of a remote name the dialog runs as the user types.
 pub fn check_remote_name(name: &str) -> Result<(), RemoteError> {
     remote_ops::check_remote_name(name)
@@ -693,4 +730,81 @@ pub async fn clone(
     remote_ops::clone(&cwd, &url, &target, &cancel, None, &mut |event| {
         let _ = events.send(event);
     })
+}
+
+use pitui_git::desktop::sync_ops::{
+    self as sync_ops, FastForwardError, PullError, PullOptions, PullReport, PushError, PushOptions,
+    PushReport, PushTarget, SyncEvent,
+};
+
+/// Asks Git what pushing `targets` to `remote` would do, without doing it;
+/// see [`pitui_git::desktop::sync_ops::push_plan`]. A dry run talks to the
+/// remote, so it is killed at [`TEST_TIMEOUT`].
+pub async fn push_plan(
+    root: PathBuf,
+    remote: String,
+    targets: Vec<PushTarget>,
+    options: PushOptions,
+    cancel: Arc<AtomicBool>,
+) -> Result<PushReport, PushError> {
+    sync_ops::push_plan(
+        &root,
+        &remote,
+        &targets,
+        &options,
+        &cancel,
+        Some(PLAN_TIMEOUT),
+    )
+}
+
+/// How long a dry run may take: it talks to the remote, but the user is
+/// waiting on the dialog.
+pub const PLAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Pushes `targets` to `remote` with `options`; every progress line goes to
+/// `events` while Git runs, and the process is killed when `cancel` is set.
+/// The options carry the leases of a protected push, each naming the commit
+/// the remote has to be at — never a forced push without one.
+pub async fn push(
+    root: PathBuf,
+    remote: String,
+    targets: Vec<PushTarget>,
+    options: PushOptions,
+    cancel: Arc<AtomicBool>,
+    events: Sender<FetchEvent>,
+) -> Result<PushReport, PushError> {
+    sync_ops::push(
+        &root,
+        &remote,
+        &targets,
+        &options,
+        &cancel,
+        None,
+        &mut |event| {
+            // A receiver that went away only means nobody shows the progress
+            // any more; the push itself runs to the end or to its cancel.
+            let _ = events.send(sync_event(event));
+        },
+    )
+}
+
+/// Pulls the upstream of the current branch with `options`; the progress goes
+/// to `events`, and the process is killed when `cancel` is set.
+pub async fn pull(
+    root: PathBuf,
+    options: PullOptions,
+    cancel: Arc<AtomicBool>,
+    events: Sender<FetchEvent>,
+) -> Result<PullReport, PullError> {
+    sync_ops::pull(&root, &options, &cancel, None, &mut |event| {
+        let _ = events.send(sync_event(event));
+    })
+}
+
+/// A line of a push or a pull as the activity list reads a line of a fetch.
+fn sync_event(event: SyncEvent) -> FetchEvent {
+    match event {
+        SyncEvent::Progress(progress) => FetchEvent::Progress(progress),
+        SyncEvent::Note(line) => FetchEvent::Note(line),
+    }
 }
