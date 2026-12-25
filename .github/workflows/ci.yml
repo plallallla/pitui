@@ -71,59 +71,99 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
+      # The JSON goes to a file first: a line cargo prints on the way must not
+      # end the pipeline under the runner's $ErrorActionPreference, and only
+      # test programs are run — one at a time with a time limit, every program's
+      # time reported as an annotation.
       - name: Run all tests
         shell: pwsh
         run: |
-          cargo test --workspace --all-targets --no-run --message-format=json 2>&1 |
-            ForEach-Object { $_ | ConvertFrom-Json -ErrorAction SilentlyContinue } |
-            Where-Object { $_.executable } |
-            Select-Object -ExpandProperty executable |
-            Sort-Object -Unique |
-            Set-Content -Path executables.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $part = ${{ matrix.part }} - 1
-          $index = 0
-          $failed = $false
-          foreach ($exe in Get-Content executables.txt) {
-            $mine = ($index % 3) -eq $part
-            $index++
-            if (-not $mine) { continue }
-            $name = [IO.Path]::GetFileName($exe)
-            $info = [Diagnostics.ProcessStartInfo]::new($exe)
-            $info.RedirectStandardOutput = $true
-            $info.RedirectStandardError = $true
-            $info.UseShellExecute = $false
-            $info.WorkingDirectory = $PWD.Path
-            $watch = [Diagnostics.Stopwatch]::StartNew()
-            $process = [Diagnostics.Process]::Start($info)
-            $out = $process.StandardOutput.ReadToEndAsync()
-            $err = $process.StandardError.ReadToEndAsync()
-            $timedOut = -not $process.WaitForExit(12 * 60 * 1000)
-            if ($timedOut) { $process.Kill($true) }
-            $process.WaitForExit()
-            $watch.Stop()
-            $seconds = [int]$watch.Elapsed.TotalSeconds
-            $verdict = if ($timedOut) { 'TIMEOUT' } elseif ($process.ExitCode -ne 0) { 'FAILED' } else { 'ok' }
-            Add-Content -Path test-output.txt -Value $out.Result, $err.Result
-            Write-Output "$name ${seconds}s $verdict"
-            Write-Output "::notice title=$name::${seconds}s $verdict"
-            if ($verdict -ne 'ok') { $failed = $true }
+          # Everything runs under the runner's $ErrorActionPreference = 'stop';
+          # the outer catch turns whatever still terminates the script into an
+          # annotation, which the anonymous API can read.
+          try {
+            cmd /c "cargo test --workspace --all-targets --no-run --message-format=json > cargo-build.json 2> cargo-build.err"
+            if ($LASTEXITCODE -ne 0) {
+              $build = (Get-Content cargo-build.err | Select-Object -Last 40) -join ' | '
+              Write-Output "::error title=Building the test programs failed::$($build -replace "`r", '' -replace '%', '%25')"
+              exit $LASTEXITCODE
+            }
+            $executables = Get-Content cargo-build.json | ForEach-Object {
+              if (-not $_.Trim()) { return }
+              try { $message = $_ | ConvertFrom-Json } catch { return }
+              if ($message.executable -and $message.profile.test) { $message.executable }
+            } | Sort-Object -Unique
+            $executables | Set-Content -Path executables.txt
+            Write-Output "$($executables.Count) test programs"
+            $part = ${{ matrix.part }} - 1
+            $index = 0
+            $failed = $false
+            foreach ($exe in $executables) {
+              $mine = ($index % 3) -eq $part
+              $index++
+              if (-not $mine) { continue }
+              $name = [IO.Path]::GetFileName($exe)
+              $watch = [Diagnostics.Stopwatch]::StartNew()
+              $process = $null
+              $timedOut = $false
+              try {
+                $info = [Diagnostics.ProcessStartInfo]::new($exe)
+                $info.RedirectStandardOutput = $true
+                $info.RedirectStandardError = $true
+                $info.UseShellExecute = $false
+                $info.WorkingDirectory = $PWD.Path
+                $process = [Diagnostics.Process]::Start($info)
+                $out = $process.StandardOutput.ReadToEndAsync()
+                $err = $process.StandardError.ReadToEndAsync()
+                $timedOut = -not $process.WaitForExit(12 * 60 * 1000)
+                if ($timedOut) { $process.Kill($true) }
+                $process.WaitForExit()
+                $text = $out.Result + $err.Result
+              } catch {
+                $text = $_.Exception.Message
+              }
+              $watch.Stop()
+              $seconds = [int]$watch.Elapsed.TotalSeconds
+              $code = if ($process) { $process.ExitCode } else { 1 }
+              $verdict = if ($timedOut) { 'TIMEOUT' } elseif ($code -ne 0) { 'FAILED' } else { 'ok' }
+              Add-Content -Path test-output.txt -Value $text
+              Add-Content -Path verdicts.txt -Value "$name ${seconds}s $verdict"
+              Write-Output "$name ${seconds}s $verdict"
+              if ($verdict -eq 'ok') {
+                Write-Output "::notice title=$name::${seconds}s $verdict"
+              } else {
+                $failed = $true
+                $tail = ($text -split "`n" | Select-Object -Last 40) -join ' | '
+                $tail = $tail -replace "`r", '' -replace '%', '%25'
+                if ($tail.Length -gt 3000) { $tail = $tail.Substring($tail.Length - 3000) }
+                Write-Output "::error title=$name ${seconds}s $verdict::$tail"
+              }
+            }
+            if ($failed) { exit 1 }
+          } catch {
+            $why = "$($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
+            Write-Output "::error title=The Windows test step itself failed::$($why -replace "`r", ' ' -replace "`n", ' ' -replace '%', '%25')"
+            exit 1
           }
-          if ($failed) { exit 1 }
-      # The anonymous API cannot read job logs, so the failing tests are also
-      # put into a step summary and an annotation.
+      # The anonymous API cannot read job logs, so the verdicts and the failing
+      # tests are also put into a step summary and an annotation.
       - name: Report failing tests
         if: failure()
         shell: bash
         run: |
+          touch test-output.txt verdicts.txt
           {
+            echo "## Verdicts"
+            echo '```'
+            cat verdicts.txt
+            echo '```'
             echo "## Failing tests"
             echo '```'
-            grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' | head -80
+            grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' | head -80 || true
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY" || true
+          } >> "$GITHUB_STEP_SUMMARY"
           summary=$(grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' \
-            | sed 's/\r//g; s/%/%25/g' | tr '\n' ' ' | cut -c1-3800)
+            | sed 's/\r//g; s/%/%25/g' | tr '\n' ' ' | cut -c1-3800 || true)
           echo "::error title=Failing tests::$summary"
 
   desktop:
@@ -162,12 +202,13 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          touch test-output.txt
           {
             echo "## Failing tests"
             echo '```'
-            grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' | head -80
+            grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' | head -80 || true
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY" || true
+          } >> "$GITHUB_STEP_SUMMARY"
           summary=$(grep -E -A2 '^test .* \.\.\. FAILED|panicked at' test-output.txt | grep -v '^--$' \
-            | sed 's/\r//g; s/%/%25/g' | tr '\n' ' ' | cut -c1-3800)
+            | sed 's/\r//g; s/%/%25/g' | tr '\n' ' ' | cut -c1-3800 || true)
           echo "::error title=Failing tests::$summary"
