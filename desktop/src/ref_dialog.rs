@@ -1,0 +1,692 @@
+//! The dialogs about refs, drawn over everything: switching with local
+//! changes, naming a new branch or tag, renaming, deleting, choosing an
+//! upstream, and what a tag says about itself. Nothing here decides anything
+//! — the model in [`crate::ref_actions`] holds the answers so far and the
+//! job they describe, and the buttons report to the workspace. Esc cancels;
+//! Enter submits what the focused field's dialog has.
+
+use gpui::{Context, Div, MouseDownEvent, Stateful, Window, div, prelude::*, px, rgb};
+
+use pitui_git::desktop::ref_ops::{Changes, TagDetails, Which};
+
+use crate::ref_actions::{RefDialog, RefField};
+use crate::text_input;
+use crate::theme;
+use crate::workspace::Workspace;
+
+/// Width of the panel.
+const PANEL_WIDTH: f32 = 440.0;
+/// Height a list is cut at, scrolled beyond.
+const LIST_HEIGHT: f32 = 200.0;
+
+/// The dialog over the window while a ref question waits for its answer;
+/// empty when none waits.
+pub(crate) fn render_ref_dialog(
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Option<Div> {
+    let session = view.session(cx)?;
+    let dialog = session.ref_dialog().cloned()?;
+    Some(render(&dialog, session.ref_busy(), view, window, cx))
+}
+
+/// The backdrop and the panel. A press outside the panel cancels, and the
+/// backdrop keeps everything beneath it from taking the pointer.
+fn render(
+    dialog: &RefDialog,
+    busy: bool,
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
+    div()
+        .key_context("RefDialog")
+        .absolute()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(0x1d1d1f).alpha(0.35))
+        .occlude()
+        .child(panel(dialog, busy, view, window, cx))
+}
+
+/// The title, the body and the answers.
+fn panel(
+    dialog: &RefDialog,
+    busy: bool,
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Stateful<Div> {
+    let (title, body, confirm, danger, has_job) = match dialog {
+        RefDialog::Switch {
+            label,
+            changes,
+            choice,
+            ..
+        } => (
+            format!("Checkout {label}?"),
+            switch_body(*changes, *choice, cx).into_any_element(),
+            "Checkout".to_string(),
+            false,
+            true,
+        ),
+        RefDialog::NewBranch {
+            start_label,
+            name,
+            can_track,
+            track,
+            ..
+        } => (
+            "New branch".to_string(),
+            branch_body(start_label, name, *can_track, *track, view, window, cx).into_any_element(),
+            "Create".to_string(),
+            false,
+            true,
+        ),
+        RefDialog::RenameBranch { old, name, .. } => (
+            "Rename branch".to_string(),
+            rename_body(old, name, view, window, cx).into_any_element(),
+            "Rename".to_string(),
+            false,
+            true,
+        ),
+        RefDialog::DeleteBranches { names, which, .. } => (
+            delete_title(names, "branch"),
+            delete_body(names, Some(*which)).into_any_element(),
+            "Delete".to_string(),
+            true,
+            true,
+        ),
+        RefDialog::DeleteTags { names, .. } => (
+            delete_title(names, "tag"),
+            delete_body(names, None).into_any_element(),
+            "Delete".to_string(),
+            true,
+            true,
+        ),
+        RefDialog::NewTag {
+            target_label,
+            name,
+            message,
+            ..
+        } => (
+            format!("New tag at {target_label}"),
+            tag_body(target_label, name, message, view, window, cx).into_any_element(),
+            "Create".to_string(),
+            false,
+            true,
+        ),
+        RefDialog::SetUpstream { branch, name, .. } => (
+            format!("Set upstream of {branch}"),
+            upstream_body(name, view, window, cx).into_any_element(),
+            "Set upstream".to_string(),
+            false,
+            true,
+        ),
+        RefDialog::TagDetails { name, details, .. } => (
+            format!("Tag {name}"),
+            details_body(details).into_any_element(),
+            "Close".to_string(),
+            false,
+            false,
+        ),
+    };
+    let ready = !busy && (!has_job || matches!(dialog.job(), Some(Ok(_))));
+    div()
+        .id("ref-dialog")
+        .flex_none()
+        .w(px(PANEL_WIDTH))
+        .max_h(px(560.0))
+        .flex()
+        .flex_col()
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::border())
+        .rounded(px(8.0))
+        .shadow_lg()
+        .on_mouse_down_out(
+            cx.listener(|view: &mut Workspace, _: &MouseDownEvent, window, cx| {
+                view.cancel_ref_dialog(window, cx)
+            }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px(px(16.0))
+                .pt(px(14.0))
+                .pb(px(10.0))
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child(if busy {
+                    format!("{title} \u{2026}")
+                } else {
+                    title
+                }),
+        )
+        .child(divider())
+        .child(body)
+        .child(divider())
+        .children(dialog.error().map(error_line))
+        .child(answers(dialog, &confirm, danger, ready, busy, cx))
+}
+
+fn divider() -> Div {
+    div().flex_none().w_full().h(px(1.0)).bg(theme::border())
+}
+
+fn error_line(error: &str) -> Div {
+    div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(8.0))
+        .text_size(px(11.5))
+        .line_height(px(16.0))
+        .text_color(theme::danger())
+        .child(error.to_string())
+}
+
+fn note(text: impl Into<String>) -> Div {
+    div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(2.0))
+        .text_size(px(11.5))
+        .line_height(px(16.0))
+        .text_color(theme::text_muted())
+        .child(text.into())
+}
+
+/// The question about local changes: how many tracked paths have them, the
+/// two ways to take them along, and what each does.
+fn switch_body(changes: usize, choice: Changes, cx: &Context<Workspace>) -> Div {
+    let count = if changes == 1 {
+        "1 tracked path has changes.".to_string()
+    } else {
+        format!("{changes} tracked paths have changes.")
+    };
+    div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(note(count))
+        .child(option_row(
+            "ref-switch-carry",
+            choice == Changes::Carry,
+            "Carry my changes to the new branch",
+            "Git refuses the switch if a change would be overwritten.",
+            cx.listener(|view: &mut Workspace, _, window, cx| {
+                view.choose_switch_changes(Changes::Carry, window, cx)
+            }),
+        ))
+        .child(option_row(
+            "ref-switch-stash",
+            choice == Changes::Stash,
+            "Stash my changes and re-apply them after the switch",
+            "A stash entry is kept if it cannot be put back.",
+            cx.listener(|view: &mut Workspace, _, window, cx| {
+                view.choose_switch_changes(Changes::Stash, window, cx)
+            }),
+        ))
+}
+
+/// One of the two ways; the chosen one is marked.
+fn option_row(
+    id: &'static str,
+    chosen: bool,
+    label: &'static str,
+    detail: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(if chosen {
+                    theme::accent()
+                } else {
+                    theme::text_faint()
+                })
+                .child(if chosen { "\u{25cf}" } else { "\u{25cb}" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(theme::text())
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .text_color(theme::text_faint())
+                        .child(detail),
+                ),
+        )
+}
+
+/// The new branch: where it starts, the name with the folders of the existing
+/// branches offered under it, and the upstream switch where one can be set.
+fn branch_body(
+    start_label: &str,
+    name: &text_input::TextInput,
+    can_track: bool,
+    track: bool,
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
+    let mut body = div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(note(format!("From {start_label}")))
+        .child(field(
+            view,
+            window,
+            cx,
+            RefField::Name,
+            name,
+            "Branch name, e.g. feature/login",
+        ));
+    let folders = view.folder_suggestions(cx);
+    if !folders.is_empty() {
+        body = body.child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_1()
+                .children(folders.into_iter().enumerate().map(|(index, folder)| {
+                    let label = folder.clone();
+                    div()
+                        .id(("ref-folder", index))
+                        .px_1()
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .bg(theme::chip())
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .text_color(theme::text_muted())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::hover()))
+                        .on_click(cx.listener(move |view: &mut Workspace, _, window, cx| {
+                            view.complete_ref_folder(&folder, window, cx)
+                        }))
+                        .child(label)
+                })),
+        );
+    }
+    if can_track {
+        body = body.child(option_row(
+            "ref-branch-track",
+            track,
+            "Track the remote branch this starts from",
+            "The new branch pushes to and pulls from it.",
+            cx.listener(|view: &mut Workspace, _, _, cx| view.toggle_ref_branch_track(cx)),
+        ));
+    }
+    body
+}
+
+fn rename_body(
+    old: &str,
+    name: &text_input::TextInput,
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
+    div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(note(format!("{old} \u{2192}")))
+        .child(field(view, window, cx, RefField::Name, name, "New name"))
+}
+
+fn delete_title(names: &[String], what: &str) -> String {
+    if names.len() == 1 {
+        format!("Delete {} {}?", names[0], what)
+    } else {
+        format!(
+            "Delete {} {}{}?",
+            names.len(),
+            what,
+            crate::state::plural(names.len())
+        )
+    }
+}
+
+/// What will be deleted, one per row, and what stays.
+fn delete_body(names: &[String], which: Option<Which>) -> Stateful<Div> {
+    let rows: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            div()
+                .id(("ref-delete-name", index))
+                .flex_none()
+                .px(px(16.0))
+                .py(px(1.0))
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .font_family(MONO.to_string())
+                .text_color(theme::text())
+                .child(name.clone())
+        })
+        .collect();
+    let which_note = match which {
+        Some(Which::RemoteTracking) => {
+            Some("Only the local tracking refs go; nothing on the remote changes.")
+        }
+        _ => None,
+    };
+    div()
+        .id("ref-delete-list")
+        .flex_none()
+        .max_h(px(LIST_HEIGHT))
+        .overflow_y_scroll()
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .children(rows)
+        .children(which_note.map(note))
+        .children(which.map(|_| note("A branch that is not fully merged stays, and Git says so.")))
+}
+
+/// The new tag: where it points, its name, and the message that makes it
+/// annotated.
+fn tag_body(
+    target_label: &str,
+    name: &text_input::TextInput,
+    message: &text_input::TextInput,
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
+    div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(note(format!("Points at {target_label}")))
+        .child(field(
+            view,
+            window,
+            cx,
+            RefField::Name,
+            name,
+            "Tag name, e.g. v1.0.0",
+        ))
+        .child(field(
+            view,
+            window,
+            cx,
+            RefField::Message,
+            message,
+            "Message (optional)",
+        ))
+        .child(note(
+            "A message makes the tag annotated; without one it is lightweight.",
+        ))
+}
+
+fn upstream_body(
+    name: &text_input::TextInput,
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
+    div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(field(
+            view,
+            window,
+            cx,
+            RefField::Name,
+            name,
+            "Remote branch, e.g. origin/main",
+        ))
+        .child(note(
+            "Push and pull use the upstream; the counts beside the branch are against it.",
+        ))
+}
+
+/// What Git said about a tag, once it said anything.
+fn details_body(details: &Option<Result<TagDetails, String>>) -> Div {
+    let mut body = div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0));
+    match details {
+        None => body = body.child(note("Asking Git\u{2026}")),
+        Some(Err(_)) => {}
+        Some(Ok(details)) => {
+            body = body.child(note(format!("Points at {}", details.target.short())));
+            if let Some(tagger) = &details.tagger {
+                body = body.child(note(format!("Tagged by {tagger}")));
+            }
+            if let Some(date) = &details.date {
+                body = body.child(note(date.clone()));
+            }
+            body = body.child(note(if details.annotated {
+                "Annotated tag"
+            } else {
+                "Lightweight tag"
+            }));
+            if !details.message.is_empty() {
+                for line in details.message.lines().take(12) {
+                    body = body.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(theme::text())
+                            .child(line.to_string()),
+                    );
+                }
+            }
+        }
+    }
+    body
+}
+
+/// A text field of the dialog, with the focus of its own.
+fn field(
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+    which: RefField,
+    input: &text_input::TextInput,
+    placeholder: &str,
+) -> Div {
+    let focus = view.ref_field_focus(which);
+    // A column of one: the input is laid out the same as directly in the
+    // body, and the owned `Div` lets the borrowed focus go after rendering.
+    div().flex().flex_col().child(text_input::render_input(
+        input,
+        placeholder,
+        &focus,
+        window,
+        cx,
+        move |view: &mut Workspace, keystroke: &gpui::Keystroke, window, cx| {
+            view.ref_field_key(which, keystroke, window, cx)
+        },
+    ))
+}
+
+/// The answers, right-aligned: cancel, then what the dialog does — enabled
+/// once its job is one Git can take, and muted while Git runs it.
+fn answers(
+    dialog: &RefDialog,
+    confirm: &str,
+    danger: bool,
+    ready: bool,
+    busy: bool,
+    cx: &Context<Workspace>,
+) -> Div {
+    let mut row = div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(theme::hint("esc cancels"))
+        .child(div().flex_1())
+        .child(theme::button(
+            "ref-cancel",
+            "Cancel",
+            false,
+            cx.listener(|view: &mut Workspace, _, window, cx| view.cancel_ref_dialog(window, cx)),
+        ));
+    if let RefDialog::TagDetails { name, details, .. } = dialog {
+        let delete_name = name.clone();
+        let checkout_name = name.clone();
+        let loaded = matches!(details, Some(Ok(_)));
+        row = row
+            .child(theme::button(
+                "ref-tag-delete",
+                "Delete",
+                false,
+                cx.listener(move |view: &mut Workspace, _, window, cx| {
+                    view.delete_tag_from_details(&delete_name, window, cx)
+                }),
+            ))
+            .child(action_button(
+                "ref-tag-checkout",
+                "Checkout (detached)".to_string(),
+                loaded && !busy,
+                false,
+                cx.listener(move |view: &mut Workspace, _, window, cx| {
+                    view.checkout_tag_from_details(&checkout_name, window, cx)
+                }),
+            ));
+    } else {
+        row = row.child(action_button(
+            "ref-confirm",
+            if busy {
+                "Working\u{2026}".to_string()
+            } else {
+                confirm.to_string()
+            },
+            ready,
+            danger,
+            cx.listener(|view: &mut Workspace, _, window, cx| view.submit_ref_dialog(window, cx)),
+        ));
+    }
+    row
+}
+
+/// A filled button, or a muted one that does nothing while `enabled` is
+/// `false` — the answer Git has not agreed to is not given.
+fn action_button(
+    id: &'static str,
+    label: String,
+    enabled: bool,
+    danger: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let (fill, hover) = if danger {
+        (theme::danger(), rgb(0xb3261e))
+    } else {
+        (theme::accent(), rgb(0x2a5fc2))
+    };
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px_2()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .text_size(px(11.5))
+        .line_height(px(15.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .map(|button| {
+            if enabled {
+                button
+                    .bg(fill)
+                    .text_color(rgb(0xffffff))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+            } else {
+                button.bg(theme::chip()).text_color(theme::text_faint())
+            }
+        })
+        .on_click(on_click)
+        .child(label)
+}
+
+/// The font of a name.
+const MONO: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else {
+    "Consolas"
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deletion_is_titled_by_what_and_how_much() {
+        assert_eq!(
+            delete_title(&["x".to_string()], "branch"),
+            "Delete x branch?"
+        );
+        assert_eq!(
+            delete_title(&["x".to_string(), "y".to_string()], "tag"),
+            "Delete 2 tags?"
+        );
+    }
+}

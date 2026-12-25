@@ -2,9 +2,10 @@
 //!
 //! Every call blocks on child processes, so they are handed to
 //! [`gpui::AppContext::background_spawn`] and never run on the UI thread. Every
-//! call reads except [`run_write`] and [`commit`], the two entry points that
-//! change a repository: the former runs the jobs the session queued and nothing
-//! else, the latter commits the index with the message the user finished.
+//! call reads except [`run_write`], [`commit`] and [`run_ref`], the entry points
+//! that change a repository: the first runs the jobs the session queued and
+//! nothing else, the second commits the index with the message the user
+//! finished, the third moves refs and the worktree as the session queued it.
 
 use std::{fmt, path::PathBuf};
 
@@ -20,6 +21,7 @@ use pitui_git::desktop::{
     blob::{self, BlobRead},
     discard,
     discovery::Repository,
+    ref_ops::{self, RefError, Restore, SwitchError, TagDetails},
     search::{SearchError, SearchOutcome, SearchQuery},
     select,
 };
@@ -34,6 +36,7 @@ use pitui_git::desktop::patch as patches;
 
 use crate::diff_state::PatchRequest;
 use crate::patches::ExportRequest;
+use crate::ref_actions::{RefJob, RefOutcome, start_label};
 use crate::state::{LoadRequest, PageRequest, WriteJob};
 
 /// Resolves the repository and worktree identity of `cwd`; see
@@ -171,6 +174,146 @@ pub async fn run_write(root: PathBuf, job: WriteJob) -> Result<WriteOutcome, Wri
             })
         }
     }
+}
+
+/// Why a ref job did not happen: a ref Git would not move, a switch Git
+/// refused, or a Git that failed. The sentence is [`Self::message`].
+#[derive(Debug)]
+pub enum RefFailure {
+    Ref(RefError),
+    Switch(SwitchError),
+    Git(GitFailure),
+}
+
+impl RefFailure {
+    /// The failure as the sentence a dialog or the banner shows: Git's own
+    /// words without the command that heard them, in one line.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Ref(RefError::Git(failure)) | Self::Git(failure) => failure.stderr.clone(),
+            Self::Ref(error) => error.to_string(),
+            Self::Switch(SwitchError::Ref(RefError::Git(failure))) => failure.stderr.clone(),
+            Self::Switch(SwitchError::LocalChanges(line)) => {
+                line.trim_start_matches("error:").trim().to_string()
+            }
+            Self::Switch(SwitchError::Git { failure, restored }) => {
+                let mut text = failure.stderr.clone();
+                if *restored {
+                    text.push_str("; the stash was put back");
+                }
+                text
+            }
+            Self::Switch(error) => error.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for RefFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ref(error) => write!(formatter, "{error}"),
+            Self::Switch(error) => write!(formatter, "{error}"),
+            Self::Git(failure) => write!(formatter, "{failure}"),
+        }
+    }
+}
+
+impl std::error::Error for RefFailure {}
+
+impl From<RefError> for RefFailure {
+    fn from(error: RefError) -> Self {
+        Self::Ref(error)
+    }
+}
+
+impl From<SwitchError> for RefFailure {
+    fn from(error: SwitchError) -> Self {
+        Self::Switch(error)
+    }
+}
+
+impl From<GitFailure> for RefFailure {
+    fn from(failure: GitFailure) -> Self {
+        Self::Git(failure)
+    }
+}
+
+/// The one ref entry point of the client, on the worktree at `root`; every
+/// job is [`pitui_git::desktop::ref_ops`], which checks each name with Git
+/// before anything moves. The sentences are what the status bar says.
+pub async fn run_ref(root: PathBuf, job: RefJob) -> Result<RefOutcome, RefFailure> {
+    match &job {
+        RefJob::Switch { target, changes } => {
+            let report = ref_ops::switch(&root, target, *changes)?;
+            Ok(RefOutcome {
+                message: match &report.branch {
+                    Some(branch) => format!("Switched to branch {branch}."),
+                    None => format!(
+                        "Switched to commit {} (detached HEAD).",
+                        report.head.short()
+                    ),
+                },
+                warning: match &report.restore {
+                    Restore::Conflict(problem) => Some(format!(
+                        "The stash was not put back: {problem} The entry is kept in the stash list."
+                    )),
+                    _ => None,
+                },
+                deleted: None,
+            })
+        }
+        RefJob::CreateBranch { name, start, track } => {
+            ref_ops::create_branch(&root, name, start, *track)?;
+            Ok(RefOutcome::done(format!(
+                "Created branch {name} from {}.",
+                start_label(start)
+            )))
+        }
+        RefJob::RenameBranch { old, new } => {
+            ref_ops::rename_branch(&root, old, new)?;
+            Ok(RefOutcome::done(format!("Renamed {old} to {new}.")))
+        }
+        RefJob::DeleteBranches { names, which } => {
+            let deleted = ref_ops::delete_branches(&root, names, *which, false)?;
+            Ok(RefOutcome::deletions(deleted, "branch"))
+        }
+        RefJob::SetUpstream { branch, upstream } => {
+            ref_ops::set_upstream(&root, branch, upstream)?;
+            Ok(RefOutcome::done(format!("{branch} now tracks {upstream}.")))
+        }
+        RefJob::UnsetUpstream { branch } => {
+            ref_ops::unset_upstream(&root, branch)?;
+            Ok(RefOutcome::done(format!(
+                "{branch} no longer tracks a remote branch."
+            )))
+        }
+        RefJob::CreateTag {
+            name,
+            target,
+            message,
+        } => {
+            ref_ops::create_tag(&root, name, target, message.as_deref())?;
+            Ok(RefOutcome::done(format!(
+                "Created {} tag {name} at {}.",
+                if message.is_some() {
+                    "annotated"
+                } else {
+                    "lightweight"
+                },
+                target.short()
+            )))
+        }
+        RefJob::DeleteTags { names } => {
+            let deleted = ref_ops::delete_tags(&root, names)?;
+            Ok(RefOutcome::deletions(deleted, "tag"))
+        }
+    }
+}
+
+/// What the tag `name` says about itself; see
+/// [`pitui_git::desktop::ref_ops::tag_details`].
+pub async fn tag_details(root: PathBuf, name: String) -> Result<TagDetails, RefError> {
+    ref_ops::tag_details(&root, &name)
 }
 
 /// Writes the patch `request` names, as Git writes it from the repository at

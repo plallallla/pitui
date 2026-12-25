@@ -626,6 +626,7 @@ mod tests {
             changes,
             has_more: false,
             user_email: None,
+            upstreams: Vec::new(),
         }
     }
 

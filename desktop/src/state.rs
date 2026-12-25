@@ -21,6 +21,7 @@ use pitui_git::desktop::{
     Comparison, Details, DiffEnd, HistoryPage, HistoryRow, IgnoreRule, PatchOptions, PatchText,
     SigningConfig, Snapshot, StatusOptions, UntrackedMode, WriteRequest,
     discard::{DiscardRequest, RestoreRequest, RestoreTarget},
+    ref_ops::{BranchState, Changes, Start, SwitchTarget, TagDetails, Which},
     search::SearchOutcome,
     select::{HunkSelection, LineSelection, SelectionError, SelectionRequest, SelectionSide},
 };
@@ -29,13 +30,16 @@ use crate::commit_editor::Editor;
 use crate::confirm::{ConfirmKind, Confirmation};
 use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
 use crate::file_tree::{FileEntry, FileGroup, FileTree};
-use crate::git_io::{WriteFailure, WriteOutcome};
+use crate::git_io::{RefFailure, WriteFailure, WriteOutcome};
 use crate::image_state::{CompositeParts, ImageLoad, ImageMode, ImageRequest, ImageView, Layers};
 use crate::patches::{ExportRequest, PatchImport};
+use crate::ref_actions::{
+    RefDialog, RefField, RefJob, RefOutcome, folder_suggestions, switch_label, switch_target,
+};
 use crate::ref_tree::RefTree;
 use crate::search_state::{SearchEdit, SearchRequest, SearchState};
 use crate::selection::{self, Selection};
-use crate::text_input::TextInput;
+use crate::text_input::{Key, TextInput};
 
 /// Rows fetched per history request.
 pub const HISTORY_PAGE: usize = 200;
@@ -84,6 +88,42 @@ pub enum FindEdit {
     Changed,
     Submitted { backward: bool },
     Escape,
+}
+
+/// What activating a ref asks the window to do, decided by the session from
+/// the state it loaded: nothing, open the worktree that has the branch, ask
+/// about the local changes, or run the switch that was queued — which nothing
+/// asks for while Git is already busy with a ref.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RefRequest {
+    None,
+    Worktree(PathBuf),
+    AskChanges,
+    Queued,
+    Busy,
+}
+
+/// What a key in a field of the ref dialog did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefEdit {
+    /// The dialog has no such field; the keystroke stays free.
+    Ignored,
+    Changed,
+    /// Enter: the job was queued, or the dialog says why it was not.
+    Submitted,
+    Escape,
+}
+
+/// What submitting the ref dialog did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefSubmit {
+    /// The job is queued and Git runs it next.
+    Queued,
+    /// The dialog stays as it is: Git is busy, or an answer is not one Git
+    /// can take and the sentence is under the fields.
+    Refused,
+    /// Nothing asked for a job: no dialog, or the tag details.
+    Nothing,
 }
 
 /// The commit a copy action names: enough of a history row or of a search hit
@@ -503,6 +543,13 @@ pub struct Session {
     scope_offer: Option<CommitHash>,
     /// The commit message and everything that travels with it.
     commit: CommitState,
+    /// The question about a ref waiting for the user's answer.
+    ref_dialog: Option<RefDialog>,
+    /// The ref job waiting for its turn and the one Git is running; like a
+    /// write, one at a time, and never beside one. Its answer goes to the
+    /// notice and the failure banner the writes share.
+    ref_pending: Option<RefJob>,
+    ref_in_flight: Option<RefJob>,
 }
 
 impl Session {
@@ -575,6 +622,9 @@ impl Session {
             search: SearchState::default(),
             scope_offer: None,
             commit: CommitState::default(),
+            ref_dialog: None,
+            ref_pending: None,
+            ref_in_flight: None,
         }
     }
 
@@ -649,6 +699,11 @@ impl Session {
         // selection names lines of a patch that is gone with it.
         self.confirm = None;
         self.pending = None;
+        // A ref question names refs of the other repository, and a ref job
+        // in flight there has its answer dropped like a write's.
+        self.ref_dialog = None;
+        self.ref_pending = None;
+        self.ref_in_flight = None;
         self.selection = Selection::default();
         self.selection_fingerprint = None;
         self.selection_row = None;
@@ -2504,7 +2559,8 @@ impl Session {
     /// is under way, which changes the index like a write does; the host pumps
     /// the queue again once the commit settled.
     pub fn begin_write(&mut self) -> Option<WriteJob> {
-        if self.write_in_flight.is_some() || self.commit.committing {
+        if self.write_in_flight.is_some() || self.commit.committing || self.ref_in_flight.is_some()
+        {
             return None;
         }
         let job = self.writes.pop_front()?;
@@ -2951,6 +3007,444 @@ impl Session {
     pub fn cancel_confirm(&mut self) -> bool {
         self.pending = None;
         self.confirm.take().is_some()
+    }
+
+    // Refs: switching, creating, renaming, deleting, upstreams and tags ------
+    // A ref job runs alone like a write and never beside one; a question is a
+    // dialog, and the answer is the notice and the failure banner the writes
+    // share.
+
+    /// The short name of the checked-out branch; `None` while detached or
+    /// unborn.
+    pub fn current_branch(&self) -> Option<&str> {
+        self.loaded
+            .as_ref()
+            .and_then(|snapshot| snapshot.branch.as_deref())
+    }
+
+    /// The local branches with their upstream relation and the worktree that
+    /// has each, as the last load read them.
+    pub fn branch_states(&self) -> &[BranchState] {
+        self.loaded
+            .as_ref()
+            .map_or(&[], |snapshot| snapshot.upstreams.as_slice())
+    }
+
+    /// The state of the local branch `name`, short.
+    pub fn branch_state(&self, name: &str) -> Option<&BranchState> {
+        self.branch_states().iter().find(|state| state.name == name)
+    }
+
+    /// The state of the checked-out branch against its upstream; `None` while
+    /// detached, unborn, or before the first load.
+    pub fn current_branch_state(&self) -> Option<&BranchState> {
+        self.current_branch()
+            .and_then(|branch| self.branch_state(branch))
+    }
+
+    /// Tracked paths with changes, staged or not: what a switch has to carry
+    /// or to stash. Untracked files are not counted; Git carries them along.
+    pub fn tracked_change_count(&self) -> usize {
+        self.loaded.as_ref().map_or(0, |snapshot| {
+            snapshot
+                .changes
+                .iter()
+                .filter(|change| !change.is_ignored() && !change.is_untracked())
+                .count()
+        })
+    }
+
+    /// The question about a ref waiting for an answer.
+    pub fn ref_dialog(&self) -> Option<&RefDialog> {
+        self.ref_dialog.as_ref()
+    }
+
+    /// Whether Git is running a ref job or one is waiting for its turn.
+    pub fn ref_busy(&self) -> bool {
+        self.ref_in_flight.is_some() || self.ref_pending.is_some()
+    }
+
+    /// Whether Git is running a ref job; a commit waits for it like it waits
+    /// for a write, since both change the index.
+    pub fn ref_in_flight(&self) -> bool {
+        self.ref_in_flight.is_some()
+    }
+
+    /// Where a new branch or tag starts: the commit selected in the history
+    /// when the history is on screen, `HEAD` otherwise, with its label.
+    pub fn ref_start(&self) -> (Start, String) {
+        if self.pane == Pane::History
+            && let Some(row) = self.selected_row()
+        {
+            return (
+                Start::Commit(row.oid.clone()),
+                format!("{} {}", row.oid.short(), row.subject),
+            );
+        }
+        let label = match (self.current_branch(), self.head_oid()) {
+            (Some(branch), _) => format!("HEAD \u{2022} {branch}"),
+            (None, Some(oid)) => format!("HEAD \u{2022} {}", oid.short()),
+            (None, None) => "HEAD".to_string(),
+        };
+        (Start::Head, label)
+    }
+
+    /// What a double click on the ref `full_ref` asks for.
+    pub fn activate_ref(&mut self, full_ref: &str) -> RefRequest {
+        let Some(target) = switch_target(full_ref) else {
+            return RefRequest::None;
+        };
+        self.request_switch(target)
+    }
+
+    /// Asks to check out `target`. The branch another worktree has is the way
+    /// to that worktree; tracked changes ask whether to carry or to stash
+    /// them first; otherwise the switch is queued.
+    pub fn request_switch(&mut self, target: SwitchTarget) -> RefRequest {
+        if self.ref_busy() {
+            return RefRequest::Busy;
+        }
+        if let SwitchTarget::Branch(name) = &target
+            && let Some(state) = self.branch_state(name)
+        {
+            if Some(state.name.as_str()) == self.current_branch() {
+                return RefRequest::None;
+            }
+            if let Some(path) = &state.worktree {
+                return RefRequest::Worktree(path.clone());
+            }
+        }
+        let label = switch_label(&target);
+        let changes = self.tracked_change_count();
+        if changes > 0 {
+            self.ref_dialog = Some(RefDialog::Switch {
+                target,
+                label,
+                changes,
+                choice: Changes::Carry,
+                error: None,
+            });
+            return RefRequest::AskChanges;
+        }
+        self.ref_pending = Some(RefJob::Switch {
+            target,
+            changes: Changes::Carry,
+        });
+        RefRequest::Queued
+    }
+
+    /// Whether the changes travel with the switch or are stashed first;
+    /// `false` when that is not what is asked.
+    pub fn choose_switch_changes(&mut self, changes: Changes) -> bool {
+        let Some(RefDialog::Switch { choice, error, .. }) = &mut self.ref_dialog else {
+            return false;
+        };
+        if *choice == changes {
+            return false;
+        }
+        *choice = changes;
+        *error = None;
+        true
+    }
+
+    /// Whether a question can open: none waits and Git runs nothing on refs.
+    fn ref_dialog_free(&self) -> bool {
+        self.ref_dialog.is_none() && !self.ref_busy()
+    }
+
+    /// Opens the new branch question at `start`.
+    pub fn open_new_branch(&mut self, start: Start, start_label: String) -> bool {
+        if !self.ref_dialog_free() {
+            return false;
+        }
+        let can_track = matches!(&start, Start::Ref(full) if full.starts_with("refs/remotes/"));
+        self.ref_dialog = Some(RefDialog::NewBranch {
+            start,
+            start_label,
+            name: TextInput::default(),
+            can_track,
+            track: can_track,
+            error: None,
+        });
+        true
+    }
+
+    /// Opens the new tag question at `target`.
+    pub fn open_new_tag(&mut self, target: CommitHash, target_label: String) -> bool {
+        if !self.ref_dialog_free() {
+            return false;
+        }
+        self.ref_dialog = Some(RefDialog::NewTag {
+            target,
+            target_label,
+            name: TextInput::default(),
+            message: TextInput::default(),
+            error: None,
+        });
+        true
+    }
+
+    /// Opens the rename question with the current name in the field.
+    pub fn open_rename_branch(&mut self, old: &str) -> bool {
+        if !self.ref_dialog_free() {
+            return false;
+        }
+        let mut name = TextInput::default();
+        name.set_text(old);
+        self.ref_dialog = Some(RefDialog::RenameBranch {
+            old: old.to_string(),
+            name,
+            error: None,
+        });
+        true
+    }
+
+    /// Opens the question about deleting the branches `names`.
+    pub fn open_delete_branches(&mut self, names: Vec<String>, which: Which) -> bool {
+        if !self.ref_dialog_free() || names.is_empty() {
+            return false;
+        }
+        self.ref_dialog = Some(RefDialog::DeleteBranches {
+            names,
+            which,
+            error: None,
+        });
+        true
+    }
+
+    /// Opens the question about deleting the tags `names`.
+    pub fn open_delete_tags(&mut self, names: Vec<String>) -> bool {
+        if !self.ref_dialog_free() || names.is_empty() {
+            return false;
+        }
+        self.ref_dialog = Some(RefDialog::DeleteTags { names, error: None });
+        true
+    }
+
+    /// Opens the upstream question with the current upstream in the field,
+    /// `origin/main`, when there is one.
+    pub fn open_set_upstream(&mut self, branch: &str) -> bool {
+        if !self.ref_dialog_free() {
+            return false;
+        }
+        let mut name = TextInput::default();
+        let current = self
+            .branch_state(branch)
+            .and_then(|state| state.upstream.as_deref())
+            .and_then(|upstream| upstream.strip_prefix("refs/remotes/"))
+            .unwrap_or_default();
+        name.set_text(current);
+        self.ref_dialog = Some(RefDialog::SetUpstream {
+            branch: branch.to_string(),
+            name,
+            error: None,
+        });
+        true
+    }
+
+    /// Opens what the tag says about itself; Git is asked for the rest.
+    pub fn open_tag_details(&mut self, name: &str) -> bool {
+        if !self.ref_dialog_free() {
+            return false;
+        }
+        self.ref_dialog = Some(RefDialog::TagDetails {
+            name: name.to_string(),
+            details: None,
+        });
+        true
+    }
+
+    /// What Git said about the tag whose details are open; `false` when no
+    /// details are open, or not of that tag.
+    pub fn set_tag_details(&mut self, name: &str, details: Result<TagDetails, String>) -> bool {
+        let Some(RefDialog::TagDetails {
+            name: open,
+            details: at,
+        }) = &mut self.ref_dialog
+        else {
+            return false;
+        };
+        if open != name {
+            return false;
+        }
+        *at = Some(details);
+        true
+    }
+
+    /// The text of the field `which` of the open dialog.
+    pub fn ref_field(&self, which: RefField) -> Option<&TextInput> {
+        match (self.ref_dialog.as_ref()?, which) {
+            (
+                RefDialog::NewBranch { name, .. }
+                | RefDialog::RenameBranch { name, .. }
+                | RefDialog::SetUpstream { name, .. }
+                | RefDialog::NewTag { name, .. },
+                RefField::Name,
+            ) => Some(name),
+            (RefDialog::NewTag { message, .. }, RefField::Message) => Some(message),
+            _ => None,
+        }
+    }
+
+    fn ref_field_mut(&mut self, which: RefField) -> Option<&mut TextInput> {
+        match (self.ref_dialog.as_mut()?, which) {
+            (
+                RefDialog::NewBranch { name, .. }
+                | RefDialog::RenameBranch { name, .. }
+                | RefDialog::SetUpstream { name, .. }
+                | RefDialog::NewTag { name, .. },
+                RefField::Name,
+            ) => Some(name),
+            (RefDialog::NewTag { message, .. }, RefField::Message) => Some(message),
+            _ => None,
+        }
+    }
+
+    /// The folders of the existing branches one step below what the name
+    /// field holds.
+    pub fn folder_suggestions(&self) -> Vec<String> {
+        let Some(name) = self.ref_field(RefField::Name) else {
+            return Vec::new();
+        };
+        let names: Vec<&str> = self
+            .branches()
+            .iter()
+            .map(|branch| branch.name.0.as_str())
+            .collect();
+        folder_suggestions(name.text(), &names)
+    }
+
+    /// Completes the name field to the folder `folder`.
+    pub fn complete_ref_folder(&mut self, folder: &str) -> bool {
+        let Some(name) = self.ref_field_mut(RefField::Name) else {
+            return false;
+        };
+        name.set_text(folder);
+        true
+    }
+
+    /// Flips whether the new branch tracks the remote branch it starts from.
+    pub fn toggle_ref_branch_track(&mut self) -> bool {
+        let Some(RefDialog::NewBranch {
+            can_track, track, ..
+        }) = &mut self.ref_dialog
+        else {
+            return false;
+        };
+        if !*can_track {
+            return false;
+        }
+        *track = !*track;
+        true
+    }
+
+    /// A key in the field `which` of the open dialog: Enter submits, Escape
+    /// cancels, anything else edits.
+    pub fn ref_field_key(&mut self, which: RefField, key: Key) -> RefEdit {
+        let Some(input) = self.ref_field_mut(which) else {
+            return RefEdit::Ignored;
+        };
+        match input.key(key) {
+            crate::text_input::Outcome::Ignored => RefEdit::Ignored,
+            crate::text_input::Outcome::Changed | crate::text_input::Outcome::Copied(_) => {
+                RefEdit::Changed
+            }
+            crate::text_input::Outcome::Submitted { .. } => {
+                self.submit_ref_dialog();
+                RefEdit::Submitted
+            }
+            crate::text_input::Outcome::Escape => {
+                self.cancel_ref_dialog();
+                RefEdit::Escape
+            }
+        }
+    }
+
+    /// The answer of the open dialog as a job; what Git would not take keeps
+    /// the dialog, with the sentence under the fields.
+    pub fn submit_ref_dialog(&mut self) -> RefSubmit {
+        let Some(dialog) = &self.ref_dialog else {
+            return RefSubmit::Nothing;
+        };
+        if self.ref_busy() {
+            return RefSubmit::Refused;
+        }
+        let Some(result) = dialog.job() else {
+            return RefSubmit::Nothing;
+        };
+        let dialog = self.ref_dialog.as_mut().expect("open as read above");
+        match result {
+            Ok(job) => {
+                dialog.set_error(None);
+                self.ref_pending = Some(job);
+                RefSubmit::Queued
+            }
+            Err(problem) => {
+                dialog.set_error(Some(problem));
+                RefSubmit::Refused
+            }
+        }
+    }
+
+    /// Closes the open dialog; a job in flight still lands.
+    pub fn cancel_ref_dialog(&mut self) -> bool {
+        self.ref_dialog.take().is_some()
+    }
+
+    /// Queues a job that needs no answer, such as unsetting an upstream;
+    /// `false` while a question waits or Git runs a ref job.
+    pub fn queue_ref_job(&mut self, job: RefJob) -> bool {
+        if self.ref_busy() || self.ref_dialog.is_some() {
+            return false;
+        }
+        self.ref_pending = Some(job);
+        true
+    }
+
+    /// The ref job for Git to run next: `None` while Git runs one, a write is
+    /// queued or running, or a commit is being made.
+    pub fn begin_ref(&mut self) -> Option<RefJob> {
+        if self.ref_in_flight.is_some()
+            || self.write_in_flight.is_some()
+            || !self.writes.is_empty()
+            || self.commit.committing
+        {
+            return None;
+        }
+        let job = self.ref_pending.take()?;
+        self.ref_in_flight = Some(job.clone());
+        Some(job)
+    }
+
+    /// Returns whether the answer was applied; one to a job that is not the
+    /// one in flight is dropped. What went well is the notice and what did
+    /// not is the failure banner; a refusal of a dialog's answer keeps the
+    /// dialog and its fields, with Git's sentence under them.
+    pub fn finish_ref(&mut self, job: &RefJob, result: Result<RefOutcome, RefFailure>) -> bool {
+        if self.ref_in_flight.as_ref() != Some(job) {
+            return false;
+        }
+        self.ref_in_flight = None;
+        match result {
+            Ok(outcome) => {
+                self.ref_dialog = None;
+                self.write_notice = Some(outcome.message);
+                if outcome.warning.is_some() {
+                    self.write_failure = outcome.warning;
+                }
+            }
+            Err(failure) => {
+                let message = sanitize_failure(&failure.message());
+                match &mut self.ref_dialog {
+                    Some(dialog) if dialog.job().is_some() => dialog.set_error(Some(message)),
+                    _ => {
+                        self.ref_dialog = None;
+                        self.write_failure = Some(message);
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Whether the Ignore menu over the local changes column is open.
@@ -4345,6 +4839,7 @@ mod tests {
             changes: Vec::new(),
             has_more: false,
             user_email: None,
+            upstreams: Vec::new(),
         }
     }
 
@@ -9477,5 +9972,473 @@ mod tests {
         );
         session.retry_image();
         assert!(session.take_image_request().is_none(), "nothing failed");
+    }
+
+    // Refs: switching, creating, renaming, deleting, upstreams and tags ------
+
+    use pitui_git::desktop::ref_ops::Track;
+
+    fn branch_state(name: &str, track: Track, worktree: Option<&str>) -> BranchState {
+        BranchState {
+            name: name.to_string(),
+            full_ref: format!("refs/heads/{name}"),
+            head: CommitHash("c".into()),
+            upstream: (!matches!(track, Track::None))
+                .then(|| format!("refs/remotes/origin/{name}")),
+            track,
+            worktree: worktree.map(PathBuf::from),
+        }
+    }
+
+    /// `chain()` on `main` with the local branches `states` describes and the
+    /// working-tree `changes`.
+    fn ref_loaded(states: Vec<BranchState>, changes: Vec<WorkingTreeChange>) -> Session {
+        let branches = states
+            .iter()
+            .map(|state| pitui_core::Branch {
+                name: BranchName(state.name.clone()),
+                full_ref: state.full_ref.clone(),
+                kind: BranchKind::Local,
+                head: state.head.clone(),
+                short_head: "c".into(),
+                commit_date: String::new(),
+                subject: String::new(),
+                is_current: state.name == "main",
+            })
+            .collect();
+        let mut snapshot = snapshot(chain());
+        snapshot.branches = branches;
+        snapshot.upstreams = states;
+        snapshot.changes = changes;
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let request = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(request.generation, Ok(snapshot));
+        session
+    }
+
+    fn switch_to(name: &str) -> SwitchTarget {
+        SwitchTarget::Branch(name.to_string())
+    }
+
+    #[test]
+    fn a_switch_of_the_current_branch_is_nothing_and_of_a_foreign_worktree_its_path() {
+        let mut session = ref_loaded(
+            vec![
+                branch_state("main", Track::UpToDate, Some("/repo")),
+                branch_state("topic", Track::Ahead(1), Some("/wt")),
+                branch_state("plain", Track::None, None),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(session.current_branch(), Some("main"));
+        assert_eq!(
+            session.current_branch_state().map(|s| s.track),
+            Some(Track::UpToDate)
+        );
+        assert_eq!(session.request_switch(switch_to("main")), RefRequest::None);
+        assert_eq!(
+            session.request_switch(switch_to("topic")),
+            RefRequest::Worktree(PathBuf::from("/wt"))
+        );
+        assert!(!session.ref_busy(), "nothing was asked of Git");
+        assert_eq!(
+            session.request_switch(switch_to("plain")),
+            RefRequest::Queued
+        );
+        assert!(session.ref_busy());
+        assert_eq!(
+            session.begin_ref(),
+            Some(RefJob::Switch {
+                target: switch_to("plain"),
+                changes: Changes::Carry
+            })
+        );
+        assert!(session.ref_in_flight());
+        // While Git runs it nothing else is asked of Git, and the writes wait
+        // as they do for a commit.
+        assert_eq!(session.request_switch(switch_to("topic")), RefRequest::Busy);
+        assert!(!session.open_new_branch(Start::Head, "HEAD".into()));
+        assert!(session.begin_write().is_none());
+        assert_eq!(
+            session.activate_ref("refs/remotes/origin/x"),
+            RefRequest::Busy
+        );
+    }
+
+    #[test]
+    fn tracked_changes_ask_before_a_switch_and_the_answer_travels_with_the_job() {
+        let changes = vec![
+            change('M', ' ', "src/staged.rs"),
+            change(' ', 'M', "src/unstaged.rs"),
+            change('?', '?', "src/new.rs"),
+            change('!', '!', "src/ignored.rs"),
+        ];
+        let mut session = ref_loaded(
+            vec![
+                branch_state("main", Track::None, Some("/repo")),
+                branch_state("plain", Track::None, None),
+            ],
+            changes,
+        );
+        assert_eq!(
+            session.tracked_change_count(),
+            2,
+            "untracked and ignored files travel by themselves"
+        );
+        assert_eq!(
+            session.request_switch(switch_to("plain")),
+            RefRequest::AskChanges
+        );
+        assert!(!session.ref_busy(), "the question is not a job yet");
+        let Some(RefDialog::Switch {
+            changes, choice, ..
+        }) = session.ref_dialog()
+        else {
+            unreachable!("the question about the changes")
+        };
+        assert_eq!(*changes, 2);
+        assert_eq!(*choice, Changes::Carry);
+        assert!(!session.choose_switch_changes(Changes::Carry));
+        assert!(session.choose_switch_changes(Changes::Stash));
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Queued);
+        assert_eq!(
+            session.begin_ref(),
+            Some(RefJob::Switch {
+                target: switch_to("plain"),
+                changes: Changes::Stash
+            })
+        );
+        // A tag or a commit is switched to detached, with the same question.
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::None, Some("/repo"))],
+            vec![change('M', ' ', "a.rs")],
+        );
+        assert_eq!(
+            session.request_switch(SwitchTarget::Tag("v1".into())),
+            RefRequest::AskChanges
+        );
+        assert!(session.cancel_ref_dialog());
+        assert_eq!(
+            session.request_switch(SwitchTarget::Commit(CommitHash("b".into()))),
+            RefRequest::AskChanges
+        );
+    }
+
+    #[test]
+    fn a_ref_job_waits_for_a_queued_write_and_a_write_for_it() {
+        let mut session = ref_loaded(
+            vec![
+                branch_state("main", Track::None, Some("/repo")),
+                branch_state("plain", Track::None, None),
+            ],
+            vec![change(' ', 'M', "a.rs")],
+        );
+        session.enqueue_write(WriteJob::File(WriteRequest::Stage(vec![GitPath::from(
+            "a.rs",
+        )])));
+        assert!(session.queue_ref_job(RefJob::UnsetUpstream {
+            branch: "main".into()
+        }));
+        assert!(session.begin_ref().is_none(), "the write goes first");
+        let write = session.begin_write().expect("the write runs");
+        assert!(matches!(write, WriteJob::File(_)));
+        assert!(session.begin_ref().is_none(), "while the write runs");
+        // The write lands; now the ref job is next.
+        let outcome = WriteOutcome {
+            message: "Staged 1 path.".to_string(),
+            backup: None,
+        };
+        assert!(session.finish_write(&write, Ok(outcome)));
+        assert_eq!(
+            session.begin_ref(),
+            Some(RefJob::UnsetUpstream {
+                branch: "main".into()
+            })
+        );
+    }
+
+    fn type_name(session: &mut Session, text: &str) {
+        for ch in text.chars() {
+            assert_eq!(
+                session.ref_field_key(RefField::Name, Key::Char(ch)),
+                RefEdit::Changed
+            );
+        }
+    }
+
+    #[test]
+    fn a_landing_ref_job_is_the_notice_and_a_refusal_keeps_the_dialog() {
+        let mut session = ref_loaded(
+            vec![
+                branch_state("main", Track::None, Some("/repo")),
+                branch_state("feature/login", Track::None, None),
+            ],
+            Vec::new(),
+        );
+        assert!(session.open_new_branch(Start::Head, "HEAD \u{2022} main".into()));
+        assert!(
+            !session.open_new_branch(Start::Head, "HEAD".into()),
+            "one question at a time"
+        );
+        // The folders of the existing branches are offered one step below the text.
+        assert_eq!(session.folder_suggestions(), ["feature/"]);
+        type_name(&mut session, "feature/x");
+        assert_eq!(session.folder_suggestions(), Vec::<String>::new());
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Queued);
+        assert!(
+            session.ref_dialog().is_some(),
+            "the question stays until Git agreed"
+        );
+        assert!(session.ref_busy());
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Refused, "not twice");
+        let job = session.begin_ref().expect("the job runs");
+        assert_eq!(
+            job,
+            RefJob::CreateBranch {
+                name: "feature/x".to_string(),
+                start: Start::Head,
+                track: false
+            }
+        );
+        // Another job's answer is dropped.
+        assert!(!session.finish_ref(
+            &RefJob::UnsetUpstream { branch: "x".into() },
+            Ok(RefOutcome::done("no"))
+        ));
+        assert!(session.ref_in_flight());
+        assert!(session.finish_ref(
+            &job,
+            Ok(RefOutcome::done("Created branch feature/x from HEAD."))
+        ));
+        assert!(session.ref_dialog().is_none());
+        assert_eq!(
+            session.take_write_notice().as_deref(),
+            Some("Created branch feature/x from HEAD.")
+        );
+        assert!(!session.ref_busy());
+
+        // A refusal of the dialog's answer keeps the dialog and its text.
+        assert!(session.open_rename_branch("feature/x"));
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Backspace),
+            RefEdit::Changed
+        );
+        type_name(&mut session, "y");
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Queued);
+        let job = session.begin_ref().expect("the rename runs");
+        let refusal = RefFailure::Ref(pitui_git::desktop::ref_ops::RefError::Exists {
+            name: "feature/y".to_string(),
+        });
+        assert!(session.finish_ref(&job, Err(refusal)));
+        let Some(RefDialog::RenameBranch { name, error, .. }) = session.ref_dialog() else {
+            unreachable!("the dialog stays")
+        };
+        assert_eq!(name.text(), "feature/y");
+        assert!(error.is_some());
+        assert!(
+            session.write_failure().is_none(),
+            "a kept dialog is not the banner"
+        );
+        // Escape closes it; nothing is left of the question.
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Escape),
+            RefEdit::Escape
+        );
+        assert!(session.ref_dialog().is_none());
+
+        // A job with no dialog reports through the banner.
+        assert!(session.queue_ref_job(RefJob::UnsetUpstream {
+            branch: "main".into()
+        }));
+        let job = session.begin_ref().expect("the job runs");
+        let failure = RefFailure::Git(GitFailure::new(
+            "git branch --unset-upstream",
+            "fatal: no upstream",
+        ));
+        assert!(session.finish_ref(&job, Err(failure)));
+        assert_eq!(session.write_failure(), Some("fatal: no upstream"));
+        assert!(session.take_write_notice().is_none());
+    }
+
+    #[test]
+    fn enter_submits_the_field_and_an_empty_name_is_refused_with_a_sentence() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::None, Some("/repo"))],
+            Vec::new(),
+        );
+        assert!(session.open_new_tag(CommitHash("c".into()), "c Add the analysis engine".into()));
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Enter),
+            RefEdit::Submitted
+        );
+        assert_eq!(
+            session.ref_dialog().and_then(|dialog| dialog.error()),
+            Some("Enter a name.")
+        );
+        assert!(!session.ref_busy());
+        type_name(&mut session, "v1.0.0");
+        assert!(session.complete_ref_folder("v1.1.0"));
+        assert_eq!(
+            session.ref_field(RefField::Name).map(|name| name.text()),
+            Some("v1.1.0")
+        );
+        assert_eq!(
+            session.ref_field_key(RefField::Message, Key::Char('a')),
+            RefEdit::Changed
+        );
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Queued);
+        let Some(RefJob::CreateTag {
+            name,
+            target,
+            message,
+        }) = session.begin_ref()
+        else {
+            unreachable!("the tag job")
+        };
+        assert_eq!(name, "v1.1.0");
+        assert_eq!(target, CommitHash("c".into()));
+        assert_eq!(message.as_deref(), Some("a"));
+        assert!(session.finish_ref(
+            &RefJob::CreateTag {
+                name,
+                target,
+                message
+            },
+            Ok(RefOutcome::done("Created tag v1.1.0."))
+        ));
+        // The message field is gone with the dialog.
+        assert!(session.ref_field(RefField::Message).is_none());
+    }
+
+    #[test]
+    fn the_rename_and_upstream_questions_open_with_what_git_knows() {
+        let mut session = ref_loaded(
+            vec![
+                branch_state("main", Track::Behind(2), Some("/repo")),
+                branch_state("feature/login", Track::Gone, None),
+            ],
+            Vec::new(),
+        );
+        assert!(session.open_rename_branch("feature/login"));
+        assert_eq!(
+            session.ref_field(RefField::Name).map(|name| name.text()),
+            Some("feature/login")
+        );
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Escape),
+            RefEdit::Escape
+        );
+        assert!(session.open_set_upstream("main"));
+        assert_eq!(
+            session.ref_field(RefField::Name).map(|name| name.text()),
+            Some("origin/main")
+        );
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Escape),
+            RefEdit::Escape
+        );
+        assert!(session.open_set_upstream("feature/login"));
+        assert_eq!(
+            session.ref_field(RefField::Name).map(|name| name.text()),
+            Some("origin/feature/login"),
+            "a gone upstream is still named"
+        );
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Escape),
+            RefEdit::Escape
+        );
+        // Deleting nothing asks nothing.
+        assert!(!session.open_delete_branches(Vec::new(), Which::Local));
+        assert!(!session.open_delete_tags(Vec::new()));
+        assert!(session.open_delete_branches(vec!["a".into(), "b".into()], Which::RemoteTracking));
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Queued);
+        assert_eq!(
+            session.begin_ref(),
+            Some(RefJob::DeleteBranches {
+                names: vec!["a".to_string(), "b".to_string()],
+                which: Which::RemoteTracking
+            })
+        );
+    }
+
+    #[test]
+    fn tag_details_arrive_for_the_open_tag_only() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::None, Some("/repo"))],
+            Vec::new(),
+        );
+        assert!(session.open_tag_details("v1"));
+        let details = TagDetails {
+            name: "v1".to_string(),
+            full_ref: "refs/tags/v1".to_string(),
+            target: CommitHash("c".into()),
+            annotated: true,
+            tagger: Some("Ada Lovelace".to_string()),
+            date: Some("2026-12-20T10:00:00+00:00".to_string()),
+            message: "First release".to_string(),
+        };
+        assert!(!session.set_tag_details("v2", Ok(details.clone())));
+        assert!(session.set_tag_details("v1", Ok(details)));
+        let Some(RefDialog::TagDetails { details, .. }) = session.ref_dialog() else {
+            unreachable!("the details stay open")
+        };
+        assert!(matches!(details, Some(Ok(_))));
+        assert!(session.set_tag_details("v1", Err("asked again".to_string())));
+        assert!(session.cancel_ref_dialog());
+    }
+
+    #[test]
+    fn a_new_branch_tracks_only_what_a_remote_ref_starts() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::None, Some("/repo"))],
+            Vec::new(),
+        );
+        assert!(session.open_new_branch(
+            Start::Ref("refs/remotes/origin/main".into()),
+            "origin/main".into()
+        ));
+        // On by default; one click turns it off, another back on.
+        assert!(session.toggle_ref_branch_track());
+        assert!(session.toggle_ref_branch_track());
+        assert!(session.toggle_ref_branch_track());
+        type_name(&mut session, "x");
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Queued);
+        let job = session.begin_ref().expect("the job runs");
+        assert_eq!(
+            job,
+            RefJob::CreateBranch {
+                name: "x".to_string(),
+                start: Start::Ref("refs/remotes/origin/main".into()),
+                track: false
+            }
+        );
+        assert!(session.finish_ref(&job, Ok(RefOutcome::done("Created branch x."))));
+        assert!(session.open_new_branch(
+            Start::Commit(CommitHash("b".into())),
+            "b Add the analysis engine".into()
+        ));
+        assert!(!session.toggle_ref_branch_track(), "nothing to track");
+        // The start is the commit selected in the history, HEAD elsewhere.
+        assert_eq!(
+            session.ref_start(),
+            (
+                Start::Commit(CommitHash("c".into())),
+                "c Add the analysis engine".to_string()
+            )
+        );
+        session.show_pane(Pane::Changes);
+        assert_eq!(
+            session.ref_start(),
+            (Start::Head, "HEAD \u{2022} main".to_string())
+        );
+        session.show_pane(Pane::History);
+        assert!(session.select_visible(1));
+        assert_eq!(
+            session.ref_start(),
+            (
+                Start::Commit(CommitHash("b".into())),
+                "b Add the analysis engine".into()
+            )
+        );
     }
 }

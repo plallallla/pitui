@@ -13,7 +13,7 @@
 //! file there, so both modules agree on what a path names: straight from the
 //! file system for the working tree, from the index listing for the staged
 //! state and from a tree listing for everything a revision names. The path
-//! reaches Git as `:(literal)<path>` behind a `--`, so a file called `a*b.png`
+//! reaches Git as `:(literal)<path>` behind a `--`, so a file called `a[b].png`
 //! or `-x.png` is the file that is read and not a pattern or an option, and no
 //! shell, no repository configuration and no program the configuration names
 //! takes part in it.

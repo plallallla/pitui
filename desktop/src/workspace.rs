@@ -17,7 +17,11 @@ use gpui::{
     WindowId as NativeWindowId, div, prelude::*, px, rgb,
 };
 use pitui_core::{CommitHash, GitPath};
-use pitui_git::desktop::{discard::RestoreTarget, select::SelectionSide};
+use pitui_git::desktop::{
+    discard::RestoreTarget,
+    ref_ops::{Changes, Start, SwitchTarget, Track, Which},
+    select::SelectionSide,
+};
 
 use crate::app_state::{AppState, TabItem};
 use crate::changes::render_changes;
@@ -41,11 +45,14 @@ use crate::palette::{self, Palette, render_palette};
 use crate::patch_dialog;
 use crate::patches::{self, Destination, ExportRequest};
 use crate::quick_launch::{LaunchId, LaunchItem, Outcome as LaunchOutcome};
+use crate::ref_actions::{RefField, count_text, start_label, switch_target, track_text};
+use crate::ref_dialog;
+use crate::ref_menu::{self, MenuId, MenuKind, MenuTarget, RefMenu};
 use crate::ref_tree::Sort;
 use crate::search_page::render_search;
 use crate::search_state::{SearchEdit, SearchField};
 use crate::sidebar::render_sidebar;
-use crate::state::{DetailsPage, IgnoreEdit, IgnoreKind, Pane, Session};
+use crate::state::{DetailsPage, IgnoreEdit, IgnoreKind, Pane, RefEdit, Session};
 use crate::tabs::{TabId, WindowId};
 use crate::text_input::{Key, Outcome, is_paste, key_from_keystroke};
 use crate::theme;
@@ -75,6 +82,13 @@ pub struct Workspace {
     palette: Option<Palette>,
     /// Where the focus was when the palette opened, to put it back there.
     palette_return: Option<FocusHandle>,
+    /// The fields of the ref dialog, one handle each.
+    ref_name_focus: FocusHandle,
+    ref_message_focus: FocusHandle,
+    /// The menu a ref row opened on a right click, while it is open.
+    ref_menu: Option<RefMenu>,
+    /// Where the focus was when the ref dialog opened, to put it back there.
+    ref_return: Option<FocusHandle>,
     /// The results list of the search pane, kept on screen while the
     /// selection moves with the keyboard.
     search_scroll: gpui::UniformListScrollHandle,
@@ -157,6 +171,10 @@ impl Workspace {
             palette_focus: cx.focus_handle(),
             palette: None,
             palette_return: None,
+            ref_name_focus: cx.focus_handle(),
+            ref_message_focus: cx.focus_handle(),
+            ref_menu: None,
+            ref_return: None,
             search_scroll: gpui::UniformListScrollHandle::new(),
             search_menu_open: false,
             search_recent_bounds: Rc::new(Cell::new(None)),
@@ -472,6 +490,7 @@ impl Workspace {
                     ),
             )
             .children(self.render_branch_badge(cx))
+            .children(self.render_upstream_badge(cx))
             .children(changes.map(|changes| {
                 theme::hint(if loading {
                     "Loading…".to_string()
@@ -542,6 +561,45 @@ impl Workspace {
             ),
             (Some(branch), Some(_)) => (branch.to_string(), theme::accent(), theme::accent_soft()),
             _ => ("no branch".to_string(), theme::text_muted(), theme::chip()),
+        };
+        Some(theme::badge(label, color, background))
+    }
+
+    /// The current branch against its upstream, beside the branch: no
+    /// upstream, up to date, the counts to push and pull, or an upstream that
+    /// is gone — each reads its own way, and none of them is a zero. Nothing
+    /// while detached, unborn, or before the first load listed the branches.
+    fn render_upstream_badge(&self, cx: &Context<Self>) -> Option<Div> {
+        let session = self.app.read(cx).session(self.window)?;
+        let state = session.current_branch_state()?;
+        let upstream = state
+            .upstream
+            .as_deref()
+            .and_then(|upstream| upstream.strip_prefix("refs/remotes/"))
+            .unwrap_or("");
+        let relation = match state.track {
+            track @ (Track::Ahead(_) | Track::Behind(_) | Track::Diverged { .. }) => {
+                count_text(track).unwrap_or_default()
+            }
+            track => track_text(track).to_string(),
+        };
+        let (label, color, background) = match state.track {
+            Track::None => (relation, theme::text_muted(), theme::chip()),
+            Track::UpToDate => (
+                format!("{upstream} \u{2022} {relation}"),
+                theme::text_muted(),
+                theme::chip(),
+            ),
+            Track::Gone => (
+                format!("{upstream} \u{2022} {relation}"),
+                theme::warning(),
+                rgb(0xf6eedb).into(),
+            ),
+            _ => (
+                format!("{upstream} \u{2022} {relation}"),
+                theme::accent(),
+                theme::accent_soft(),
+            ),
         };
         Some(theme::badge(label, color, background))
     }
@@ -1086,12 +1144,17 @@ impl Workspace {
         self.with_app(cx, |app, cx| app.go_forward(window, cx));
     }
 
-    /// Clears whatever sits on top: the palette, else the comparison, a held
-    /// preview, the notice. The palette goes first because it covers the
+    /// Clears whatever sits on top: the palette, else the ref menu, else —
+    /// through the app — the ref dialog, the confirm, a menu, the comparison, a
+    /// held preview, the notice. The palette goes first because it covers the
     /// workspace; its own field reads Escape itself while it has the focus.
     pub(crate) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.is_some() {
             self.close_palette(window, cx);
+            return;
+        }
+        if self.ref_menu.take().is_some() {
+            cx.notify();
             return;
         }
         let window_id = self.window;
@@ -1207,7 +1270,11 @@ impl Workspace {
             }
             LaunchId::Branch(full_ref) => {
                 self.close_palette(window, cx);
-                self.locate_ref(&full_ref, cx);
+                // The picker checks a branch out; a click on the sidebar's row
+                // is what locates it in the history.
+                if let Some(target) = switch_target(&full_ref) {
+                    self.switch_to(target, cx);
+                }
             }
         }
     }
@@ -1241,6 +1308,8 @@ impl Workspace {
             "ExportPatch" => self.toggle_patch_menu(cx),
             "ApplyPatch" => self.apply_patch_file(cx),
             "PastePatch" => self.paste_patch(cx),
+            "NewBranch" => self.open_new_branch_dialog(window, cx),
+            "NewTag" => self.open_new_tag_dialog(window, cx),
             "Quit" => cx.quit(),
             _ => {}
         }
@@ -1285,19 +1354,377 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Reveals the branch `full_ref` names in the history, as a click on the
-    /// sidebar's ref does; the desktop client never checks a branch out.
-    fn locate_ref(&mut self, full_ref: &str, cx: &mut Context<Self>) {
-        let found = self.session(cx).and_then(|session| {
-            session
-                .branches()
-                .iter()
-                .find(|branch| branch.full_ref == full_ref)
-                .map(|branch| (branch.head.clone(), branch.name.0.clone()))
-        });
-        if let Some((tip, name)) = found {
-            self.locate_commit(&tip, &name, cx);
+    // Refs: the menu, the dialog and their fields -----------------------------
+
+    /// The menu of the ref `full_ref` at the pointer, over everything; a ref
+    /// the session does not know opens nothing.
+    pub(crate) fn open_ref_menu(
+        &mut self,
+        full_ref: &str,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .session(cx)
+            .and_then(|session| menu_target(session, full_ref))
+        else {
+            return;
+        };
+        self.ref_menu = Some(RefMenu { target, at });
+        cx.notify();
+    }
+
+    pub(crate) fn ref_menu(&self) -> Option<&RefMenu> {
+        self.ref_menu.as_ref()
+    }
+
+    pub(crate) fn close_ref_menu(&mut self, cx: &mut Context<Self>) {
+        if self.ref_menu.take().is_some() {
+            cx.notify();
         }
+    }
+
+    /// Runs the row chosen from the ref menu: the switch, the dialog, or the
+    /// worktree. A greyed row has no click, so every command here is one Git
+    /// takes.
+    pub(crate) fn choose_ref_menu(
+        &mut self,
+        command: MenuId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.ref_menu.take() else {
+            return;
+        };
+        cx.notify();
+        let full_ref = menu.target.full_ref.clone();
+        let start = Start::Ref(full_ref.clone());
+        match (&menu.target.kind, command) {
+            (MenuKind::Local { name, .. }, MenuId::Checkout) => {
+                self.switch_to(SwitchTarget::Branch(name.clone()), cx)
+            }
+            (
+                MenuKind::Local {
+                    worktree: Some(path),
+                    ..
+                },
+                MenuId::OpenWorktree,
+            ) => {
+                let window_id = self.window;
+                let path = path.clone();
+                self.with_app(cx, |app, cx| app.open_path(window_id, path, true, cx));
+            }
+            (MenuKind::Remote { name }, MenuId::Checkout) => {
+                if let Some((remote, branch)) = name.split_once('/') {
+                    self.switch_to(
+                        SwitchTarget::RemoteBranch {
+                            remote: remote.to_string(),
+                            name: branch.to_string(),
+                        },
+                        cx,
+                    );
+                }
+            }
+            (MenuKind::Tag { name }, MenuId::Checkout) => {
+                self.switch_to(SwitchTarget::Tag(name.clone()), cx)
+            }
+            (MenuKind::Local { name, .. }, MenuId::Rename) => {
+                let name = name.clone();
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_rename_branch(id, &name, cx)
+                });
+            }
+            (MenuKind::Local { name, .. }, MenuId::SetUpstream) => {
+                let name = name.clone();
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_set_upstream(id, &name, cx)
+                });
+            }
+            (MenuKind::Local { name, .. }, MenuId::UnsetUpstream) => {
+                let name = name.clone();
+                let job = crate::ref_actions::RefJob::UnsetUpstream { branch: name };
+                self.run_ref_job(job, cx);
+            }
+            (MenuKind::Local { name, .. }, MenuId::Delete) => {
+                let names = vec![name.clone()];
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_delete_branches(id, names, Which::Local, cx)
+                });
+            }
+            (MenuKind::Remote { name }, MenuId::Delete) => {
+                let names = vec![name.clone()];
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_delete_branches(id, names, Which::RemoteTracking, cx)
+                });
+            }
+            (MenuKind::Tag { name }, MenuId::Delete) => {
+                let names = vec![name.clone()];
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_delete_tags(id, names, cx)
+                });
+            }
+            (_, MenuId::NewBranch) => {
+                let label = start_label(&start);
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_new_branch_at(id, start.clone(), label.clone(), cx)
+                });
+            }
+            (_, MenuId::NewTag) => {
+                let label = start_label(&start);
+                let target = self.ref_tip(&full_ref, cx);
+                match target {
+                    Some(target) => self.open_ref_dialog(window, cx, |app, id, cx| {
+                        app.open_new_tag_at(id, target.clone(), label.clone(), cx)
+                    }),
+                    None => {
+                        let window_id = self.window;
+                        self.with_app(cx, |app, cx| {
+                            app.notify(window_id, "That ref points at nothing Git listed.", cx)
+                        });
+                    }
+                }
+            }
+            (MenuKind::Tag { name }, MenuId::TagDetails) => {
+                let name = name.clone();
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_tag_details(id, &name, cx)
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// The commit the ref `full_ref` points at, as the last load listed it.
+    fn ref_tip(&self, full_ref: &str, cx: &App) -> Option<CommitHash> {
+        let session = self.session(cx)?;
+        session
+            .branches()
+            .iter()
+            .find(|branch| branch.full_ref == full_ref)
+            .map(|branch| branch.head.clone())
+            .or_else(|| {
+                session
+                    .tags()
+                    .iter()
+                    .find(|tag| tag.full_ref == full_ref)
+                    .map(|tag| CommitHash(tag.target.0.clone()))
+            })
+    }
+
+    /// Asks to check out `target`; the app decides whether the question about
+    /// local changes comes first.
+    fn switch_to(&mut self, target: SwitchTarget, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.request_switch(window_id, target, cx));
+    }
+
+    /// A double click on the ref `full_ref`: the switch, the question about
+    /// the local changes, or the worktree that has the branch.
+    pub(crate) fn activate_ref(&mut self, full_ref: &str, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        let full_ref = full_ref.to_string();
+        self.with_app(cx, |app, cx| app.activate_ref(window_id, &full_ref, cx));
+    }
+
+    /// Queues a ref job that needs no answer and runs it.
+    fn run_ref_job(&mut self, job: crate::ref_actions::RefJob, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.run_ref_job(window_id, job, cx));
+    }
+
+    /// Opens a ref dialog through the app, remembers where the focus was and
+    /// puts it in the name field; a dialog that did not open puts nothing back.
+    fn open_ref_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut AppState, WindowId, &mut Context<AppState>) -> bool,
+    ) {
+        if self
+            .session(cx)
+            .is_some_and(|session| session.ref_dialog().is_some())
+        {
+            return;
+        }
+        self.ref_return = Some(
+            window
+                .focused(cx)
+                .unwrap_or_else(|| self.list_focus.clone()),
+        );
+        let window_id = self.window;
+        if self.with_app(cx, |app, cx| open(app, window_id, cx)) {
+            self.ref_name_focus.focus(window, cx);
+        } else {
+            self.ref_return = None;
+        }
+        cx.notify();
+    }
+
+    /// ⌘/Ctrl+⇧B: the new branch, from the commit selected in the history or
+    /// from `HEAD`.
+    pub(crate) fn open_new_branch_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start, label)) = self.session(cx).map(Session::ref_start) else {
+            return;
+        };
+        self.open_ref_dialog(window, cx, |app, id, cx| {
+            app.open_new_branch_at(id, start.clone(), label.clone(), cx)
+        });
+    }
+
+    /// ⌘/Ctrl+⇧G: the new tag, at the commit selected in the history or at
+    /// `HEAD`; a branch without a commit has nothing to tag.
+    pub(crate) fn open_new_tag_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start, label)) = self.session(cx).map(Session::ref_start) else {
+            return;
+        };
+        let target = match start {
+            Start::Commit(oid) => Some(oid),
+            _ => self
+                .session(cx)
+                .and_then(|session| session.head_oid().cloned()),
+        };
+        let Some(target) = target else {
+            let window_id = self.window;
+            self.with_app(cx, |app, cx| {
+                app.notify(
+                    window_id,
+                    "Nothing to tag yet: this branch has no commit.",
+                    cx,
+                )
+            });
+            return;
+        };
+        self.open_ref_dialog(window, cx, |app, id, cx| {
+            app.open_new_tag_at(id, target.clone(), label.clone(), cx)
+        });
+    }
+
+    /// The folders of the existing branches one step below the name field.
+    pub(crate) fn folder_suggestions(&self, cx: &App) -> Vec<String> {
+        self.session(cx)
+            .map(Session::folder_suggestions)
+            .unwrap_or_default()
+    }
+
+    /// Completes the name field to the folder `folder`.
+    pub(crate) fn complete_ref_folder(
+        &mut self,
+        folder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.complete_ref_folder(window_id, folder, cx));
+        self.ref_name_focus.focus(window, cx);
+    }
+
+    /// Whether the changes travel with the switch or are stashed first.
+    pub(crate) fn choose_switch_changes(
+        &mut self,
+        changes: Changes,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.choose_switch_changes(window_id, changes, cx)
+        });
+    }
+
+    /// Flips whether the new branch tracks the remote branch it starts from.
+    pub(crate) fn toggle_ref_branch_track(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_ref_branch_track(window_id, cx));
+    }
+
+    /// The answer of the dialog as a job, or the sentence under the fields.
+    pub(crate) fn submit_ref_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.submit_ref_dialog(window_id, cx));
+        self.refocus_after_dialog(window, cx);
+    }
+
+    /// Closes the dialog; a job in flight still lands.
+    pub(crate) fn cancel_ref_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.cancel_ref_dialog(window_id, cx));
+        self.refocus_after_dialog(window, cx);
+    }
+
+    /// From the tag details: the question about deleting the tag.
+    pub(crate) fn delete_tag_from_details(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.delete_tag_from_details(window_id, name, cx)
+        });
+        self.refocus_after_dialog(window, cx);
+    }
+
+    /// From the tag details: a detached checkout of the tag.
+    pub(crate) fn checkout_tag_from_details(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.checkout_tag_from_details(window_id, name, cx)
+        });
+        self.refocus_after_dialog(window, cx);
+    }
+
+    /// Puts the focus back where it was before the dialog opened, once no
+    /// dialog is open; one still open keeps the focus where it is.
+    fn refocus_after_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .session(cx)
+            .is_some_and(|session| session.ref_dialog().is_some())
+        {
+            cx.notify();
+            return;
+        }
+        if let Some(back) = self.ref_return.take() {
+            back.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ref_field_focus(&self, which: RefField) -> FocusHandle {
+        match which {
+            RefField::Name => self.ref_name_focus.clone(),
+            RefField::Message => self.ref_message_focus.clone(),
+        }
+    }
+
+    /// A key of the dialog's field `which`: Enter submits, Escape cancels,
+    /// anything else edits the text.
+    pub(crate) fn ref_field_key(
+        &mut self,
+        which: RefField,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.field_key(keystroke, cx) else {
+            return;
+        };
+        let window_id = self.window;
+        let edit = self.with_app(cx, |app, cx| app.ref_field_key(window_id, which, key, cx));
+        if edit == RefEdit::Ignored {
+            return;
+        }
+        if edit == RefEdit::Escape {
+            self.refocus_after_dialog(window, cx);
+        } else {
+            cx.notify();
+        }
+        cx.stop_propagation();
     }
 
     // Commit search ------------------------------------------------------------
@@ -2605,6 +3032,34 @@ fn chars_before_utf16(text: &str, units: usize) -> usize {
     chars
 }
 
+/// What the menu about `full_ref` is to hold, from the session's state: a
+/// local branch with its upstream and worktree, a remote-tracking branch, or
+/// a tag; anything else is no menu.
+fn menu_target(session: &Session, full_ref: &str) -> Option<MenuTarget> {
+    let kind = if let Some(name) = full_ref.strip_prefix("refs/heads/") {
+        let state = session.branch_state(name);
+        MenuKind::Local {
+            name: name.to_string(),
+            is_current: session.current_branch() == Some(name),
+            upstream: state.and_then(|state| state.upstream.clone()),
+            worktree: state.and_then(|state| state.worktree.clone()),
+        }
+    } else if let Some(name) = full_ref.strip_prefix("refs/remotes/") {
+        MenuKind::Remote {
+            name: name.to_string(),
+        }
+    } else {
+        let name = full_ref.strip_prefix("refs/tags/")?;
+        MenuKind::Tag {
+            name: name.to_string(),
+        }
+    };
+    Some(MenuTarget {
+        full_ref: full_ref.to_string(),
+        kind,
+    })
+}
+
 /// The tab body activates; the close button sits beside it as a sibling, so
 /// clicking `×` never also activates the tab.
 fn render_tab(tab: TabItem, cx: &Context<Workspace>) -> Div {
@@ -2698,6 +3153,17 @@ impl Render for Workspace {
         // the focus in a pane that is gone; the list takes it back.
         if std::mem::take(&mut self.list_focus_pending) {
             self.list_focus.focus(window, cx);
+        }
+        // A ref dialog that closed while the focus sat in one of its fields
+        // leaves the focus nowhere drawn; it goes back to where it was before
+        // the dialog opened.
+        if self.ref_return.is_some()
+            && !self
+                .session(cx)
+                .is_some_and(|session| session.ref_dialog().is_some())
+            && let Some(back) = self.ref_return.take()
+        {
+            back.focus(window, cx);
         }
         let (sidebar, content) = {
             let app = self.app.read(cx);
@@ -2835,6 +3301,8 @@ impl Render for Workspace {
             .children(palette_open.then(|| render_palette(self, window, cx)))
             .children(confirm_dialog::render_confirm(self, cx))
             .children(patch_dialog::render_patch_dialog(self, cx))
+            .children(ref_dialog::render_ref_dialog(self, window, cx))
+            .children(ref_menu::render_ref_menu(self, window, cx))
     }
 }
 

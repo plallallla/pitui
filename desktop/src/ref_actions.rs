@@ -1,0 +1,855 @@
+//! What the client asks before it moves a ref or the worktree, as plain data:
+//! the dialogs about branches and tags — switching with local changes, naming
+//! a new branch or tag, renaming, deleting, choosing an upstream — the job
+//! each answer becomes, and the sentences the results read as. Nothing here
+//! runs Git; [`crate::git_io::run_ref`] does, and its answer comes back
+//! through [`crate::state::Session::finish_ref`].
+//!
+//! The name checks here catch what a user can fix while typing; Git's own
+//! `check-ref-format` is the final judge and its sentence is what a dialog
+//! shows when Git refuses.
+
+use pitui_core::CommitHash;
+use pitui_git::desktop::ref_ops::{
+    Changes, Deletion, Start, SwitchTarget, TagDetails, Track, Which,
+};
+
+use crate::state::plural;
+use crate::text_input::TextInput;
+
+/// A ref operation waiting for the user's answer. The fields are the user's,
+/// kept as typed while the job runs and after Git refused, so a refusal never
+/// costs what was written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RefDialog {
+    /// A switch Git may refuse because of the working tree: whether the local
+    /// changes travel with it or are stashed and put back afterwards.
+    Switch {
+        target: SwitchTarget,
+        /// What is switched to, as the title names it.
+        label: String,
+        /// Tracked paths with changes, staged or not.
+        changes: usize,
+        choice: Changes,
+        /// Why Git refused the last answer, when it did.
+        error: Option<String>,
+    },
+    NewBranch {
+        start: Start,
+        /// Where the branch starts, as the dialog names it.
+        start_label: String,
+        name: TextInput,
+        /// Set the upstream when the start is a remote-tracking ref; never
+        /// offered otherwise.
+        can_track: bool,
+        track: bool,
+        error: Option<String>,
+    },
+    RenameBranch {
+        old: String,
+        name: TextInput,
+        error: Option<String>,
+    },
+    /// Branches to delete, each with its own outcome once Git answered.
+    DeleteBranches {
+        names: Vec<String>,
+        which: Which,
+        error: Option<String>,
+    },
+    DeleteTags {
+        names: Vec<String>,
+        error: Option<String>,
+    },
+    /// A tag at a commit; a message makes it annotated, none lightweight.
+    NewTag {
+        target: CommitHash,
+        /// The commit as the dialog names it.
+        target_label: String,
+        name: TextInput,
+        message: TextInput,
+        error: Option<String>,
+    },
+    /// The remote branch a local branch is to track.
+    SetUpstream {
+        branch: String,
+        name: TextInput,
+        error: Option<String>,
+    },
+    /// What a tag says about itself, read by Git when the dialog opened:
+    /// `None` until Git answered.
+    TagDetails {
+        name: String,
+        details: Option<Result<TagDetails, String>>,
+    },
+}
+
+/// One ref operation, queued until Git can run it alone. Names are the user's
+/// or Git's own, never a revision typed anywhere: Git validates them again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RefJob {
+    Switch {
+        target: SwitchTarget,
+        changes: Changes,
+    },
+    CreateBranch {
+        name: String,
+        start: Start,
+        track: bool,
+    },
+    RenameBranch {
+        old: String,
+        new: String,
+    },
+    DeleteBranches {
+        names: Vec<String>,
+        which: Which,
+    },
+    SetUpstream {
+        branch: String,
+        upstream: String,
+    },
+    UnsetUpstream {
+        branch: String,
+    },
+    CreateTag {
+        name: String,
+        target: CommitHash,
+        message: Option<String>,
+    },
+    DeleteTags {
+        names: Vec<String>,
+    },
+}
+
+/// What Git did with a ref job, as the status bar tells it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefOutcome {
+    /// The sentence saying what happened.
+    pub message: String,
+    /// Something the user should read although the operation went through,
+    /// such as a stash that could not be put back.
+    pub warning: Option<String>,
+    /// What deleting several refs did to each.
+    pub deleted: Option<Vec<Deletion>>,
+}
+
+impl RefOutcome {
+    /// An operation that went as planned.
+    pub fn done(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            warning: None,
+            deleted: None,
+        }
+    }
+
+    /// A batch of deletions: the sentence says what went and what stayed, and
+    /// the banner carries what Git said about the ones that stayed.
+    pub fn deletions(deleted: Vec<Deletion>, what: &str) -> Self {
+        let (message, warning) = deletion_report(&deleted, what);
+        Self {
+            message: message.unwrap_or_else(|| "Nothing to delete.".to_string()),
+            warning,
+            deleted: Some(deleted),
+        }
+    }
+}
+
+/// A text field of a dialog, for its focus and its keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefField {
+    Name,
+    /// The message of a new tag.
+    Message,
+}
+
+/// The target as the switch dialog and the notice name it.
+pub fn switch_label(target: &SwitchTarget) -> String {
+    match target {
+        SwitchTarget::Branch(name) => name.clone(),
+        SwitchTarget::RemoteBranch { remote, name } => format!("{remote}/{name}"),
+        SwitchTarget::Tag(name) => format!("{name} (detached)"),
+        SwitchTarget::Commit(oid) => format!("{} (detached)", oid.short()),
+    }
+}
+
+/// The start of a new branch as the notice names it: `HEAD`, a short id, or
+/// the short name of the ref.
+pub fn start_label(start: &Start) -> String {
+    match start {
+        Start::Head => "HEAD".to_string(),
+        Start::Commit(oid) => oid.short().to_string(),
+        Start::Ref(full) => full
+            .strip_prefix("refs/heads/")
+            .or_else(|| full.strip_prefix("refs/remotes/"))
+            .or_else(|| full.strip_prefix("refs/tags/"))
+            .unwrap_or(full)
+            .to_string(),
+    }
+}
+
+/// Why a name cannot be a branch or a tag, in a sentence the dialog shows.
+pub fn name_problem(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return Some("Enter a name.".to_string());
+    }
+    if name.starts_with('-') {
+        return Some("A name cannot start with a dash.".to_string());
+    }
+    if let Some(character) = name
+        .chars()
+        .find(|character| character.is_control() || character.is_whitespace())
+    {
+        return Some(format!("A name cannot contain {:?}.", character));
+    }
+    for forbidden in ["..", "@{", "//"] {
+        if name.contains(forbidden) {
+            return Some(format!("A name cannot contain {forbidden:?}."));
+        }
+    }
+    for forbidden in ['~', '^', ':', '?', '*', '[', '\\'] {
+        if name.contains(forbidden) {
+            return Some(format!("A name cannot contain {forbidden:?}."));
+        }
+    }
+    if name == "@" {
+        return Some("@ alone is not a name.".to_string());
+    }
+    if name.ends_with('/') || name.ends_with('.') {
+        return Some("A name cannot end with a slash or a dot.".to_string());
+    }
+    if name.split('/').any(|component| {
+        component.is_empty() || component.starts_with('.') || component.ends_with(".lock")
+    }) {
+        return Some("No part of a name may start with a dot or end with .lock.".to_string());
+    }
+    None
+}
+
+/// The folders one step below what was typed, among the names that exist:
+/// typing `fea` offers `feature/`, typing `feature/a` offers `feature/auth/`.
+/// A folder is offered once, in alphabetical order; nothing when the typed
+/// name already has the folder or names a whole branch.
+pub fn folder_suggestions(typed: &str, names: &[&str]) -> Vec<String> {
+    let (head, partial) = typed.rsplit_once('/').map_or(("", typed), |(head, _)| {
+        let head = &typed[..=head.len()];
+        (head, &typed[head.len()..])
+    });
+    let mut folders: Vec<String> = Vec::new();
+    for name in names {
+        let Some(rest) = name.strip_prefix(head) else {
+            continue;
+        };
+        let Some((first, _)) = rest.split_once('/') else {
+            continue;
+        };
+        if !first.starts_with(partial) {
+            continue;
+        }
+        let folder = format!("{head}{first}/");
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders.sort();
+    folders
+}
+
+/// Whether `upstream` reads as a remote branch, `origin/main`: a remote, a
+/// slash, and a branch after it.
+pub fn upstream_problem(upstream: &str) -> Option<String> {
+    let Some((remote, branch)) = upstream.split_once('/') else {
+        return Some("Name the remote branch as remote/branch, e.g. origin/main.".to_string());
+    };
+    if remote.is_empty() || branch.is_empty() {
+        return Some("Name the remote branch as remote/branch, e.g. origin/main.".to_string());
+    }
+    name_problem(upstream).or_else(|| {
+        (remote == "heads" || remote == "tags" || remote == "remotes")
+            .then(|| format!("origin/branch names a remote branch; {upstream} does not."))
+    })
+}
+
+/// The target a double click on the ref `full_ref` switches to: a local
+/// branch, a remote branch or a tag; `None` for anything else.
+pub fn switch_target(full_ref: &str) -> Option<SwitchTarget> {
+    if let Some(name) = full_ref.strip_prefix("refs/heads/") {
+        return Some(SwitchTarget::Branch(name.to_string()));
+    }
+    if let Some(rest) = full_ref.strip_prefix("refs/remotes/") {
+        let (remote, name) = rest.split_once('/')?;
+        return Some(SwitchTarget::RemoteBranch {
+            remote: remote.to_string(),
+            name: name.to_string(),
+        });
+    }
+    full_ref
+        .strip_prefix("refs/tags/")
+        .map(|name| SwitchTarget::Tag(name.to_string()))
+}
+
+/// The upstream state of a branch as the toolbar words it. No upstream, a
+/// gone upstream and an unknown one each read differently; none is a zero.
+pub fn track_text(track: Track) -> &'static str {
+    match track {
+        Track::None => "no upstream",
+        Track::UpToDate => "up to date",
+        Track::Ahead(_) => "ahead",
+        Track::Behind(_) => "behind",
+        Track::Diverged { .. } => "diverged",
+        Track::Gone => "upstream gone",
+    }
+}
+
+/// The counts of a branch against its upstream as one short label, `↑2 ↓1`;
+/// nothing when there is nothing to push or pull.
+pub fn count_text(track: Track) -> Option<String> {
+    let (ahead, behind) = match track {
+        Track::Ahead(ahead) => (ahead, 0),
+        Track::Behind(behind) => (0, behind),
+        Track::Diverged { ahead, behind } => (ahead, behind),
+        Track::None | Track::UpToDate | Track::Gone => return None,
+    };
+    let mut text = String::new();
+    if ahead > 0 {
+        text.push_str(&format!("\u{2191}{ahead}"));
+    }
+    if behind > 0 {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&format!("\u{2193}{behind}"));
+    }
+    Some(text)
+}
+
+/// What deleting several refs did, as a notice for what went and a failure
+/// line for what stayed, in Git's own words.
+pub fn deletion_report(deleted: &[Deletion], what: &str) -> (Option<String>, Option<String>) {
+    let gone: Vec<&str> = deleted
+        .iter()
+        .filter(|deletion| deletion.result.is_ok())
+        .map(|deletion| deletion.name.as_str())
+        .collect();
+    let kept: Vec<String> = deleted
+        .iter()
+        .filter_map(|deletion| {
+            deletion.result.as_ref().err().map(|reason| {
+                format!(
+                    "{}: {}",
+                    deletion.name,
+                    first_line(reason).trim_end_matches('.')
+                )
+            })
+        })
+        .collect();
+    let notice = (!gone.is_empty()).then(|| {
+        if gone.len() == 1 {
+            format!("Deleted {} {}.", gone[0], what)
+        } else {
+            format!("Deleted {} {}{}.", gone.len(), what, plural(gone.len()))
+        }
+    });
+    let failure = (!kept.is_empty()).then(|| format!("Not deleted \u{2014} {}.", kept.join(" ")));
+    (notice, failure)
+}
+
+/// The first line of a message, without Git's `error:` prefix.
+fn first_line(message: &str) -> String {
+    message
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("error:")
+        .trim()
+        .to_string()
+}
+
+impl RefDialog {
+    /// The job the dialog's answers describe, or why there is none yet: a
+    /// name that cannot be one, or nothing to switch to. [`Self::TagDetails`]
+    /// asks for nothing; its buttons queue their own jobs.
+    pub fn job(&self) -> Option<Result<RefJob, String>> {
+        match self {
+            Self::Switch { target, choice, .. } => Some(Ok(RefJob::Switch {
+                target: target.clone(),
+                changes: *choice,
+            })),
+            Self::NewBranch {
+                start, name, track, ..
+            } => {
+                let name = name.text();
+                Some(match name_problem(name) {
+                    Some(problem) => Err(problem),
+                    None => Ok(RefJob::CreateBranch {
+                        name: name.to_string(),
+                        start: start.clone(),
+                        track: *track,
+                    }),
+                })
+            }
+            Self::RenameBranch { old, name, .. } => {
+                let name = name.text();
+                Some(match name_problem(name) {
+                    Some(problem) => Err(problem),
+                    None if name == old => Err("That is its name already.".to_string()),
+                    None => Ok(RefJob::RenameBranch {
+                        old: old.clone(),
+                        new: name.to_string(),
+                    }),
+                })
+            }
+            Self::DeleteBranches { names, which, .. } => Some(Ok(RefJob::DeleteBranches {
+                names: names.clone(),
+                which: *which,
+            })),
+            Self::DeleteTags { names, .. } => Some(Ok(RefJob::DeleteTags {
+                names: names.clone(),
+            })),
+            Self::NewTag {
+                target,
+                name,
+                message,
+                ..
+            } => {
+                let name = name.text();
+                Some(match name_problem(name) {
+                    Some(problem) => Err(problem),
+                    None => Ok(RefJob::CreateTag {
+                        name: name.to_string(),
+                        target: target.clone(),
+                        message: Some(message.text().trim().to_string())
+                            .filter(|message| !message.is_empty()),
+                    }),
+                })
+            }
+            Self::SetUpstream { branch, name, .. } => {
+                let upstream = name.text();
+                Some(match upstream_problem(upstream) {
+                    Some(problem) => Err(problem),
+                    None => Ok(RefJob::SetUpstream {
+                        branch: branch.clone(),
+                        upstream: upstream.to_string(),
+                    }),
+                })
+            }
+            Self::TagDetails { .. } => None,
+        }
+    }
+
+    /// The sentence saying why the last answer was refused, when one was.
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Switch { error, .. }
+            | Self::NewBranch { error, .. }
+            | Self::RenameBranch { error, .. }
+            | Self::DeleteBranches { error, .. }
+            | Self::DeleteTags { error, .. }
+            | Self::NewTag { error, .. }
+            | Self::SetUpstream { error, .. } => error.as_deref(),
+            Self::TagDetails { details, .. } => match details {
+                Some(Err(error)) => Some(error),
+                _ => None,
+            },
+        }
+    }
+
+    /// Records why Git refused the last answer.
+    pub fn set_error(&mut self, error: Option<String>) {
+        match self {
+            Self::Switch { error: at, .. }
+            | Self::NewBranch { error: at, .. }
+            | Self::RenameBranch { error: at, .. }
+            | Self::DeleteBranches { error: at, .. }
+            | Self::DeleteTags { error: at, .. }
+            | Self::NewTag { error: at, .. }
+            | Self::SetUpstream { error: at, .. } => *at = error,
+            Self::TagDetails { details, .. } => {
+                if let Some(error) = error {
+                    *details = Some(Err(error));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_input::Key;
+
+    const OID: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d";
+
+    fn oid() -> CommitHash {
+        CommitHash(OID.to_string())
+    }
+
+    fn typed(text: &str) -> TextInput {
+        let mut input = TextInput::default();
+        input.set_text(text);
+        input
+    }
+
+    fn new_branch(name: &str) -> RefDialog {
+        RefDialog::NewBranch {
+            start: Start::Head,
+            start_label: "main".to_string(),
+            name: typed(name),
+            can_track: false,
+            track: false,
+            error: None,
+        }
+    }
+
+    fn deletion(name: &str, result: Result<(), String>) -> Deletion {
+        Deletion {
+            name: name.to_string(),
+            result,
+        }
+    }
+
+    #[test]
+    fn names_git_refuses_are_caught_while_typing() {
+        assert_eq!(name_problem(""), Some("Enter a name.".to_string()));
+        assert_eq!(
+            name_problem("-x"),
+            Some("A name cannot start with a dash.".to_string())
+        );
+        assert_eq!(
+            name_problem("a b"),
+            Some("A name cannot contain ' '.".to_string())
+        );
+        assert_eq!(
+            name_problem("a..b"),
+            Some("A name cannot contain \"..\".".to_string())
+        );
+        assert_eq!(
+            name_problem("a@{b"),
+            Some("A name cannot contain \"@{\".".to_string())
+        );
+        assert_eq!(
+            name_problem("feature//x"),
+            Some("A name cannot contain \"//\".".to_string())
+        );
+        assert_eq!(
+            name_problem("a\\b"),
+            Some("A name cannot contain '\\\\'.".to_string())
+        );
+        assert_eq!(
+            name_problem("@"),
+            Some("@ alone is not a name.".to_string())
+        );
+        assert_eq!(
+            name_problem("feature/"),
+            Some("A name cannot end with a slash or a dot.".to_string())
+        );
+        assert_eq!(
+            name_problem("v1."),
+            Some("A name cannot end with a slash or a dot.".to_string())
+        );
+        assert_eq!(
+            name_problem("feature/.x"),
+            Some("No part of a name may start with a dot or end with .lock.".to_string())
+        );
+        assert_eq!(
+            name_problem("feature/x.lock"),
+            Some("No part of a name may start with a dot or end with .lock.".to_string())
+        );
+        assert_eq!(name_problem("feature/x"), None);
+        assert_eq!(name_problem("v1.2.3-rc1"), None);
+        assert_eq!(name_problem("release/2026/Q1"), None);
+        assert_eq!(name_problem("\u{4e2d}\u{6587}"), None);
+    }
+
+    #[test]
+    fn folders_come_one_step_below_what_was_typed() {
+        let names = [
+            "feature/auth/login",
+            "feature/auth/logout",
+            "feature/api",
+            "main",
+            "fix/typo",
+        ];
+        assert_eq!(folder_suggestions("fea", &names), ["feature/"]);
+        assert_eq!(folder_suggestions("feature/a", &names), ["feature/auth/"]);
+        // Only folders are offered: `feature/api` is a whole branch, and Git
+        // refuses a ref below another one.
+        assert_eq!(folder_suggestions("feature/", &names), ["feature/auth/"]);
+        // The whole of a branch's folder is not offered again, and a name that
+        // is already a whole branch offers nothing above it; a folder typed
+        // without its slash is offered with it.
+        assert_eq!(
+            folder_suggestions("feature/auth", &names),
+            ["feature/auth/"]
+        );
+        assert_eq!(
+            folder_suggestions("feature/auth/", &names),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            folder_suggestions("feature/auth/login", &names),
+            Vec::<String>::new()
+        );
+        assert_eq!(folder_suggestions("x", &names), Vec::<String>::new());
+        assert_eq!(folder_suggestions("", &names), ["feature/", "fix/"]);
+        // Case matters: a folder is offered as it is spelled.
+        assert_eq!(folder_suggestions("Fea", &names), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_upstream_is_a_remote_and_a_branch() {
+        assert_eq!(upstream_problem("origin/main"), None);
+        assert_eq!(upstream_problem("upstream/feature/x"), None);
+        assert!(upstream_problem("main").is_some());
+        assert!(upstream_problem("origin/").is_some());
+        assert!(upstream_problem("").is_some());
+        assert!(upstream_problem("origin/a b").is_some());
+        assert!(upstream_problem("heads/main").is_some());
+    }
+
+    #[test]
+    fn a_full_ref_becomes_the_thing_to_switch_to() {
+        assert_eq!(
+            switch_target("refs/heads/feature/x"),
+            Some(SwitchTarget::Branch("feature/x".to_string()))
+        );
+        assert_eq!(
+            switch_target("refs/remotes/origin/main"),
+            Some(SwitchTarget::RemoteBranch {
+                remote: "origin".to_string(),
+                name: "main".to_string()
+            })
+        );
+        assert_eq!(
+            switch_target("refs/tags/v1"),
+            Some(SwitchTarget::Tag("v1".to_string()))
+        );
+        assert_eq!(switch_target("refs/stash"), None);
+        assert_eq!(switch_target("refs/remotes/origin"), None);
+    }
+
+    #[test]
+    fn the_toolbar_never_reads_an_unknown_state_as_zero() {
+        assert_eq!(track_text(Track::None), "no upstream");
+        assert_eq!(track_text(Track::UpToDate), "up to date");
+        assert_eq!(track_text(Track::Gone), "upstream gone");
+        assert_eq!(track_text(Track::Ahead(2)), "ahead");
+        assert_eq!(track_text(Track::Behind(3)), "behind");
+        assert_eq!(
+            track_text(Track::Diverged {
+                ahead: 1,
+                behind: 2
+            }),
+            "diverged"
+        );
+    }
+
+    #[test]
+    fn counts_read_as_arrows_and_nothing_when_there_is_nothing_to_move() {
+        assert_eq!(count_text(Track::None), None);
+        assert_eq!(count_text(Track::UpToDate), None);
+        assert_eq!(count_text(Track::Gone), None);
+        assert_eq!(count_text(Track::Ahead(2)).as_deref(), Some("\u{2191}2"));
+        assert_eq!(count_text(Track::Behind(1)).as_deref(), Some("\u{2193}1"));
+        assert_eq!(
+            count_text(Track::Diverged {
+                ahead: 3,
+                behind: 4
+            })
+            .as_deref(),
+            Some("\u{2191}3 \u{2193}4")
+        );
+    }
+
+    #[test]
+    fn a_deletion_report_names_what_went_and_what_stayed() {
+        let deleted = [
+            deletion("merged", Ok(())),
+            deletion(
+                "wip",
+                Err("error: The branch 'wip' is not fully merged.\n".to_string()),
+            ),
+        ];
+        let (notice, failure) = deletion_report(&deleted, "branch");
+        assert_eq!(notice.as_deref(), Some("Deleted merged branch."));
+        assert_eq!(
+            failure.as_deref(),
+            Some("Not deleted \u{2014} wip: The branch 'wip' is not fully merged.")
+        );
+        let all = [deletion("a", Ok(())), deletion("b", Ok(()))];
+        let (notice, failure) = deletion_report(&all, "tag");
+        assert_eq!(notice.as_deref(), Some("Deleted 2 tags."));
+        assert_eq!(failure, None);
+        let none = [deletion("a", Err("nope".to_string()))];
+        let (notice, failure) = deletion_report(&none, "tag");
+        assert_eq!(notice, None);
+        assert_eq!(failure.as_deref(), Some("Not deleted \u{2014} a: nope."));
+        assert_eq!(deletion_report(&[], "tag"), (None, None));
+    }
+
+    #[test]
+    fn a_new_branch_dialog_becomes_a_job_once_its_name_is_one() {
+        let dialog = new_branch("feature/x");
+        assert_eq!(
+            dialog.job(),
+            Some(Ok(RefJob::CreateBranch {
+                name: "feature/x".to_string(),
+                start: Start::Head,
+                track: false
+            }))
+        );
+        let dialog = new_branch("feature/");
+        assert_eq!(
+            dialog.job(),
+            Some(Err("A name cannot end with a slash or a dot.".to_string()))
+        );
+        let mut dialog = new_branch("");
+        assert_eq!(dialog.job(), Some(Err("Enter a name.".to_string())));
+        let RefDialog::NewBranch { name, .. } = &mut dialog else {
+            unreachable!()
+        };
+        name.key(Key::Char('x'));
+        assert_eq!(
+            dialog.job(),
+            Some(Ok(RefJob::CreateBranch {
+                name: "x".to_string(),
+                start: Start::Head,
+                track: false
+            }))
+        );
+    }
+
+    #[test]
+    fn a_rename_needs_another_name() {
+        let dialog = RefDialog::RenameBranch {
+            old: "main".to_string(),
+            name: typed("main"),
+            error: None,
+        };
+        assert_eq!(
+            dialog.job(),
+            Some(Err("That is its name already.".to_string()))
+        );
+        let dialog = RefDialog::RenameBranch {
+            old: "main".to_string(),
+            name: typed("master"),
+            error: None,
+        };
+        assert_eq!(
+            dialog.job(),
+            Some(Ok(RefJob::RenameBranch {
+                old: "main".to_string(),
+                new: "master".to_string()
+            }))
+        );
+    }
+
+    #[test]
+    fn a_tag_is_annotated_only_with_a_message() {
+        let dialog = RefDialog::NewTag {
+            target: oid(),
+            target_label: "ab12cd".to_string(),
+            name: typed("v1"),
+            message: typed("  "),
+            error: None,
+        };
+        assert_eq!(
+            dialog.job(),
+            Some(Ok(RefJob::CreateTag {
+                name: "v1".to_string(),
+                target: oid(),
+                message: None
+            }))
+        );
+        let dialog = RefDialog::NewTag {
+            target: oid(),
+            target_label: "ab12cd".to_string(),
+            name: typed("v1"),
+            message: typed("Release 1"),
+            error: None,
+        };
+        assert_eq!(
+            dialog.job(),
+            Some(Ok(RefJob::CreateTag {
+                name: "v1".to_string(),
+                target: oid(),
+                message: Some("Release 1".to_string())
+            }))
+        );
+    }
+
+    #[test]
+    fn tag_details_ask_for_nothing_until_git_has_answered() {
+        let mut dialog = RefDialog::TagDetails {
+            name: "v1".to_string(),
+            details: None,
+        };
+        assert_eq!(dialog.job(), None);
+        assert_eq!(dialog.error(), None);
+        dialog.set_error(Some("No such tag.".to_string()));
+        assert_eq!(dialog.error(), Some("No such tag."));
+        let dialog = RefDialog::TagDetails {
+            name: "v1".to_string(),
+            details: Some(Ok(TagDetails {
+                name: "v1".to_string(),
+                full_ref: "refs/tags/v1".to_string(),
+                target: oid(),
+                annotated: false,
+                tagger: None,
+                date: None,
+                message: String::new(),
+            })),
+        };
+        assert_eq!(dialog.error(), None);
+    }
+
+    #[test]
+    fn an_upstream_dialog_checks_the_remote_branch_before_git_sees_it() {
+        let dialog = RefDialog::SetUpstream {
+            branch: "x".to_string(),
+            name: typed("main"),
+            error: None,
+        };
+        assert!(matches!(dialog.job(), Some(Err(_))));
+        let dialog = RefDialog::SetUpstream {
+            branch: "x".to_string(),
+            name: typed("origin/main"),
+            error: None,
+        };
+        assert_eq!(
+            dialog.job(),
+            Some(Ok(RefJob::SetUpstream {
+                branch: "x".to_string(),
+                upstream: "origin/main".to_string()
+            }))
+        );
+    }
+
+    #[test]
+    fn a_switch_dialog_becomes_the_job_with_the_chosen_changes() {
+        let dialog = RefDialog::Switch {
+            target: SwitchTarget::Branch("x".to_string()),
+            label: "x".to_string(),
+            changes: 3,
+            choice: Changes::Stash,
+            error: None,
+        };
+        assert_eq!(
+            dialog.job(),
+            Some(Ok(RefJob::Switch {
+                target: SwitchTarget::Branch("x".to_string()),
+                changes: Changes::Stash
+            }))
+        );
+    }
+
+    #[test]
+    fn an_error_set_on_a_dialog_is_read_back_and_cleared() {
+        let mut dialog = new_branch("x");
+        assert_eq!(dialog.error(), None);
+        dialog.set_error(Some("Taken.".to_string()));
+        assert_eq!(dialog.error(), Some("Taken."));
+        dialog.set_error(None);
+        assert_eq!(dialog.error(), None);
+    }
+}

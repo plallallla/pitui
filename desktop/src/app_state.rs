@@ -19,24 +19,28 @@ use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
 use pitui_git::desktop::patch_io::{Exported, ImportMode, PatchError};
 use pitui_git::desktop::{
-    CommitContext, CommitError, CommitReport, DiffEnd, HistoryPage, discard::RestoreTarget,
-    discovery::Repository, select::SelectionSide,
+    CommitContext, CommitError, CommitReport, DiffEnd, HistoryPage,
+    discard::RestoreTarget,
+    discovery::Repository,
+    ref_ops::{Changes, Start, SwitchTarget, Which},
+    select::SelectionSide,
 };
 
 use crate::diff_state::{DiffOptions, DiffTarget, PatchRequest};
 use crate::diff_view::DiffScrolls;
 use crate::drafts::{self, Drafts};
 use crate::file_tree::{FileSort, FileView};
-use crate::git_io;
+use crate::git_io::{self, RefFailure};
 use crate::image_io;
 use crate::image_state::{CompositeParts, ImageMode, ImageRequest};
 use crate::manager::Manager;
 use crate::manager_window::ManagerWindow;
 use crate::patches::{self, Destination, ExportRequest};
+use crate::ref_actions::{RefField, RefJob, RefOutcome};
 use crate::search_state::{SEARCH_LIMIT, SearchEdit, SearchField, SearchRequest};
 use crate::state::{
     self, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome,
-    PageRequest, Pane, Session, display_path,
+    PageRequest, Pane, RefEdit, RefRequest, RefSubmit, Session, display_path,
 };
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
 use crate::text_input::{Key, Outcome as EditOutcome};
@@ -1725,7 +1729,8 @@ impl AppState {
             return;
         };
         let mut moved = false;
-        if session.cancel_confirm()
+        if session.cancel_ref_dialog()
+            || session.cancel_confirm()
             || session.close_patch_import()
             || session.set_patch_menu_open(false)
             || session.set_ignore_open(false)
@@ -2725,6 +2730,8 @@ impl AppState {
                     {
                         session.set_notice(Some(notice));
                     }
+                    // A ref job that waited for these runs now.
+                    app.run_ref_job_in(tab, cx);
                 } else {
                     app.pump_writes(tab, cx);
                 }
@@ -2802,6 +2809,418 @@ impl AppState {
         }
     }
 
+    // Refs --------------------------------------------------------------------
+
+    /// What a double click on the ref `full_ref` asks for: the switch, the
+    /// question about the local changes, or the worktree that has the branch.
+    pub(crate) fn activate_ref(
+        &mut self,
+        window: WindowId,
+        full_ref: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let request = session.activate_ref(full_ref);
+        self.after_ref_request(window, tab, request, cx);
+    }
+
+    /// Asks to check out `target`; see [`Session::request_switch`].
+    pub(crate) fn request_switch(
+        &mut self,
+        window: WindowId,
+        target: SwitchTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let request = session.request_switch(target);
+        self.after_ref_request(window, tab, request, cx);
+    }
+
+    /// Does what the request asks: a worktree opens in a new tab of the
+    /// window, a switch runs at once, and Git still busy with another ref
+    /// change says so.
+    fn after_ref_request(
+        &mut self,
+        window: WindowId,
+        tab: TabId,
+        request: RefRequest,
+        cx: &mut Context<Self>,
+    ) {
+        match request {
+            RefRequest::None | RefRequest::AskChanges => cx.notify(),
+            RefRequest::Busy => self.notify(
+                window,
+                "Git is still busy with the last branch or tag change.",
+                cx,
+            ),
+            RefRequest::Worktree(path) => self.open_path(window, path, true, cx),
+            RefRequest::Queued => self.run_ref_job_in(tab, cx),
+        }
+    }
+
+    /// Runs the ref job the session queued, alone: never beside a write or a
+    /// commit, which [`Session::begin_ref`] decides.
+    fn run_ref_job_in(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        let Some(job) = session.begin_ref() else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::run_ref(root, job.clone()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| app.finish_ref(tab, job, outcome, cx));
+        })
+        .detach();
+    }
+
+    /// Applies Git's answer to the ref job of `tab`. A job that landed closes
+    /// its dialog and loads the working tree again, so the branch badge, the
+    /// sidebar counts and the history follow, with the notice kept over the
+    /// load; a dialog whose answer Git refused stays with its fields and the
+    /// sentence, and nothing is loaded. The write queue goes on either way; a
+    /// commit queued meanwhile waits for the load, as it does behind writes.
+    fn finish_ref(
+        &mut self,
+        tab: TabId,
+        job: RefJob,
+        outcome: Result<RefOutcome, RefFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .session_mut(tab)
+            .is_some_and(|session| session.finish_ref(&job, outcome))
+        {
+            return;
+        }
+        let landed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.ref_dialog().is_none());
+        if landed {
+            self.load(tab, cx);
+            let notice = self
+                .session_mut(tab)
+                .and_then(|session| session.take_write_notice());
+            if let Some(session) = self.session_mut(tab)
+                && let Some(notice) = notice
+            {
+                session.set_notice(Some(notice));
+            }
+        }
+        self.pump_writes(tab, cx);
+        cx.notify();
+    }
+
+    /// Opens the question `open` describes in the window's active tab; `false`
+    /// when another question waits, Git runs a ref job, or there is no tab.
+    fn open_ref_dialog(
+        &mut self,
+        window: WindowId,
+        open: impl FnOnce(&mut Session) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.active_tab(window) else {
+            return false;
+        };
+        let opened = self.session_mut(tab).is_some_and(open);
+        if opened {
+            cx.notify();
+        }
+        opened
+    }
+
+    /// Asks the name of a new branch at `start`, which the window names as
+    /// the selected commit or `HEAD`.
+    pub(crate) fn open_new_branch_at(
+        &mut self,
+        window: WindowId,
+        start: Start,
+        start_label: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ref_dialog(
+            window,
+            |session| session.open_new_branch(start, start_label),
+            cx,
+        )
+    }
+
+    /// Asks the name of a new tag at `target`, which the window names as the
+    /// selected commit or `HEAD`.
+    pub(crate) fn open_new_tag_at(
+        &mut self,
+        window: WindowId,
+        target: CommitHash,
+        target_label: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ref_dialog(
+            window,
+            |session| session.open_new_tag(target, target_label),
+            cx,
+        )
+    }
+
+    /// Queues a ref job that needs no answer, such as unsetting an upstream,
+    /// and runs it; `false` while a question waits or Git runs a ref job.
+    pub(crate) fn run_ref_job(
+        &mut self,
+        window: WindowId,
+        job: RefJob,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.active_tab(window) else {
+            return false;
+        };
+        if !self
+            .session_mut(tab)
+            .is_some_and(|session| session.queue_ref_job(job))
+        {
+            return false;
+        }
+        self.run_ref_job_in(tab, cx);
+        true
+    }
+
+    /// Asks the new name of the local branch `old`.
+    pub(crate) fn open_rename_branch(
+        &mut self,
+        window: WindowId,
+        old: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let old = old.to_string();
+        self.open_ref_dialog(window, |session| session.open_rename_branch(&old), cx)
+    }
+
+    /// Asks whether to delete the branches `names`.
+    pub(crate) fn open_delete_branches(
+        &mut self,
+        window: WindowId,
+        names: Vec<String>,
+        which: Which,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ref_dialog(
+            window,
+            |session| session.open_delete_branches(names, which),
+            cx,
+        )
+    }
+
+    /// Asks whether to delete the tags `names`.
+    pub(crate) fn open_delete_tags(
+        &mut self,
+        window: WindowId,
+        names: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ref_dialog(window, |session| session.open_delete_tags(names), cx)
+    }
+
+    /// Asks which remote branch the local branch `branch` is to track.
+    pub(crate) fn open_set_upstream(
+        &mut self,
+        window: WindowId,
+        branch: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let branch = branch.to_string();
+        self.open_ref_dialog(window, |session| session.open_set_upstream(&branch), cx)
+    }
+
+    /// Shows what the tag `name` says about itself, and asks Git for it.
+    pub(crate) fn open_tag_details(
+        &mut self,
+        window: WindowId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = name.to_string();
+        if !self.open_ref_dialog(window, |session| session.open_tag_details(&name), cx) {
+            return false;
+        }
+        let Some(tab) = self.active_tab(window) else {
+            return false;
+        };
+        let Some(root) = self
+            .windows
+            .tab(tab)
+            .and_then(|tab| tab.session.root().map(|root| root.to_path_buf()))
+        else {
+            return false;
+        };
+        let task = cx.background_spawn(git_io::tag_details(root, name.clone()));
+        cx.spawn(async move |this, cx| {
+            let details = task
+                .await
+                .map_err(|error| crate::state::sanitize_failure(&RefFailure::Ref(error).message()));
+            _ = this.update(cx, |app, cx| {
+                if app
+                    .session_mut(tab)
+                    .is_some_and(|session| session.set_tag_details(&name, details))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// The answer of the open dialog as a job, run at once or refused with a
+    /// sentence under the fields.
+    pub(crate) fn submit_ref_dialog(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        match self.session_mut(tab).map(Session::submit_ref_dialog) {
+            Some(RefSubmit::Queued) => self.run_ref_job_in(tab, cx),
+            Some(_) => cx.notify(),
+            None => {}
+        }
+    }
+
+    /// Closes the open dialog; a job in flight still lands.
+    pub(crate) fn cancel_ref_dialog(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.cancel_ref_dialog())
+        {
+            cx.notify();
+        }
+    }
+
+    /// Whether the changes travel with the switch or are stashed first.
+    pub(crate) fn choose_switch_changes(
+        &mut self,
+        window: WindowId,
+        changes: Changes,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.choose_switch_changes(changes))
+        {
+            cx.notify();
+        }
+    }
+
+    /// Flips whether the new branch tracks the remote branch it starts from.
+    pub(crate) fn toggle_ref_branch_track(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.toggle_ref_branch_track())
+        {
+            cx.notify();
+        }
+    }
+
+    /// Completes the name field to the folder `folder`.
+    pub(crate) fn complete_ref_folder(
+        &mut self,
+        window: WindowId,
+        folder: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.complete_ref_folder(folder))
+        {
+            cx.notify();
+        }
+    }
+
+    /// A key in the field `which` of the open dialog; a submitted answer runs.
+    pub(crate) fn ref_field_key(
+        &mut self,
+        window: WindowId,
+        which: RefField,
+        key: Key,
+        cx: &mut Context<Self>,
+    ) -> RefEdit {
+        let Some(tab) = self.active_tab(window) else {
+            return RefEdit::Ignored;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return RefEdit::Ignored;
+        };
+        let edit = session.ref_field_key(which, key);
+        if edit != RefEdit::Ignored {
+            if edit == RefEdit::Submitted {
+                self.run_ref_job_in(tab, cx);
+            }
+            cx.notify();
+        }
+        edit
+    }
+
+    /// From the tag details: the question about deleting the tag.
+    pub(crate) fn delete_tag_from_details(
+        &mut self,
+        window: WindowId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let names = vec![name.to_string()];
+        let opened = self.session_mut(tab).is_some_and(|session| {
+            session.cancel_ref_dialog();
+            session.open_delete_tags(names)
+        });
+        if opened {
+            cx.notify();
+        }
+    }
+
+    /// From the tag details: a detached checkout of the tag, with the question
+    /// about local changes when there are any.
+    pub(crate) fn checkout_tag_from_details(
+        &mut self,
+        window: WindowId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        session.cancel_ref_dialog();
+        let request = session.request_switch(SwitchTarget::Tag(name.to_string()));
+        self.after_ref_request(window, tab, request, cx);
+    }
+
     // Commit ------------------------------------------------------------------
 
     /// Commits the index of the window's active tab with the message the user
@@ -2833,7 +3252,7 @@ impl AppState {
         let Some(session) = self.session_mut(tab) else {
             return;
         };
-        if session.write_in_flight() || session.writes_pending() > 0 {
+        if session.write_in_flight() || session.writes_pending() > 0 || session.ref_in_flight() {
             if session.queue_commit() {
                 cx.notify();
             }
@@ -2885,6 +3304,8 @@ impl AppState {
             }
         }
         self.pump_writes(tab, cx);
+        // A ref job that waited for the commit runs now.
+        self.run_ref_job_in(tab, cx);
         cx.notify();
     }
 

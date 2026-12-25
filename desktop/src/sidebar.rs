@@ -3,15 +3,21 @@
 //!
 //! [`crate::ref_tree::RefTree`] decides which rows exist and in what order;
 //! this module only draws them. Clicking a ref locates its tip in the history,
-//! the funnel limits the history to that ref and the star only pins it —
-//! nothing here ever checks out a branch.
+//! the funnel limits the history to that ref and the star only pins it. A
+//! double click asks to check the ref out, and a right click (Control-click
+//! on macOS) opens the menu of what can be done with it; the workspace and
+//! the app decide what happens next.
+
+use std::path::Path;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, Pixels, Stateful, Window, div,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    Pixels, Stateful, Window, div, prelude::*, px,
 };
-use pitui_core::{Branch, CommitHash, Tag};
+use pitui_core::{Branch, BranchKind, CommitHash, Tag};
+use pitui_git::desktop::ref_ops::Track;
 
+use crate::ref_actions::count_text;
 use crate::ref_tree::{RefRow, Section, Sort};
 use crate::state::{Pane, Session};
 use crate::text_input;
@@ -332,7 +338,7 @@ fn collect_rows(session: &Session, items: &mut Vec<AnyElement>, cx: &Context<Wor
             RefRow::Branch { index, depth } => {
                 if let Some(branch) = branches.get(*index) {
                     items.push(
-                        leaf_row(session, Leaf::branch(branch, &groups), *depth, cx)
+                        leaf_row(session, Leaf::branch(branch, &groups, session), *depth, cx)
                             .into_any_element(),
                     );
                 }
@@ -439,10 +445,18 @@ struct Leaf<'a> {
     short_tip: &'a str,
     is_current: bool,
     is_tag: bool,
+    /// How the branch stands against its upstream; nothing to show when there
+    /// is none or nothing to move.
+    track: Option<Track>,
+    /// Where another worktree has this branch checked out.
+    worktree: Option<&'a Path>,
 }
 
 impl<'a> Leaf<'a> {
-    fn branch(branch: &'a Branch, groups: &[&'a str]) -> Self {
+    fn branch(branch: &'a Branch, groups: &[&'a str], session: &'a Session) -> Self {
+        let state = (branch.kind == BranchKind::Local)
+            .then(|| session.branch_state(&branch.name.0))
+            .flatten();
         Self {
             full_ref: &branch.full_ref,
             label: leaf_label(&branch.name.0, groups),
@@ -451,6 +465,10 @@ impl<'a> Leaf<'a> {
             short_tip: &branch.short_head,
             is_current: branch.is_current,
             is_tag: false,
+            track: state
+                .map(|state| state.track)
+                .filter(|track| !matches!(track, Track::None | Track::UpToDate)),
+            worktree: state.and_then(|state| state.worktree.as_deref()),
         }
     }
 
@@ -463,6 +481,8 @@ impl<'a> Leaf<'a> {
             short_tip: &tag.short_target,
             is_current: false,
             is_tag: true,
+            track: None,
+            worktree: None,
         }
     }
 }
@@ -481,6 +501,10 @@ fn leaf_label<'a>(name: &'a str, groups: &[&'a str]) -> &'a str {
 /// A branch or tag. The name is one click target and the star and funnel are
 /// its siblings rather than its children, so a click on either never also
 /// locates the ref: GPUI fires the click listeners of every hovered element.
+/// A single click on the name locates the tip, a double click asks to check
+/// the ref out, and a right click (Control-click on macOS, which the platform
+/// reports as a left button with the control key) locates the tip and opens
+/// the menu for the ref under the pointer.
 fn leaf_row(session: &Session, leaf: Leaf<'_>, depth: usize, cx: &Context<Workspace>) -> Div {
     let tree = session.ref_tree();
     let pinned = tree.is_pinned(leaf.full_ref);
@@ -491,8 +515,16 @@ fn leaf_row(session: &Session, leaf: Leaf<'_>, depth: usize, cx: &Context<Worksp
     let full_ref = leaf.full_ref.to_string();
     let name = leaf.name.to_string();
     let tip = leaf.tip.clone();
+    let click_ref = full_ref.clone();
     let pin_target = full_ref.clone();
     let scope_target = full_ref.clone();
+    let menu_ref = full_ref.clone();
+    let menu_name = name.clone();
+    let menu_tip = tip.clone();
+    let control_ref = full_ref.clone();
+    let control_name = name.clone();
+    let control_tip = tip.clone();
+    let elsewhere = !current && leaf.worktree.is_some();
     div()
         .h(px(22.0))
         .w_full()
@@ -520,8 +552,32 @@ fn leaf_row(session: &Session, leaf: Leaf<'_>, depth: usize, cx: &Context<Worksp
                 .pl(leaf_indent(depth))
                 .pr_1()
                 .cursor_pointer()
-                .on_click(cx.listener(move |view, _, _, cx| view.locate_commit(&tip, &name, cx)))
-                .child(marker(leaf.is_tag, current))
+                .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        view.activate_ref(&click_ref, cx);
+                    } else {
+                        view.locate_commit(&tip, &name, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view: &mut Workspace, event: &MouseDownEvent, _, cx| {
+                        view.locate_commit(&menu_tip, &menu_name, cx);
+                        view.open_ref_menu(&menu_ref, event.position, cx);
+                    }),
+                )
+                .when(cfg!(target_os = "macos"), |this| {
+                    this.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view: &mut Workspace, event: &MouseDownEvent, _, cx| {
+                            if event.modifiers.control {
+                                view.locate_commit(&control_tip, &control_name, cx);
+                                view.open_ref_menu(&control_ref, event.position, cx);
+                            }
+                        }),
+                    )
+                })
+                .child(marker(leaf.is_tag, current, elsewhere))
                 .child(
                     div()
                         .flex_1()
@@ -535,6 +591,7 @@ fn leaf_row(session: &Session, leaf: Leaf<'_>, depth: usize, cx: &Context<Worksp
                         .when(!current, |this| this.text_color(theme::text_muted()))
                         .child(leaf.label.to_string()),
                 )
+                .children(leaf.track.map(upstream_glyph))
                 .child(
                     div()
                         .flex_none()
@@ -572,9 +629,10 @@ fn leaf_row(session: &Session, leaf: Leaf<'_>, depth: usize, cx: &Context<Worksp
 }
 
 /// The bullet before a leaf: a dot for a branch (accent while it is checked
-/// out) and a small outlined square for a tag. The tag mark is drawn instead of
-/// a `⬦` glyph, which the system font may not carry.
-fn marker(is_tag: bool, is_current: bool) -> Div {
+/// out here, outlined while another worktree has it) and a small outlined
+/// square for a tag. The tag mark is drawn instead of a `⬦` glyph, which the
+/// system font may not carry.
+fn marker(is_tag: bool, is_current: bool, elsewhere: bool) -> Div {
     if is_tag {
         div()
             .flex_none()
@@ -582,17 +640,41 @@ fn marker(is_tag: bool, is_current: bool) -> Div {
             .rounded(px(1.0))
             .border_1()
             .border_color(theme::text_faint())
+    } else if is_current {
+        div()
+            .flex_none()
+            .size(px(5.0))
+            .rounded(px(2.5))
+            .bg(theme::accent())
+    } else if elsewhere {
+        div()
+            .flex_none()
+            .size(px(5.0))
+            .rounded(px(2.5))
+            .border_1()
+            .border_color(theme::accent())
     } else {
         div()
             .flex_none()
             .size(px(5.0))
             .rounded(px(2.5))
-            .bg(if is_current {
-                theme::accent()
-            } else {
-                theme::text_faint()
-            })
+            .bg(theme::text_faint())
     }
+}
+
+/// How the branch stands against its upstream, `↑2 ↓1` in the accent color,
+/// or `gone` in the warning color for an upstream that is no longer there.
+fn upstream_glyph(track: Track) -> Div {
+    let (text, color) = match track {
+        Track::Gone => ("gone".to_string(), theme::warning()),
+        Track::None | Track::UpToDate => return div(),
+        _ => (count_text(track).unwrap_or_default(), theme::accent()),
+    };
+    div()
+        .flex_none()
+        .text_size(px(10.0))
+        .text_color(color)
+        .child(text)
 }
 
 /// 16px glyph button at the right of a leaf: the pin star and the scope funnel.

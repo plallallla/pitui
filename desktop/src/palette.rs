@@ -80,11 +80,13 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
         "Copy or save a patch of what is on screen",
     ),
     ("ApplyPatch", "Apply Patch…", "Choose a patch file to apply"),
+    ("QuickBranch", "Checkout Branch…", "Switch to a branch"),
     (
-        "QuickBranch",
-        "Go to Branch…",
-        "Locate a branch in the history",
+        "NewBranch",
+        "New Branch…",
+        "From the selected commit or HEAD",
     ),
+    ("NewTag", "New Tag…", "At the selected commit or HEAD"),
     ("Quit", "Quit", "Close every window"),
 ];
 
@@ -171,7 +173,10 @@ pub(crate) fn branch_items(session: &Session) -> Vec<LaunchItem> {
             } else {
                 branch.subject.clone()
             },
-            category: "Branch",
+            category: match branch.kind {
+                BranchKind::Local => "Branch",
+                BranchKind::Remote => "Remote",
+            },
             shortcut: None,
         })
         .collect()

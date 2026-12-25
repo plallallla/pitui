@@ -447,15 +447,15 @@ fn a_file_whose_name_looks_like_something_else_is_read_on_every_end() {
     let repository = Repo::new();
     let files: [(&str, &[u8]); 3] = [
         ("-x.png", b"leading dash\n"),
-        ("a*b.png", b"star\n"),
+        ("a[b].png", b"star\n"),
         ("ab.png", b"no star\n"),
     ];
     for (name, contents) in files {
         repository.write(name, contents);
     }
     // `git add` is given each name behind a `--`, which is also how the module
-    // hands a path to Git: `a*b.png` as a pattern would have staged `ab.png`.
-    let head = repository.commit("odd names", &["-x.png", "a*b.png", "ab.png"]);
+    // hands a path to Git: `a[b].png` as a pattern would have staged `ab.png`.
+    let head = repository.commit("odd names", &["-x.png", "a[b].png", "ab.png"]);
 
     for (name, contents) in files {
         for end in [
@@ -473,10 +473,10 @@ fn a_file_whose_name_looks_like_something_else_is_read_on_every_end() {
 
     // A change staged under such a name reaches the right file and leaves the
     // one the pattern would have matched alone.
-    repository.write("a*b.png", b"star!\n");
-    repository.git(&["add", "--", ":(literal)a*b.png"]);
+    repository.write("a[b].png", b"star!\n");
+    repository.git(&["add", "--", ":(literal)a[b].png"]);
     assert_eq!(
-        blob(&repository.path, &DiffEnd::Index, "a*b.png"),
+        blob(&repository.path, &DiffEnd::Index, "a[b].png"),
         present(b"star!\n")
     );
     assert_eq!(
@@ -484,7 +484,7 @@ fn a_file_whose_name_looks_like_something_else_is_read_on_every_end() {
         present(b"no star\n")
     );
     assert_eq!(
-        blob(&repository.path, &DiffEnd::Commit(head), "a*b.png"),
+        blob(&repository.path, &DiffEnd::Commit(head), "a[b].png"),
         present(b"star\n")
     );
 }

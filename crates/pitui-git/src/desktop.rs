@@ -8,8 +8,9 @@
 //! caller chose the starting points of, and [`details`] lazily loads a single
 //! commit. All of them only ever run read-only Git plumbing. [`discovery`]
 //! resolves repository and worktree identity before anything is loaded, and the
-//! two modules that change anything are [`writes`], through [`writes::write`]
-//! alone, and [`commit`], which creates commits.
+//! modules that change anything are [`writes`], through [`writes::write`]
+//! alone, [`commit`], which creates commits, [`discard`], [`patch_io`] and
+//! [`ref_ops`], which move refs and the worktree.
 
 pub mod blob;
 pub mod commit;
@@ -18,6 +19,7 @@ pub mod discovery;
 pub mod init;
 pub mod patch;
 pub mod patch_io;
+pub mod ref_ops;
 pub mod scan;
 pub mod search;
 pub mod select;
@@ -32,6 +34,12 @@ pub use init::{InitError, InitOptions, InitReport, init};
 pub use patch::{
     MAX_PATCH_BYTES, PatchContext, PatchOptions, PatchText, file_sizes, patch, patch_with_limit,
     untracked, untracked_patch,
+};
+pub use ref_ops::{
+    BranchState, Changes, Deletion, RefError, Restore, Start, SwitchError, SwitchReport,
+    SwitchTarget, TagDetails, Track, Which, branch_exists, branch_states, check_name,
+    create_branch, create_tag, delete_branches, delete_tags, rename_branch, set_upstream, switch,
+    tag_details, tag_exists, unset_upstream,
 };
 pub use scan::{
     SKIPPED_DIRECTORY_NAMES, ScanError, ScanHit, ScanHitKind, ScanLimits, ScanOutcome, scan,
@@ -109,6 +117,8 @@ pub struct Snapshot {
     pub head: Option<CommitHash>,
     pub branches: Vec<Branch>,
     pub tags: Vec<Tag>,
+    /// Local branches with their upstream state, as the sidebar and toolbar show them.
+    pub upstreams: Vec<BranchState>,
     /// Newest first, at most `limit` rows.
     pub history: Vec<HistoryRow>,
     /// Object ids of the starting points [`history`] walked, as [`tips`] lists
@@ -133,6 +143,8 @@ pub struct Refs {
     pub head: Option<CommitHash>,
     pub branches: Vec<Branch>,
     pub tags: Vec<Tag>,
+    /// Local branches with their upstream state, as the sidebar and toolbar show them.
+    pub upstreams: Vec<BranchState>,
     /// The stash tip, when at least one entry exists.
     pub stash: Option<CommitHash>,
     /// `user.email` of the repository's configuration, when set.
@@ -335,6 +347,7 @@ fn assemble(
         head: refs.head,
         branches: refs.branches,
         tags: refs.tags,
+        upstreams: refs.upstreams,
         history: page.rows,
         tips: tips.to_vec(),
         changes,
@@ -365,6 +378,7 @@ pub fn refs(root: &Path) -> Result<Refs, GitFailure> {
         head,
         branches: parser::parse_branches(&branches.stdout),
         tags: parse_tags(&tags.stdout),
+        upstreams: ref_ops::branch_states(root)?,
         stash,
         user_email,
     })
