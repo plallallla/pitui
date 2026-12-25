@@ -11,21 +11,27 @@ use std::{
 };
 
 use pitui_core::{
-    Branch, CommitHash, Frontier, GitPath, GraphRow, Tag, WorkingTreeChange, visible_position,
-    visible_rows,
+    Branch, CommitHash, DiffLineKind, Frontier, GitPath, GraphRow, Tag, WorkingTreeChange,
+    visible_position, visible_rows,
 };
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
     ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead, CommitReport, CommitRequest,
     Comparison, Details, DiffEnd, HistoryPage, HistoryRow, IgnoreRule, PatchText, SigningConfig,
-    Snapshot, StatusOptions, UntrackedMode, WriteReport, WriteRequest, search::SearchOutcome,
+    Snapshot, StatusOptions, UntrackedMode, WriteRequest,
+    discard::{DiscardRequest, RestoreRequest, RestoreTarget},
+    search::SearchOutcome,
+    select::{HunkSelection, LineSelection, SelectionError, SelectionRequest, SelectionSide},
 };
 
 use crate::commit_editor::Editor;
+use crate::confirm::{ConfirmKind, Confirmation};
 use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
 use crate::file_tree::{FileEntry, FileGroup, FileTree};
+use crate::git_io::{WriteFailure, WriteOutcome};
 use crate::ref_tree::RefTree;
 use crate::search_state::{SearchEdit, SearchRequest, SearchState};
+use crate::selection::{self, Selection};
 use crate::text_input::TextInput;
 
 /// Rows fetched per history request.
@@ -93,6 +99,40 @@ pub struct CommitText {
 /// old path. A file staged and unstaged is listed under two sections, so the
 /// section is part of which entry is meant.
 pub type FileKey = (String, GitPath, Option<GitPath>);
+
+/// One change the session asked Git for: the jobs the queue holds and the one
+/// in flight. One job runs at a time, and the answer of a job nobody holds the
+/// twin of any more is dropped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WriteJob {
+    /// A whole-file request: stage, unstage, untrack, ignore.
+    File(WriteRequest),
+    /// The change lines chosen in the patch of one file, staged, unstaged or
+    /// discarded. A discard saves its patch into `backup` before anything is
+    /// applied, so the lines can be found again.
+    Lines {
+        request: SelectionRequest,
+        backup: Option<PathBuf>,
+    },
+    /// Tracked paths back to what the index holds, untracked ones out of the
+    /// working tree and into `backup`.
+    Discard {
+        request: DiscardRequest,
+        backup: Option<PathBuf>,
+    },
+    /// Paths take the content a commit holds; what the working tree held
+    /// before is copied into `backup`.
+    Restore {
+        request: RestoreRequest,
+        backup: Option<PathBuf>,
+    },
+}
+
+/// The sentence a stale selection leaves in the failure banner. The lines the
+/// user chose were numbered on a patch that is no longer the file's, so there
+/// is nothing to apply and nothing left to choose from.
+pub const STALE_SELECTION: &str =
+    "The file changed since these lines were selected. Select them again.";
 
 /// A rule the Ignore menu offers for the selected files.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -394,14 +434,29 @@ pub struct Session {
     /// The files marked for the next write action, by what the column lists
     /// them as.
     marks: HashSet<FileKey>,
-    /// Write requests waiting for their turn; Git runs one at a time.
-    writes: VecDeque<WriteRequest>,
-    /// The request Git is running, so only its own answer is applied.
-    write_in_flight: Option<WriteRequest>,
+    /// The changes waiting for their turn; Git runs one job at a time.
+    writes: VecDeque<WriteJob>,
+    /// The job Git is running, so only its own answer is applied.
+    write_in_flight: Option<WriteJob>,
     /// What Git said when the last write failed, for a banner.
     write_failure: Option<String>,
     /// What the last write did, shown as a notice once the reload landed.
     write_notice: Option<String>,
+    /// Where the copy of what the last write took away is, for that notice.
+    backup_notice: Option<PathBuf>,
+    /// The change lines chosen in the patch on screen.
+    selection: Selection,
+    /// The patch the selection was made on; a reload that shows another patch
+    /// takes the selection with it, as the lines are no longer the ones the
+    /// user saw.
+    selection_fingerprint: Option<u64>,
+    /// The row the next range grows from: the one last clicked. A row is where
+    /// the view put a line, so it is forgotten whenever the rows rebuild.
+    selection_row: Option<usize>,
+    /// The destructive operation waiting for the user's answer, and the job
+    /// that answer runs.
+    confirm: Option<Confirmation>,
+    pending: Option<WriteJob>,
     /// Whether the Ignore menu over the local changes column is open.
     ignore_open: bool,
     /// The Ignore menu's pattern field.
@@ -475,6 +530,12 @@ impl Session {
             write_in_flight: None,
             write_failure: None,
             write_notice: None,
+            backup_notice: None,
+            selection: Selection::default(),
+            selection_fingerprint: None,
+            selection_row: None,
+            confirm: None,
+            pending: None,
             ignore_open: false,
             ignore_draft: TextInput::default(),
             layout: Layout::Auto,
@@ -557,6 +618,14 @@ impl Session {
         self.write_in_flight = None;
         self.write_failure = None;
         self.write_notice = None;
+        self.backup_notice = None;
+        // A dialog asks about paths of the repository it opened in, and a
+        // selection names lines of a patch that is gone with it.
+        self.confirm = None;
+        self.pending = None;
+        self.selection = Selection::default();
+        self.selection_fingerprint = None;
+        self.selection_row = None;
         self.ignore_open = false;
         self.ignore_draft.clear();
         // The column's own filter survives `set_groups`, so the switch lifts
@@ -1688,14 +1757,17 @@ impl Session {
     /// Hands the patch to run for the selected entry to the caller. `None`
     /// while it is in flight or already on screen, and when nothing can be
     /// shown — a moved selection, a conflicted path — in which case the patch
-    /// of whatever was shown before is cleared.
+    /// of whatever was shown before is cleared, and with it the lines chosen
+    /// in it.
     pub fn begin_patch(&mut self) -> Option<PatchRequest> {
         let Some((base, target)) = self.diff_ends() else {
             self.diff.clear();
+            self.clear_selection();
             return None;
         };
         let Some((_, entry)) = self.selected_entry() else {
             self.diff.clear();
+            self.clear_selection();
             return None;
         };
         self.diff.show(base, target, entry.clone())
@@ -1708,23 +1780,44 @@ impl Session {
 
     /// Returns whether the response was applied; one to a superseded request
     /// is dropped.
+    ///
+    /// A patch that is not the one the selection was made on takes the
+    /// selection with it: another file, another context, or a file that changed
+    /// since — the lines on screen are no longer the lines the user chose, and
+    /// a job sent with the old fingerprint would be refused anyway. The same
+    /// patch again, as a refresh that changed nothing reads it, keeps it.
     pub fn apply_patch(
         &mut self,
         request: &PatchRequest,
         outcome: Result<PatchText, GitFailure>,
     ) -> bool {
-        self.diff.apply(request, outcome)
+        let applied = self.diff.apply(request, outcome);
+        if applied
+            && !self.selection.is_empty()
+            && self.selection_fingerprint != self.diff.fingerprint()
+        {
+            self.clear_selection();
+        }
+        applied
     }
 
     /// New options for the patch: `Some(request)` when Git must be asked again
     /// (context or whitespace changed), `None` when the rows rebuilt in place.
     pub fn set_diff_options(&mut self, options: DiffOptions) -> Option<PatchRequest> {
-        self.diff.set_options(options)
+        let request = self.diff.set_options(options);
+        if request.is_none() {
+            self.forget_selection_row();
+        }
+        request
     }
 
     /// Column budget for wrapping; the rows rebuild when it changes.
     pub fn set_diff_wrap_width(&mut self, columns: Option<usize>) -> bool {
-        self.diff.set_wrap_width(columns)
+        let rebuilt = self.diff.set_wrap_width(columns);
+        if rebuilt {
+            self.forget_selection_row();
+        }
+        rebuilt
     }
 
     /// Remembers where the patch of `target` was scrolled to, so coming back
@@ -2260,55 +2353,84 @@ impl Session {
         !self.write_paths(UNTRACK_GROUPS).is_empty()
     }
 
+    /// Whether [`Self::discard_files`] has a file to ask about, and may ask
+    /// now: not while Git writes or a question already waits.
+    pub fn can_discard_selected(&self) -> bool {
+        self.may_act_on_lines()
+            && (!self.write_paths(&[ChangeGroup::Unstaged]).is_empty()
+                || !self
+                    .write_paths(&[ChangeGroup::Untracked, ChangeGroup::Ignored])
+                    .is_empty())
+    }
+
     /// Whether the Ignore menu has a file to offer a rule for.
     pub fn can_ignore_selected(&self) -> bool {
         !self.ignorable_paths().is_empty()
     }
 
-    /// Queues `request` behind the ones waiting; a failure shown from the
-    /// previous run goes with it.
-    pub fn enqueue_write(&mut self, request: WriteRequest) {
-        self.writes.push_back(request);
+    /// Queues `job` behind the ones waiting; a failure shown from the previous
+    /// run goes with it.
+    pub fn enqueue_write(&mut self, job: WriteJob) {
+        self.writes.push_back(job);
         self.write_failure = None;
     }
 
-    /// Queues `request` unless it names nothing, which Git would refuse.
+    /// Queues a whole-file `request` unless it names nothing, which Git would
+    /// refuse.
     fn enqueue_unless_empty(&mut self, request: WriteRequest) -> bool {
         if request_count(&request) == 0 {
             return false;
         }
-        self.enqueue_write(request);
+        self.enqueue_write(WriteJob::File(request));
         true
     }
 
-    /// Hands the next request to the caller to run. Git runs one request at a
-    /// time, so `None` while one is in flight or nothing is waiting — and while
-    /// a commit is under way, which changes the index like a write does; the
-    /// host pumps the queue again once the commit settled.
-    pub fn begin_write(&mut self) -> Option<WriteRequest> {
+    /// Hands the next job to the caller to run. Git runs one job at a time, so
+    /// `None` while one is in flight or nothing is waiting — and while a commit
+    /// is under way, which changes the index like a write does; the host pumps
+    /// the queue again once the commit settled.
+    pub fn begin_write(&mut self) -> Option<WriteJob> {
         if self.write_in_flight.is_some() || self.commit.committing {
             return None;
         }
-        let request = self.writes.pop_front()?;
-        self.write_in_flight = Some(request.clone());
-        Some(request)
+        let job = self.writes.pop_front()?;
+        self.write_in_flight = Some(job.clone());
+        Some(job)
     }
 
-    /// Returns whether the answer was applied; one to a request that is not
-    /// the one in flight is dropped. A failure is shown and drops whatever was
-    /// queued behind it, so nothing runs after a failure.
+    /// Returns whether the answer was applied; one to a job that is not the one
+    /// in flight is dropped. A failure is shown and drops whatever was queued
+    /// behind it, so nothing runs after a failure.
+    ///
+    /// A selection that was refused because the file changed under it takes the
+    /// selection with it: the lines the user chose are no longer lines of the
+    /// patch on screen, and choosing again is the only way forward. Any other
+    /// refusal leaves the selection alone, as the lines are still what the user
+    /// saw and may be applied as a whole hunk instead.
     pub fn finish_write(
         &mut self,
-        request: &WriteRequest,
-        outcome: Result<WriteReport, GitFailure>,
+        job: &WriteJob,
+        outcome: Result<WriteOutcome, WriteFailure>,
     ) -> bool {
-        if self.write_in_flight.as_ref() != Some(request) {
+        if self.write_in_flight.as_ref() != Some(job) {
             return false;
         }
         self.write_in_flight = None;
         match outcome {
-            Ok(report) => self.write_notice = Some(report.message),
-            Err(failure) => {
+            Ok(outcome) => {
+                self.write_notice = Some(outcome.message);
+                self.backup_notice = outcome.backup;
+            }
+            Err(WriteFailure::Selection(SelectionError::Stale)) => {
+                self.write_failure = Some(STALE_SELECTION.to_string());
+                self.writes.clear();
+                self.clear_selection();
+            }
+            Err(WriteFailure::Selection(error)) => {
+                self.write_failure = Some(sanitize_failure(&error.to_string()));
+                self.writes.clear();
+            }
+            Err(WriteFailure::Git(failure)) => {
                 self.write_failure = Some(sanitize_failure(&failure.stderr));
                 self.writes.clear();
             }
@@ -2316,12 +2438,12 @@ impl Session {
         true
     }
 
-    /// Whether Git is running a write request.
+    /// Whether Git is running a write job.
     pub fn write_in_flight(&self) -> bool {
         self.write_in_flight.is_some()
     }
 
-    /// How many requests are waiting for their turn.
+    /// How many jobs are waiting for their turn.
     pub fn writes_pending(&self) -> usize {
         self.writes.len()
     }
@@ -2329,6 +2451,12 @@ impl Session {
     /// What Git said when the last write failed.
     pub fn write_failure(&self) -> Option<&str> {
         self.write_failure.as_deref()
+    }
+
+    /// Takes the place the content a write took away was copied into, for the
+    /// notice shown once the reload landed.
+    pub fn take_backup_notice(&mut self) -> Option<PathBuf> {
+        self.backup_notice.take()
     }
 
     /// Dismisses the failure banner; `false` when there was none.
@@ -2340,6 +2468,368 @@ impl Session {
     /// shown once the reload landed.
     pub fn take_write_notice(&mut self) -> Option<String> {
         self.write_notice.take()
+    }
+
+    /// The change lines chosen in the patch on screen.
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// How many lines are chosen in the patch on screen.
+    pub fn selection_count(&self) -> usize {
+        self.selection.len()
+    }
+
+    /// The hunk and line the cell of `side` at `row` shows, when it shows a
+    /// change line a selection may name.
+    fn line_at(&self, row: usize, side: usize) -> Option<(usize, usize)> {
+        let hunk = self.diff.rows().get(row).map(|row| row.hunk)?;
+        let line = self.diff.selectable(row).get(side).copied().flatten()?;
+        Some((hunk, line))
+    }
+
+    /// Chooses the line the cell of `side` (left `0`, right `1`) at `row`
+    /// shows: a click replaces the selection, a command-click toggles that
+    /// line, a shift-click makes every change line between the row last
+    /// clicked and this one the selection. Returns whether the selection
+    /// changed; `false` for a cell that shows no change line, while no patch
+    /// was read, and in a comparison nothing can be done with lines, such as
+    /// a commit's.
+    pub fn select_line(&mut self, row: usize, side: usize, extend: bool, toggle: bool) -> bool {
+        if self.diff.fingerprint().is_none() || self.line_ops().is_err() {
+            return false;
+        }
+        // A range grows from the row that was last clicked on its own; without
+        // one there is nothing to grow from, so this click starts over.
+        let range = extend
+            .then_some(self.selection_row)
+            .flatten()
+            .map(|anchor| selection::range_between(&self.diff, anchor, row));
+        let changed = match range {
+            Some(lines) => self.selection.extend_to(lines),
+            None => {
+                let Some((hunk, line)) = self.line_at(row, side) else {
+                    return false;
+                };
+                if toggle {
+                    self.selection.toggle(hunk, line)
+                } else {
+                    self.selection.set_only(hunk, line)
+                }
+            }
+        };
+        if !extend {
+            self.selection_row = Some(row);
+        }
+        self.sync_selection_fingerprint();
+        changed
+    }
+
+    /// Adds every change line of `hunk` to the selection, as the hunk's header
+    /// is clicked; `false` when there is no such hunk, no patch was read,
+    /// nothing can be done with lines of this comparison, or every line was
+    /// chosen already.
+    pub fn select_hunk(&mut self, hunk: usize) -> bool {
+        if self.diff.fingerprint().is_none() || self.line_ops().is_err() {
+            return false;
+        }
+        let Some(lines) = self.diff.hunks().get(hunk) else {
+            return false;
+        };
+        let lines: Vec<(usize, usize)> = lines
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                matches!(line.kind, DiffLineKind::Addition | DiffLineKind::Deletion)
+            })
+            .map(|(line, _)| (hunk, line))
+            .collect();
+        let changed = self.selection.select_hunk(lines);
+        self.sync_selection_fingerprint();
+        changed
+    }
+
+    /// Forgets every chosen line; `true` when something was selected.
+    pub fn clear_selection(&mut self) -> bool {
+        self.forget_selection_row();
+        self.selection_fingerprint = None;
+        self.selection.clear()
+    }
+
+    /// Forgets the row a range grows from, as a rebuild moved the lines to
+    /// other rows; the chosen lines themselves stay chosen, because they are
+    /// lines of the patch and not of the layout.
+    fn forget_selection_row(&mut self) {
+        self.selection_row = None;
+    }
+
+    /// Makes the fingerprint the selection travels with the one of the patch
+    /// it was made on, and drops it when nothing is selected.
+    fn sync_selection_fingerprint(&mut self) {
+        if self.selection.is_empty() {
+            self.selection_fingerprint = None;
+        } else if self.selection_fingerprint.is_none() {
+            self.selection_fingerprint = self.diff.fingerprint();
+        }
+    }
+
+    /// What the chosen lines may do, with the sentence to show when it is
+    /// nothing; see [`selection::ops`].
+    pub fn line_ops(&self) -> Result<selection::Ops, String> {
+        selection::ops(&self.diff, self.diff_ends())
+    }
+
+    /// Whether a line-level action may start: not while a destructive
+    /// operation waits for its answer, nor while Git runs a write.
+    fn may_act_on_lines(&self) -> bool {
+        self.confirm.is_none() && self.write_in_flight.is_none()
+    }
+
+    /// Stages the chosen lines of the patch on screen; `false` when the
+    /// comparison does not allow it, the patch is not one lines can be chosen
+    /// in, or nothing is chosen.
+    pub fn stage_lines(&mut self) -> bool {
+        self.queue_lines(SelectionSide::Stage)
+    }
+
+    /// Unstages the chosen lines of the patch on screen; see
+    /// [`Self::stage_lines`].
+    pub fn unstage_lines(&mut self) -> bool {
+        self.queue_lines(SelectionSide::Unstage)
+    }
+
+    /// Queues the chosen lines for `side`, with the context and the fingerprint
+    /// of the patch they were chosen on.
+    fn queue_lines(&mut self, side: SelectionSide) -> bool {
+        if !self.may_act_on_lines() || !self.allows_side(side) || self.selection.is_empty() {
+            return false;
+        }
+        let Some(request) = self.request_for(side, self.selection.to_line_selection()) else {
+            return false;
+        };
+        self.enqueue_write(WriteJob::Lines {
+            request,
+            backup: None,
+        });
+        true
+    }
+
+    /// Stages, unstages or discards every change line of `hunk` on its own, as
+    /// the button of its header is clicked; the chosen lines stay what they
+    /// were. A discard asks first, as [`Self::discard_lines`] does.
+    pub fn act_on_hunk(
+        &mut self,
+        hunk: usize,
+        side: SelectionSide,
+        backup: Option<PathBuf>,
+    ) -> bool {
+        if !self.may_act_on_lines() || !self.allows_side(side) {
+            return false;
+        }
+        let Some(lines) = self.diff.hunks().get(hunk) else {
+            return false;
+        };
+        let lines: Vec<usize> = lines
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                matches!(line.kind, DiffLineKind::Addition | DiffLineKind::Deletion)
+            })
+            .map(|(line, _)| line)
+            .collect();
+        if lines.is_empty() {
+            return false;
+        }
+        let Some(request) = self.request_for(
+            side,
+            LineSelection {
+                hunks: vec![HunkSelection { hunk, lines }],
+            },
+        ) else {
+            return false;
+        };
+        if side == SelectionSide::Discard {
+            let count = request.selection.hunks[0].lines.len();
+            let kind = ConfirmKind::DiscardLines {
+                path: request.path.clone(),
+                lines: count,
+                hunks: 1,
+            };
+            self.open_confirm(kind, Some(WriteJob::Lines { request, backup }));
+        } else {
+            self.enqueue_write(WriteJob::Lines {
+                request,
+                backup: None,
+            });
+        }
+        true
+    }
+
+    /// Whether the patch on screen lets lines do what `side` does.
+    fn allows_side(&self, side: SelectionSide) -> bool {
+        let Ok(ops) = self.line_ops() else {
+            return false;
+        };
+        match side {
+            SelectionSide::Stage => ops.stage,
+            SelectionSide::Unstage => ops.unstage,
+            SelectionSide::Discard => ops.discard,
+        }
+    }
+
+    /// What applies `selection`: the path of the entry on screen, the lines as
+    /// the patch numbers them, the context Git was asked with and the
+    /// fingerprint of the patch they were chosen on, so an apply that finds
+    /// another file refuses them. `None` when no patch was read.
+    fn request_for(
+        &self,
+        side: SelectionSide,
+        selection: LineSelection,
+    ) -> Option<SelectionRequest> {
+        let path = self.selected_entry().map(|(_, entry)| entry.path.clone())?;
+        let fingerprint = self
+            .selection_fingerprint
+            .or_else(|| self.diff.fingerprint())?;
+        Some(SelectionRequest {
+            side,
+            path,
+            selection,
+            context: self.diff.context(),
+            fingerprint,
+        })
+    }
+
+    /// Asks before the chosen lines go back to what the index holds, as a
+    /// discard is the one operation nothing can be undone from. The dialog
+    /// waits for [`Self::confirm_pending`] or [`Self::cancel_confirm`].
+    pub fn discard_lines(&mut self, backup: Option<PathBuf>) -> bool {
+        if !self.may_act_on_lines()
+            || !self.allows_side(SelectionSide::Discard)
+            || self.selection.is_empty()
+        {
+            return false;
+        }
+        let Some(request) =
+            self.request_for(SelectionSide::Discard, self.selection.to_line_selection())
+        else {
+            return false;
+        };
+        let kind = ConfirmKind::DiscardLines {
+            path: request.path.clone(),
+            lines: self.selection_count(),
+            hunks: self.selection.hunks(),
+        };
+        self.open_confirm(kind, Some(WriteJob::Lines { request, backup }));
+        true
+    }
+
+    /// Asks before the marked files — or the selected one — lose what the
+    /// working tree holds: the unstaged ones go back to the index and the
+    /// untracked and ignored ones leave the tree. A staged entry is left out, as
+    /// the index is what it describes; a conflicted one, as there is no single
+    /// version to go back to.
+    pub fn discard_files(&mut self, backup: Option<PathBuf>) -> bool {
+        if !self.may_act_on_lines() {
+            return false;
+        }
+        let tracked = self.write_paths(&[ChangeGroup::Unstaged]);
+        let untracked = self.write_paths(&[ChangeGroup::Untracked, ChangeGroup::Ignored]);
+        if tracked.is_empty() && untracked.is_empty() {
+            return false;
+        }
+        let request = DiscardRequest {
+            tracked: tracked.clone(),
+            untracked: untracked.clone(),
+        };
+        self.open_confirm(
+            ConfirmKind::DiscardFiles { tracked, untracked },
+            Some(WriteJob::Discard { request, backup }),
+        );
+        true
+    }
+
+    /// Asks before `paths` take the content `oid` holds; the working tree is
+    /// what it starts from, and the dialog lets the answer change that.
+    pub fn restore_files(
+        &mut self,
+        paths: Vec<GitPath>,
+        oid: CommitHash,
+        subject: String,
+        backup: Option<PathBuf>,
+    ) -> bool {
+        if !self.may_act_on_lines() || paths.is_empty() {
+            return false;
+        }
+        let request = RestoreRequest {
+            source: oid.clone(),
+            paths: paths.clone(),
+            target: RestoreTarget::Worktree,
+        };
+        let kind = ConfirmKind::RestoreFiles {
+            paths,
+            oid,
+            subject,
+            target: RestoreTarget::Worktree,
+        };
+        self.open_confirm(kind, Some(WriteJob::Restore { request, backup }));
+        true
+    }
+
+    /// Puts the dialog and the job it confirms in place of each other.
+    fn open_confirm(&mut self, kind: ConfirmKind, pending: Option<WriteJob>) {
+        self.confirm = Some(Confirmation::new(kind, Self::backup_of(&pending)));
+        self.pending = pending;
+    }
+
+    /// The directory the pending job copies what it takes away into.
+    fn backup_of(job: &Option<WriteJob>) -> Option<PathBuf> {
+        match job {
+            Some(WriteJob::Lines { backup, .. })
+            | Some(WriteJob::Discard { backup, .. })
+            | Some(WriteJob::Restore { backup, .. }) => backup.clone(),
+            _ => None,
+        }
+    }
+
+    /// Changes what the restore the dialog asks about writes: the working
+    /// tree, the index, or both. `false` when the dialog asks about something
+    /// else, or already says that target.
+    pub fn set_restore_target(&mut self, target: RestoreTarget) -> bool {
+        let Some(confirm) = self.confirm.as_mut() else {
+            return false;
+        };
+        if !confirm.set_restore_target(target) {
+            return false;
+        }
+        if let Some(WriteJob::Restore { request, .. }) = self.pending.as_mut() {
+            request.target = target;
+        }
+        true
+    }
+
+    /// The destructive operation waiting for the user's answer.
+    pub fn confirm(&self) -> Option<&Confirmation> {
+        self.confirm.as_ref()
+    }
+
+    /// Runs the job the dialog asked about and closes it; `false` when no
+    /// dialog waits.
+    pub fn confirm_pending(&mut self) -> bool {
+        let Some(job) = self.pending.take() else {
+            return false;
+        };
+        self.confirm = None;
+        self.enqueue_write(job);
+        true
+    }
+
+    /// Closes the dialog and forgets the job it asked about; `false` when no
+    /// dialog waits.
+    pub fn cancel_confirm(&mut self) -> bool {
+        self.pending = None;
+        self.confirm.take().is_some()
     }
 
     /// Whether the Ignore menu over the local changes column is open.
@@ -3070,7 +3560,7 @@ impl Session {
 }
 
 /// The plural suffix of a count, as the notices spell it.
-fn plural(count: usize) -> &'static str {
+pub fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
@@ -3542,12 +4032,13 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::confirm::Line as ConfirmLine;
     use crate::diff_state::{DiffLayout, DiffTarget};
     use crate::file_tree::{FileRow, FileView};
     use crate::text_input::Key;
     use pitui_core::{BranchKind, BranchName, GitPath};
     use pitui_git::desktop::{
-        ChangeKind, CommitFailure, DiffEnd, FileChange, PatchContext, WriteReport,
+        ChangeKind, CommitFailure, DiffEnd, FileChange, PatchContext, WriteRequest,
     };
     use std::time::Duration;
 
@@ -6511,29 +7002,50 @@ mod tests {
         }
     }
 
-    fn report(request: &WriteRequest) -> Result<WriteReport, GitFailure> {
-        Ok(WriteReport {
-            request: request.clone(),
-            paths: request_count(request),
-            message: format!("Did {}", request_count(request)),
+    /// A whole-file job, as the queue holds one.
+    fn file(request: WriteRequest) -> WriteJob {
+        WriteJob::File(request)
+    }
+
+    /// How many paths or rules a whole-file job names.
+    fn job_count(job: &WriteJob) -> usize {
+        match job {
+            WriteJob::File(request) => request_count(request),
+            WriteJob::Lines { request, .. } => request.selection.hunks.len(),
+            WriteJob::Discard { request, .. } => request.tracked.len() + request.untracked.len(),
+            WriteJob::Restore { request, .. } => request.paths.len(),
+        }
+    }
+
+    /// What Git says when a job it ran succeeded.
+    fn report(job: &WriteJob) -> Result<WriteOutcome, WriteFailure> {
+        Ok(WriteOutcome {
+            message: format!("Did {}", job_count(job)),
+            backup: None,
         })
     }
 
-    fn refused() -> Result<WriteReport, GitFailure> {
-        Err(GitFailure::new(
+    fn refused() -> Result<WriteOutcome, WriteFailure> {
+        Err(WriteFailure::Git(GitFailure::new(
             "git add --all",
             "fatal: not a git repository",
-        ))
+        )))
     }
 
-    /// The request Git would run next, answered at once so the one behind it
-    /// can start; `None` when nothing is queued or another one is in flight.
-    fn take_request(session: &mut Session) -> Option<WriteRequest> {
-        let request = session.begin_write();
-        if let Some(request) = &request {
-            assert!(session.finish_write(request, report(request)));
+    /// What Git says when the lines it was asked to apply were chosen on a
+    /// patch that is no longer the file's.
+    fn stale() -> Result<WriteOutcome, WriteFailure> {
+        Err(WriteFailure::Selection(SelectionError::Stale))
+    }
+
+    /// The job Git would run next, answered at once so the one behind it can
+    /// start; `None` when nothing is queued or another one is in flight.
+    fn take_request(session: &mut Session) -> Option<WriteJob> {
+        let job = session.begin_write();
+        if let Some(job) = &job {
+            assert!(session.finish_write(job, report(job)));
         }
-        request
+        job
     }
 
     /// The first row that is no file row: a section header.
@@ -6652,10 +7164,10 @@ mod tests {
         assert!(session.stage_selected());
         assert_eq!(
             session.begin_write(),
-            Some(WriteRequest::Stage(paths(&[
+            Some(file(WriteRequest::Stage(paths(&[
                 "src/unstaged.rs",
                 "notes.txt"
-            ])))
+            ]))))
         );
     }
 
@@ -6714,7 +7226,7 @@ mod tests {
         assert!(session.unstage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&["kept.rs"]))),
+            Some(file(WriteRequest::Unstage(paths(&["kept.rs"])))),
             "the next repository's files are the next repository's"
         );
     }
@@ -6739,7 +7251,7 @@ mod tests {
         assert!(session.stage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&["src/unstaged.rs"])))
+            Some(file(WriteRequest::Stage(paths(&["src/unstaged.rs"]))))
         );
         assert_eq!(session.take_write_notice().as_deref(), Some("Did 1"));
         assert_eq!(session.take_write_notice(), None, "taken once");
@@ -6753,7 +7265,7 @@ mod tests {
         assert!(session.unstage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&["src/staged.rs"])))
+            Some(file(WriteRequest::Unstage(paths(&["src/staged.rs"]))))
         );
 
         // An untracked file: stage it; it is out of the index already.
@@ -6763,7 +7275,7 @@ mod tests {
         assert!(session.stage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&["notes.txt"])))
+            Some(file(WriteRequest::Stage(paths(&["notes.txt"]))))
         );
 
         // A conflicted file is staged, which marks it resolved.
@@ -6772,7 +7284,7 @@ mod tests {
         assert!(session.stage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&["src/clash.rs"])))
+            Some(file(WriteRequest::Stage(paths(&["src/clash.rs"]))))
         );
 
         // A path staged and unstaged is unstaged by its Staged entry and
@@ -6785,7 +7297,7 @@ mod tests {
         );
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&["src/both.rs"])))
+            Some(file(WriteRequest::Unstage(paths(&["src/both.rs"]))))
         );
         assert!(session.select_file_row(row_of(&session, "Unstaged", "src/both.rs")));
         assert!(session.stage_selected());
@@ -6795,7 +7307,7 @@ mod tests {
         );
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&["src/both.rs"])))
+            Some(file(WriteRequest::Stage(paths(&["src/both.rs"]))))
         );
     }
 
@@ -6812,7 +7324,10 @@ mod tests {
         assert!(session.unstage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&["src/old.rs", "src/new.rs"]))),
+            Some(file(WriteRequest::Unstage(paths(&[
+                "src/old.rs",
+                "src/new.rs"
+            ])))),
             "the old end first, then the new one"
         );
         // Marked, the rename is still one entry: both ends once.
@@ -6820,17 +7335,20 @@ mod tests {
         assert!(session.unstage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&["src/old.rs", "src/new.rs"])))
+            Some(file(WriteRequest::Unstage(paths(&[
+                "src/old.rs",
+                "src/new.rs"
+            ]))))
         );
 
         // Stage All leaves the staged rename alone; Unstage All takes both ends.
         assert!(session.stage_all());
-        let Some(WriteRequest::Stage(staged)) = take_request(&mut session) else {
+        let Some(WriteJob::File(WriteRequest::Stage(staged))) = take_request(&mut session) else {
             panic!("a stage request");
         };
         assert!(!staged.contains(&path("src/old.rs")) && !staged.contains(&path("src/new.rs")));
         assert!(session.unstage_all());
-        let Some(WriteRequest::Unstage(all)) = take_request(&mut session) else {
+        let Some(WriteJob::File(WriteRequest::Unstage(all))) = take_request(&mut session) else {
             panic!("an unstage request");
         };
         assert!(all.contains(&path("src/old.rs")) && all.contains(&path("src/new.rs")));
@@ -6852,33 +7370,33 @@ mod tests {
         assert!(session.stage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&[
+            Some(file(WriteRequest::Stage(paths(&[
                 "src/clash.rs",
                 "src/unstaged.rs"
-            ]))),
+            ])))),
             "the marked files in column order; the staged entry and the selected file stay"
         );
         assert!(session.unstage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&["src/both.rs"])))
+            Some(file(WriteRequest::Unstage(paths(&["src/both.rs"]))))
         );
         // Untrack takes the marked staged and unstaged entries; a conflicted
         // file is neither.
         assert!(session.untrack_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Untrack(paths(&[
+            Some(file(WriteRequest::Untrack(paths(&[
                 "src/both.rs",
                 "src/unstaged.rs"
-            ])))
+            ]))))
         );
         // With the marks gone, the selection is what counts again.
         assert!(session.clear_marks());
         assert!(session.stage_selected());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&["notes.txt"])))
+            Some(file(WriteRequest::Stage(paths(&["notes.txt"]))))
         );
     }
 
@@ -6896,17 +7414,17 @@ mod tests {
         assert_eq!(session.writes_pending(), 2);
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&["src/both.rs"]))),
+            Some(file(WriteRequest::Unstage(paths(&["src/both.rs"])))),
             "the staged entry is unstaged first"
         );
         assert_eq!(session.writes_pending(), 1);
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&[
+            Some(file(WriteRequest::Stage(paths(&[
                 "src/clash.rs",
                 "src/unstaged.rs",
                 "notes.txt"
-            ])))
+            ]))))
         );
 
         // Nothing staged among the marks: no unstage request at all.
@@ -6917,10 +7435,10 @@ mod tests {
         assert_eq!(session.writes_pending(), 1);
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&[
+            Some(file(WriteRequest::Stage(paths(&[
                 "src/unstaged.rs",
                 "notes.txt"
-            ])))
+            ]))))
         );
 
         // Nothing to act on: no request either.
@@ -6937,7 +7455,7 @@ mod tests {
         assert!(session.toggle_stage_row(staged));
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&["src/staged.rs"])))
+            Some(file(WriteRequest::Unstage(paths(&["src/staged.rs"]))))
         );
         assert_eq!(session.file_row(), selected, "the selection stays");
 
@@ -6947,7 +7465,7 @@ mod tests {
         assert!(session.toggle_stage_row(unstaged));
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&["src/unstaged.rs"])))
+            Some(file(WriteRequest::Stage(paths(&["src/unstaged.rs"]))))
         );
         assert_eq!(session.file_row(), selected);
 
@@ -6966,21 +7484,21 @@ mod tests {
         assert!(session.stage_all());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Stage(paths(&[
+            Some(file(WriteRequest::Stage(paths(&[
                 "src/clash.rs",
                 "src/both.rs",
                 "src/unstaged.rs",
                 "notes.txt"
-            ]))),
+            ])))),
             "every conflicted, unstaged and untracked entry, the staged ones alone"
         );
         assert!(session.unstage_all());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&[
+            Some(file(WriteRequest::Unstage(paths(&[
                 "src/both.rs",
                 "src/staged.rs"
-            ])))
+            ]))))
         );
         assert_eq!(
             session.marked_count(),
@@ -7005,7 +7523,7 @@ mod tests {
         assert!(session.unstage_all());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Unstage(paths(&["a.rs", "b.rs"])))
+            Some(file(WriteRequest::Unstage(paths(&["a.rs", "b.rs"]))))
         );
     }
 
@@ -7050,58 +7568,59 @@ mod tests {
         );
         session.show_pane(Pane::Changes);
 
-        let ignore =
-            |session: &mut Session, file: &str, kind: IgnoreKind| -> Option<WriteRequest> {
-                let row = row_of(session, "Untracked", file).expect("the file is listed");
-                session.select_file_row(Some(row));
-                assert_eq!(
-                    session
-                        .selected_entry()
-                        .map(|(_, entry)| entry.path.as_str()),
-                    Some(file)
-                );
-                if !session.ignore_selected(kind) {
-                    return None;
-                }
-                take_request(session)
-            };
+        let ignore = |session: &mut Session, file: &str, kind: IgnoreKind| -> Option<WriteJob> {
+            let row = row_of(session, "Untracked", file).expect("the file is listed");
+            session.select_file_row(Some(row));
+            assert_eq!(
+                session
+                    .selected_entry()
+                    .map(|(_, entry)| entry.path.as_str()),
+                Some(file)
+            );
+            if !session.ignore_selected(kind) {
+                return None;
+            }
+            take_request(session)
+        };
         assert_eq!(
             ignore(&mut session, "src/main.rs", IgnoreKind::File),
-            Some(WriteRequest::Ignore(vec![IgnoreRule::File(path(
+            Some(file(WriteRequest::Ignore(vec![IgnoreRule::File(path(
                 "src/main.rs"
-            ))]))
+            ))])))
         );
         assert_eq!(
             ignore(&mut session, "src/main.rs", IgnoreKind::Directory),
-            Some(WriteRequest::Ignore(vec![IgnoreRule::Directory(path(
-                "src"
-            ))]))
+            Some(file(WriteRequest::Ignore(vec![IgnoreRule::Directory(
+                path("src")
+            )])))
         );
         // A top-level file has no folder: the file rule stands in.
         assert_eq!(
             ignore(&mut session, "notes.txt", IgnoreKind::Directory),
-            Some(WriteRequest::Ignore(vec![IgnoreRule::File(path(
+            Some(file(WriteRequest::Ignore(vec![IgnoreRule::File(path(
                 "notes.txt"
-            ))]))
+            ))])))
         );
         assert_eq!(
             ignore(&mut session, "src/main.rs", IgnoreKind::Extension),
-            Some(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
+            Some(file(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
                 "*.rs".into()
-            )]))
+            )])))
         );
         assert_eq!(
             ignore(&mut session, "notes.txt", IgnoreKind::Extension),
-            Some(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
+            Some(file(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
                 "*.txt".into()
-            )]))
+            )])))
         );
         // A dotfile, a name without a dot and a trailing dot have no
         // extension: the file rule stands in.
-        for file in [".env", "LICENSE", "archive."] {
+        for name in [".env", "LICENSE", "archive."] {
             assert_eq!(
-                ignore(&mut session, file, IgnoreKind::Extension),
-                Some(WriteRequest::Ignore(vec![IgnoreRule::File(path(file))]))
+                ignore(&mut session, name, IgnoreKind::Extension),
+                Some(file(WriteRequest::Ignore(vec![IgnoreRule::File(path(
+                    name
+                ))])))
             );
         }
         // The typed pattern is trimmed, and an empty one is nothing.
@@ -7111,9 +7630,9 @@ mod tests {
                 "notes.txt",
                 IgnoreKind::Pattern("  *.log  ".into())
             ),
-            Some(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
+            Some(file(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
                 "*.log".into()
-            )]))
+            )])))
         );
         assert_eq!(
             ignore(&mut session, "notes.txt", IgnoreKind::Pattern("   ".into())),
@@ -7136,10 +7655,10 @@ mod tests {
         assert!(session.ignore_selected(IgnoreKind::File));
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Ignore(vec![
+            Some(file(WriteRequest::Ignore(vec![
                 IgnoreRule::File(path("src/both.rs")),
                 IgnoreRule::File(path("src/unstaged.rs")),
-            ])),
+            ]))),
             "a path staged and unstaged is one file to ignore"
         );
 
@@ -7200,9 +7719,9 @@ mod tests {
         assert!(!session.ignore_open());
         assert_eq!(
             take_request(&mut session),
-            Some(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
+            Some(file(WriteRequest::Ignore(vec![IgnoreRule::Pattern(
                 "build".into()
-            )]))
+            )])))
         );
         assert_eq!(
             session.ignore_draft().text(),
@@ -7241,7 +7760,7 @@ mod tests {
         assert!(session.begin_write().is_none(), "still one at a time");
 
         // An answer for a request that is not in flight changes nothing.
-        let other = WriteRequest::Stage(paths(&["elsewhere.rs"]));
+        let other = file(WriteRequest::Stage(paths(&["elsewhere.rs"])));
         assert!(!session.finish_write(&other, report(&other)));
         assert!(session.write_in_flight());
         assert!(session.take_write_notice().is_none());
@@ -7252,7 +7771,10 @@ mod tests {
         assert!(!session.write_in_flight());
         assert_eq!(session.take_write_notice().as_deref(), Some("Did 1"));
         let second = session.begin_write().unwrap();
-        assert_eq!(second, WriteRequest::Unstage(paths(&["src/staged.rs"])));
+        assert_eq!(
+            second,
+            file(WriteRequest::Unstage(paths(&["src/staged.rs"])))
+        );
         assert!(session.begin_write().is_none());
         assert!(session.finish_write(&second, report(&second)));
         assert!(session.begin_write().is_none(), "nothing left");
@@ -7292,6 +7814,540 @@ mod tests {
         assert!(session.dismiss_write_failure());
         assert!(session.write_failure().is_none());
         assert!(!session.dismiss_write_failure(), "no banner left");
+    }
+
+    // Lines: choosing them, and what a choice of them does ----------------------
+
+    /// `loaded_working()` with the two hunks of `two_hunks()` on screen for the
+    /// file `path` of the section `label`.
+    fn patched(label: &str, path: &str) -> Session {
+        let mut session = loaded_working();
+        assert!(session.select_file_row(row_of(&session, label, path)));
+        let request = session.begin_patch().expect("a patch to run");
+        assert!(session.apply_patch(&request, two_hunks()));
+        session
+    }
+
+    /// The first row whose cell of `side` shows change line `line` of `hunk`;
+    /// `None` when no row does, as for a context line.
+    fn row_of_line(session: &Session, hunk: usize, line: usize, side: usize) -> Option<usize> {
+        session
+            .diff()
+            .rows()
+            .iter()
+            .enumerate()
+            .find(|(index, row)| {
+                row.hunk == hunk
+                    && row.header.is_none()
+                    && session.diff().selectable(*index)[side] == Some(line)
+            })
+            .map(|(index, _)| index)
+    }
+
+    /// Whether the cell of `side` at `row` shows one of the chosen lines, the
+    /// way the renderer asks the selection.
+    fn chosen(session: &Session, row: usize, side: usize) -> bool {
+        session
+            .line_at(row, side)
+            .is_some_and(|(hunk, line)| session.selection().contains(hunk, line))
+    }
+
+    /// The rows that are a `@@` header.
+    fn header_rows(session: &Session) -> Vec<usize> {
+        session
+            .diff()
+            .rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.header.is_some())
+            .map(|(row, _)| row)
+            .collect()
+    }
+
+    #[test]
+    fn clicks_choose_change_lines_only_and_describe_the_choice() {
+        let mut session = loaded_working();
+        assert!(!session.select_line(0, 0, false, false), "no patch yet");
+        assert!(!session.select_hunk(0), "no patch yet");
+        assert!(!session.clear_selection(), "nothing chosen");
+        assert_eq!(session.selection().describe(), "No lines selected");
+
+        let mut session = patched("Unstaged", "src/unstaged.rs");
+        let b = row_of_line(&session, 0, 1, 0).unwrap();
+        let big_b = row_of_line(&session, 0, 2, 0).unwrap();
+        let d = row_of_line(&session, 1, 0, 0).unwrap();
+        let big_d = row_of_line(&session, 1, 1, 0).unwrap();
+        // A context line, a hunk header and a row past the end name nothing.
+        assert!(row_of_line(&session, 0, 0, 0).is_none());
+        for header in header_rows(&session) {
+            assert!(!session.select_line(header, 1, false, false));
+        }
+        assert!(!session.select_line(session.diff().rows().len(), 0, false, false));
+        assert!(!chosen(&session, b, 0));
+
+        // A click replaces, a command-click toggles, and each one is remembered
+        // as the row a range grows from.
+        assert!(session.select_line(b, 0, false, false));
+        assert_eq!(session.selection_count(), 1);
+        assert!(chosen(&session, b, 0));
+        assert_eq!(session.selection().describe(), "1 line");
+        assert!(
+            !session.select_line(b, 0, false, false),
+            "the same click again"
+        );
+        assert!(session.select_line(big_b, 0, false, true));
+        assert_eq!(session.selection_count(), 2);
+        assert!(session.select_line(big_b, 0, false, true), "a toggle off");
+        assert_eq!(session.selection_count(), 1);
+        assert!(session.select_line(d, 0, false, true));
+        assert_eq!(session.selection().describe(), "2 lines in 2 hunks");
+
+        // A shift-click makes the change lines between the row last clicked on
+        // its own and this one the whole selection, whichever way it goes; the
+        // row it grows from stays the one the last plain click named.
+        assert!(session.select_line(big_d, 0, true, false));
+        assert_eq!(session.selection().describe(), "2 lines", "d and D alone");
+        assert!(chosen(&session, d, 0) && chosen(&session, big_d, 0));
+        assert!(!chosen(&session, b, 0));
+        assert!(
+            !session.select_line(big_d, 0, true, false),
+            "the same range again"
+        );
+        assert!(session.select_line(b, 0, true, false));
+        assert_eq!(
+            session.selection().describe(),
+            "3 lines in 2 hunks",
+            "b, B and d: the range from b to the row it grows from"
+        );
+        // A command-click and a range together is a range: the toggle is not
+        // what a shift-click asks for.
+        assert!(session.select_line(big_b, 0, true, true));
+        assert_eq!(
+            session.selection().describe(),
+            "2 lines in 2 hunks",
+            "B and d"
+        );
+
+        assert!(session.clear_selection());
+        assert!(!session.clear_selection());
+        assert_eq!(session.selection_count(), 0);
+        assert_eq!(session.selection().describe(), "No lines selected");
+    }
+
+    #[test]
+    fn a_hunk_header_takes_its_whole_hunk() {
+        let mut session = patched("Unstaged", "src/unstaged.rs");
+        assert!(session.select_hunk(0));
+        assert_eq!(session.selection().describe(), "2 lines");
+        assert!(!session.select_hunk(0), "both lines were chosen already");
+        assert!(session.select_hunk(1));
+        assert_eq!(session.selection().describe(), "4 lines in 2 hunks");
+        assert!(!session.select_hunk(2), "no such hunk");
+        assert!(!session.select_hunk(usize::MAX));
+        // A hunk is added to what a click chose.
+        assert!(session.clear_selection());
+        let d = row_of_line(&session, 1, 0, 0).unwrap();
+        assert!(session.select_line(d, 0, false, false));
+        assert!(session.select_hunk(0));
+        assert_eq!(session.selection().describe(), "3 lines in 2 hunks");
+    }
+
+    #[test]
+    fn what_chosen_lines_may_do_follows_the_ends() {
+        let session = patched("Unstaged", "src/unstaged.rs");
+        let ops = session.line_ops().expect("an index → worktree patch");
+        assert!(ops.stage && !ops.unstage && ops.discard);
+
+        let session = patched("Staged", "src/staged.rs");
+        let ops = session.line_ops().expect("a HEAD → index patch");
+        assert!(!ops.stage && ops.unstage && !ops.discard);
+
+        let session = patched("Untracked", "notes.txt");
+        let ops = session.line_ops().expect("an empty tree → worktree patch");
+        assert!(ops.stage && !ops.unstage && ops.discard);
+
+        // A commit comparison, a conflicted path and no patch at all offer
+        // nothing, each with its sentence.
+        let mut session = detailed_commit();
+        let request = session.begin_patch().expect("a patch to run");
+        assert!(session.apply_patch(&request, modification()));
+        assert_eq!(
+            session.line_ops().unwrap_err(),
+            "Line-level changes apply to the working tree and the index only."
+        );
+        let mut session = loaded_working();
+        assert!(session.line_ops().is_err(), "the conflicted path first");
+        assert!(session.select_file_row(row_of(&session, "Unstaged", "src/unstaged.rs")));
+        let request = session.begin_patch().expect("a patch to run");
+        assert_eq!(
+            session.line_ops().unwrap_err(),
+            "The patch is still loading."
+        );
+        assert!(session.apply_patch(&request, patch_failure()));
+        assert_eq!(
+            session.line_ops().unwrap_err(),
+            "The patch could not be read."
+        );
+    }
+
+    #[test]
+    fn staging_lines_queues_a_request_naming_the_patch_they_came_from() {
+        let mut session = patched("Unstaged", "src/unstaged.rs");
+        assert!(!session.stage_lines(), "nothing is chosen");
+        assert_eq!(session.writes_pending(), 0);
+        let b = row_of_line(&session, 0, 1, 0).unwrap();
+        let big_d = row_of_line(&session, 1, 1, 0).unwrap();
+        assert!(session.select_line(b, 0, false, false));
+        assert!(session.select_line(big_d, 0, false, true));
+        let fingerprint = session.diff().fingerprint().expect("a parsed patch");
+
+        assert!(
+            !session.unstage_lines(),
+            "an index → worktree patch unstages nothing"
+        );
+        assert!(session.stage_lines());
+        assert_eq!(session.writes_pending(), 1);
+        let job = session.begin_write().expect("the job");
+        let WriteJob::Lines { request, backup } = &job else {
+            panic!("a job about lines: {job:?}");
+        };
+        assert!(backup.is_none(), "staging copies nothing away");
+        assert_eq!(request.side, SelectionSide::Stage);
+        assert_eq!(request.path.as_str(), "src/unstaged.rs");
+        assert_eq!(request.context, PatchContext::Lines(3));
+        assert_eq!(request.fingerprint, fingerprint);
+        assert_eq!(request.selection.hunks.len(), 2);
+        assert_eq!(request.selection.hunks[0].hunk, 0);
+        assert_eq!(request.selection.hunks[0].lines, vec![1]);
+        assert_eq!(request.selection.hunks[1].hunk, 1);
+        assert_eq!(request.selection.hunks[1].lines, vec![1]);
+        assert!(session.finish_write(&job, report(&job)));
+        // The choice stays what it was: the file did not move under it.
+        assert_eq!(session.selection_count(), 2);
+        assert_eq!(session.take_write_notice().as_deref(), Some("Did 2"));
+        assert!(session.take_backup_notice().is_none());
+
+        // Unstaging is the staged file's.
+        let mut session = patched("Staged", "src/staged.rs");
+        let big_b = row_of_line(&session, 0, 2, 0).unwrap();
+        assert!(session.select_line(big_b, 0, false, false));
+        assert!(
+            !session.stage_lines(),
+            "a HEAD → index patch stages nothing"
+        );
+        assert!(session.unstage_lines());
+        let Some(WriteJob::Lines { request, .. }) = session.begin_write() else {
+            panic!("a job about lines");
+        };
+        assert_eq!(request.side, SelectionSide::Unstage);
+        assert_eq!(request.path.as_str(), "src/staged.rs");
+        assert_eq!(
+            request.selection.hunks,
+            vec![HunkSelection {
+                hunk: 0,
+                lines: vec![2]
+            }]
+        );
+    }
+
+    #[test]
+    fn a_hunk_button_acts_on_its_hunk_alone_and_leaves_the_choice_alone() {
+        let mut session = patched("Unstaged", "src/unstaged.rs");
+        let d = row_of_line(&session, 1, 0, 0).unwrap();
+        assert!(session.select_line(d, 0, false, false));
+        assert!(
+            !session.act_on_hunk(2, SelectionSide::Stage, None),
+            "no such hunk"
+        );
+        assert!(
+            !session.act_on_hunk(0, SelectionSide::Unstage, None),
+            "not this side"
+        );
+
+        // Staging the first hunk queues its two lines and keeps the chosen one.
+        assert!(session.act_on_hunk(0, SelectionSide::Stage, None));
+        let job = session.begin_write().expect("the job");
+        let WriteJob::Lines { request, backup } = &job else {
+            panic!("a job about lines: {job:?}");
+        };
+        assert!(backup.is_none());
+        assert_eq!(request.side, SelectionSide::Stage);
+        assert_eq!(
+            request.selection.hunks,
+            vec![HunkSelection {
+                hunk: 0,
+                lines: vec![1, 2]
+            }]
+        );
+        assert_eq!(session.selection_count(), 1);
+        assert!(session.finish_write(&job, report(&job)));
+
+        // Discarding a hunk asks about its lines, not about the choice.
+        let backup = PathBuf::from("/backups");
+        assert!(session.act_on_hunk(1, SelectionSide::Discard, Some(backup.clone())));
+        assert_eq!(
+            session.confirm().unwrap().title(),
+            "Discard 2 lines of src/unstaged.rs?"
+        );
+        assert_eq!(session.selection_count(), 1, "the choice is not the hunk's");
+        assert!(session.confirm_pending());
+        let job = session.begin_write().expect("the job");
+        let WriteJob::Lines {
+            request,
+            backup: job_backup,
+        } = &job
+        else {
+            panic!("a job about lines: {job:?}");
+        };
+        assert_eq!(request.side, SelectionSide::Discard);
+        assert_eq!(
+            request.selection.hunks,
+            vec![HunkSelection {
+                hunk: 1,
+                lines: vec![0, 1]
+            }]
+        );
+        assert_eq!(job_backup, &Some(backup));
+    }
+
+    #[test]
+    fn another_patch_takes_the_selection_of_the_old_one() {
+        let mut session = patched("Unstaged", "src/unstaged.rs");
+        let b = row_of_line(&session, 0, 1, 0).unwrap();
+        assert!(session.select_line(b, 0, false, false));
+        let fingerprint = session.diff().fingerprint();
+
+        // The same patch again, as a refresh that changed nothing reads it,
+        // keeps the selection and its fingerprint.
+        let request = session.retry_patch().expect("asked again");
+        assert!(session.apply_patch(&request, two_hunks()));
+        assert_eq!(session.diff().fingerprint(), fingerprint);
+        assert_eq!(session.selection_count(), 1);
+
+        // A file that changed since has another patch: the lines on screen are
+        // not the ones that were chosen.
+        let request = session.retry_patch().expect("asked again");
+        assert!(session.apply_patch(&request, modification()));
+        assert_ne!(session.diff().fingerprint(), fingerprint);
+        assert_eq!(session.selection_count(), 0, "taken with the patch");
+        assert!(!session.stage_lines(), "nothing is chosen now");
+    }
+
+    #[test]
+    fn discarding_lines_asks_first_and_the_answer_decides() {
+        let mut session = patched("Unstaged", "src/unstaged.rs");
+        assert!(!session.discard_lines(None), "nothing is chosen");
+        let b = row_of_line(&session, 0, 1, 0).unwrap();
+        let d = row_of_line(&session, 1, 0, 0).unwrap();
+        assert!(session.select_line(b, 0, false, false));
+        assert!(session.select_line(d, 0, false, true));
+        assert_eq!(session.selection().describe(), "2 lines in 2 hunks");
+
+        // The dialog names the file and the lines, says where the copy of them
+        // goes, and holds the job back until it is answered.
+        let backup = PathBuf::from("/backups");
+        assert!(session.discard_lines(Some(backup.clone())));
+        assert!(session.confirm().is_some());
+        assert_eq!(
+            session.writes_pending(),
+            0,
+            "nothing runs before the answer"
+        );
+        assert!(session.begin_write().is_none());
+        {
+            let confirm = session.confirm().unwrap();
+            assert!(confirm.is_discard());
+            assert_eq!(confirm.title(), "Discard 2 lines of src/unstaged.rs?");
+            assert!(
+                confirm.lines().iter().any(|line| matches!(
+                    line,
+                    ConfirmLine::Note(note) if note.contains("/backups")
+                )),
+                "the dialog says where the copy goes: {:?}",
+                confirm.lines()
+            );
+        }
+        assert!(
+            !session.set_restore_target(RestoreTarget::Index),
+            "a discard has no target"
+        );
+
+        // While the dialog waits, nothing else destructive starts.
+        assert!(!session.stage_lines());
+        assert!(!session.discard_lines(None));
+        assert!(!session.discard_files(None));
+
+        // Cancel closes it and keeps the choice.
+        assert!(session.cancel_confirm());
+        assert!(session.confirm().is_none());
+        assert!(!session.cancel_confirm(), "nothing waits");
+        assert_eq!(session.writes_pending(), 0);
+        assert_eq!(session.selection_count(), 2);
+
+        // Confirm queues the job with its backup directory and leaves the
+        // choice to the outcome.
+        assert!(session.discard_lines(Some(backup.clone())));
+        assert!(session.confirm_pending());
+        assert!(session.confirm().is_none());
+        assert!(!session.confirm_pending(), "asked once");
+        assert_eq!(session.selection_count(), 2, "kept until Git answered");
+        let job = session.begin_write().expect("the job");
+        let WriteJob::Lines {
+            request,
+            backup: job_backup,
+        } = &job
+        else {
+            panic!("a job about lines: {job:?}");
+        };
+        assert_eq!(request.side, SelectionSide::Discard);
+        assert_eq!(job_backup, &Some(backup));
+        // The choice stays until the answer: a refusal keeps it, and the
+        // reload after success brings another patch that takes it.
+        assert_eq!(session.selection_count(), 2);
+        assert!(session.finish_write(&job, report(&job)));
+        assert_eq!(session.selection_count(), 2, "the answer was not a refusal");
+    }
+
+    #[test]
+    fn discarding_files_asks_first_and_lists_what_the_marked_lose() {
+        let mut session = loaded_working();
+        assert!(
+            !session.discard_files(None),
+            "nothing marked or selected that could go"
+        );
+        assert!(session.select_file_row(row_of(&session, "Unstaged", "src/unstaged.rs")));
+        assert!(session.toggle_row_mark(row_of(&session, "Unstaged", "src/unstaged.rs").unwrap()));
+        assert!(session.toggle_row_mark(row_of(&session, "Untracked", "notes.txt").unwrap()));
+        assert!(session.toggle_row_mark(row_of(&session, "Staged", "src/staged.rs").unwrap()));
+        assert!(session.discard_files(None));
+        let confirm = session.confirm().expect("a dialog");
+        assert_eq!(
+            confirm.title(),
+            "Discard changes in 1 path and remove 1 untracked file?"
+        );
+        assert!(confirm.is_discard());
+        assert_eq!(confirm.confirm_label(), "Discard");
+        assert!(session.confirm_pending());
+        let job = session.begin_write().expect("the job");
+        let WriteJob::Discard { request, backup } = &job else {
+            panic!("a discard job: {job:?}");
+        };
+        assert!(backup.is_none());
+        assert_eq!(request.tracked, paths(&["src/unstaged.rs"]));
+        assert_eq!(request.untracked, paths(&["notes.txt"]));
+        assert!(session.finish_write(
+            &job,
+            Ok(WriteOutcome {
+                message: "Discarded 1 path, removed 1 file".to_string(),
+                backup: Some(PathBuf::from("/backups/20261225-010203")),
+            })
+        ));
+        assert_eq!(
+            session.take_backup_notice(),
+            Some(PathBuf::from("/backups/20261225-010203"))
+        );
+        assert!(session.take_backup_notice().is_none(), "said once");
+    }
+
+    #[test]
+    fn restoring_files_asks_first_and_the_target_follows_the_dialog() {
+        let mut session = detailed_commit();
+        assert!(!session.restore_files(vec![], CommitHash("b".into()), "x".into(), None));
+        assert!(session.restore_files(
+            paths(&["src/a.rs", "lib.rs"]),
+            CommitHash("b".into()),
+            "Add the reader".to_string(),
+            Some(PathBuf::from("/backups")),
+        ));
+        {
+            let confirm = session.confirm().unwrap();
+            assert!(!confirm.is_discard());
+            assert_eq!(confirm.confirm_label(), "Restore");
+            assert_eq!(confirm.title(), "Restore 2 paths from b?");
+            assert_eq!(confirm.restore_target(), Some(RestoreTarget::Worktree));
+            assert!(
+                confirm.lines().iter().any(|line| matches!(
+                    line,
+                    ConfirmLine::Note(note) if note.contains("/backups")
+                )),
+                "the dialog says where the copy goes: {:?}",
+                confirm.lines()
+            );
+        }
+        assert_eq!(session.writes_pending(), 0);
+
+        assert!(session.set_restore_target(RestoreTarget::Both));
+        assert!(
+            !session.set_restore_target(RestoreTarget::Both),
+            "already that one"
+        );
+        assert_eq!(
+            session.confirm().unwrap().restore_target(),
+            Some(RestoreTarget::Both)
+        );
+        assert!(session.confirm_pending());
+        let job = session.begin_write().expect("the job");
+        let WriteJob::Restore { request, .. } = &job else {
+            panic!("a restore job: {job:?}");
+        };
+        assert_eq!(request.source, CommitHash("b".into()));
+        assert_eq!(request.paths, paths(&["src/a.rs", "lib.rs"]));
+        assert_eq!(request.target, RestoreTarget::Both);
+        assert!(
+            !session.set_restore_target(RestoreTarget::Index),
+            "the dialog is gone"
+        );
+        assert!(session.finish_write(&job, report(&job)));
+
+        // Cancel forgets the job.
+        assert!(session.restore_files(
+            paths(&["lib.rs"]),
+            CommitHash("b".into()),
+            "Add the reader".to_string(),
+            None,
+        ));
+        assert!(session.cancel_confirm());
+        assert!(session.begin_write().is_none());
+        assert!(session.confirm().is_none());
+    }
+
+    #[test]
+    fn a_stale_answer_takes_the_selection_and_other_refusals_keep_it() {
+        let mut session = patched("Unstaged", "src/unstaged.rs");
+        let b = row_of_line(&session, 0, 1, 0).unwrap();
+        assert!(session.select_line(b, 0, false, false));
+        assert!(session.stage_lines());
+        let first = session.begin_write().unwrap();
+        assert!(session.finish_write(
+            &first,
+            Err(WriteFailure::Selection(SelectionError::NotMappable(
+                "These lines cannot be applied on their own.".to_string()
+            )))
+        ));
+        assert_eq!(
+            session.write_failure(),
+            Some("These lines cannot be applied on their own.")
+        );
+        assert_eq!(
+            session.selection_count(),
+            1,
+            "the lines are still what the user saw"
+        );
+
+        // The file moved under the choice: nothing is left to apply. While Git
+        // runs one job about lines, none other starts.
+        assert!(session.stage_lines());
+        let second = session.begin_write().unwrap();
+        assert!(!session.stage_lines(), "not while Git runs one");
+        assert!(session.finish_write(&second, stale()));
+        assert_eq!(session.write_failure(), Some(STALE_SELECTION));
+        assert_eq!(
+            session.selection_count(),
+            0,
+            "choosing again is the only way on"
+        );
+        assert_eq!(session.writes_pending(), 0, "nothing runs after a failure");
+        assert!(!session.stage_lines(), "nothing is chosen");
     }
 
     // Commit: the message, its switches and the run ---------------------------
@@ -7397,7 +8453,7 @@ mod tests {
         assert_eq!(CommitBlocker::Committing.label(), "Committing…");
         assert_eq!(session.begin_commit(), None, "one at a time");
         // The queue waits for the commit, as it does for a write.
-        session.enqueue_write(WriteRequest::Stage(paths(&["a.rs"])));
+        session.enqueue_write(file(WriteRequest::Stage(paths(&["a.rs"]))));
         assert_eq!(session.writes_pending(), 1);
         assert!(session.begin_write().is_none());
     }

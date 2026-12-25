@@ -1,5 +1,7 @@
 //! The patch column as it is drawn: line numbers, change backgrounds, inline
-//! highlights, hunk headers, hunk marks on the scrollbar and the header strip.
+//! highlights, hunk headers, hunk marks on the scrollbar, the header strip, and
+//! the chosen lines — their gutters, the buttons of a hunk and the strip that
+//! says what the choice may do.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -7,9 +9,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, Hsla, Pixels, ScrollStrategy, SharedString,
-    Stateful, TextRun, UniformListScrollHandle, Window, canvas, div, fill, font, point, prelude::*,
-    px, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, ScrollStrategy, SharedString, Stateful, TextRun,
+    UniformListScrollHandle, Window, canvas, div, fill, font, point, prelude::*, px, uniform_list,
 };
 use pitui_core::DiffCellKind;
 use pitui_git::desktop::{MAX_PATCH_BYTES, PatchContext};
@@ -19,6 +21,7 @@ use crate::diff_state::{
     DiffCell, DiffLayout, DiffOptions, DiffRow, DiffView, FindState, NoNewline,
 };
 use crate::file_tree::FileEntry;
+use crate::selection::{Ops, Selection};
 use crate::syntax::{Scope, Span};
 use crate::theme;
 
@@ -46,6 +49,9 @@ const MARK_STRIP_WIDTH: f32 = 12.0;
 const MIN_MARK: f32 = 3.0;
 /// Height of the find bar floating over the patch.
 const FIND_BAR_HEIGHT: f32 = 30.0;
+
+/// Height of the strip of the chosen lines.
+const STRIP_HEIGHT: f32 = 32.0;
 /// Line numbers the wrap budget plans for; a wider patch loses a column or
 /// two of it, not the layout.
 const WRAP_DIGITS: u32 = 4;
@@ -65,6 +71,9 @@ pub struct DiffScrolls {
     /// `(rows, bytes, widest)` of the last measurement, so a static patch is
     /// walked once instead of per frame.
     widest: Cell<(usize, usize, usize)>,
+    /// The gutter a press that chooses a line is held on, between the press
+    /// and the release; shared with the row listeners of every frame.
+    pub drag: Drag,
 }
 
 impl DiffScrolls {
@@ -121,6 +130,39 @@ pub enum DiffAction {
     HunkNext,
     Retry,
     CloseFind,
+    /// The gutter of the cell of `side` at `row` was pressed on: a plain press
+    /// chooses that line, a command-press toggles it and a shift-press grows
+    /// the selection to it.
+    SelectLine {
+        row: usize,
+        side: usize,
+        extend: bool,
+        toggle: bool,
+    },
+    /// The press that chose a line moved over the cell of `side` at `row`: the
+    /// selection grows to it.
+    ExtendLine {
+        row: usize,
+        side: usize,
+    },
+    /// The header of `hunk` was clicked: every change line of the hunk joins
+    /// the selection.
+    SelectHunk(usize),
+    /// The button of `hunk`'s header that stages the hunk.
+    StageHunk(usize),
+    /// The button of `hunk`'s header that unstages the hunk.
+    UnstageHunk(usize),
+    /// The button of `hunk`'s header that discards the hunk, after a question.
+    DiscardHunk(usize),
+    /// The selection strip's button that stages the chosen lines.
+    StageLines,
+    /// The selection strip's button that unstages the chosen lines.
+    UnstageLines,
+    /// The selection strip's button that discards the chosen lines, after a
+    /// question.
+    DiscardLines,
+    /// The selection strip's close button: the choice is forgotten.
+    ClearSelection,
 }
 
 /// Reads the rows of the visible range out of the host view while the list
@@ -128,22 +170,91 @@ pub enum DiffAction {
 /// keeping a copy of the whole patch.
 pub type RowSource<V> = Rc<dyn Fn(&V, Range<usize>, &App) -> Vec<DiffRow> + 'static>;
 
+/// What the host knows about the chosen lines: which change lines are chosen,
+/// as `(hunk, line)` pairs, and what the choice may do — [`Ops`] when the
+/// comparison allows something, or the sentence saying why nothing is allowed.
+#[derive(Clone, Debug)]
+pub struct LineSelections {
+    pub chosen: Selection,
+    pub ops: Result<Ops, String>,
+}
+
+impl Default for LineSelections {
+    /// Nothing chosen and nothing to do, for a patch lines cannot be chosen in.
+    fn default() -> Self {
+        Self {
+            chosen: Selection::default(),
+            ops: Err(String::new()),
+        }
+    }
+}
+
+/// Reads the chosen lines out of the host view while the list paints.
+pub type LineSource<V> = Rc<dyn Fn(&V, &App) -> LineSelections + 'static>;
+
+/// Where a press on a gutter is held between the press and the release, so a
+/// move over other rows grows the selection from it; `(row, side)`.
+pub type Drag = Rc<Cell<Option<(usize, usize)>>>;
+
+/// The modifiers of a press on a gutter, as the two switches of
+/// [`DiffAction::SelectLine`]: the platform's multi-select modifier toggles the
+/// line, Shift grows the selection to it.
+pub fn line_click(event: &MouseDownEvent) -> (bool, bool) {
+    let modifiers = event.modifiers;
+    let toggle = if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    };
+    (modifiers.shift, toggle)
+}
+
 /// The host callback every control of the column reports its [`DiffAction`]
 /// to, shared by the controls through an `Rc`.
 type OnAction<V> = Rc<dyn Fn(&mut V, DiffAction, &mut Window, &mut Context<V>)>;
 
-/// The patch column: the header strip on top, the rows below, and the hunk
-/// marks on the right edge of the rows.
+/// What the gutters of the rows share: where a press on one is held until the
+/// release, and where every action of the rows goes.
+struct Gutter<V: 'static> {
+    drag: Drag,
+    on_action: OnAction<V>,
+}
+
+impl<V: 'static> Clone for Gutter<V> {
+    fn clone(&self) -> Self {
+        Self {
+            drag: self.drag.clone(),
+            on_action: self.on_action.clone(),
+        }
+    }
+}
+
+/// What the list reads while it paints: the rows of the visible range, the
+/// chosen lines with what they may do, and the gutters' state.
+struct Sources<V: 'static> {
+    rows: RowSource<V>,
+    lines: LineSource<V>,
+    gutter: Gutter<V>,
+}
+
+/// The patch column: the header strip on top, the rows below, the hunk marks
+/// on the right edge of the rows, and — where lines may be chosen — the
+/// buttons of each hunk and the strip that floats over the rows and says what
+/// the chosen lines may do.
 ///
 /// The host owns the `DiffView`, so it hands over
 ///
 /// * `row_source`, which reads rows for the visible range while the list
 ///   paints — never the whole patch per frame;
-/// * `on_action`, which receives every [`DiffAction`] of the header strip and
-///   of the column's own retry button;
+/// * `lines`, which reads the chosen lines and what they may do while the list
+///   paints (its `ops` is an `Err` where nothing may be done with them);
+/// * `on_action`, which receives every [`DiffAction`] of the header strip, of
+///   the column's own retry button, of the gutters, of the hunk buttons and of
+///   the selection strip;
 /// * `scrolls`, which it keeps between frames and consults for the per-file
 ///   scroll memory: `scroll_row()` to remember the position, `scroll_to_row`
-///   to restore it or to jump to a hunk or a find match.
+///   to restore it or to jump to a hunk or a find match, and the gutter a
+///   press is held on while a selection is dragged.
 ///
 /// The find bar is a separate [`render_find_bar`] the host overlays when its
 /// find field is open.
@@ -151,11 +262,20 @@ pub fn render_diff<V: 'static>(
     diff: &DiffView,
     scrolls: &DiffScrolls,
     window: &Window,
+    lines: LineSource<V>,
     row_source: RowSource<V>,
     on_action: impl Fn(&mut V, DiffAction, &mut Window, &mut Context<V>) + 'static,
     cx: &Context<V>,
 ) -> Div {
     let on_action: OnAction<V> = Rc::new(on_action);
+    let sources = Sources {
+        rows: row_source,
+        lines,
+        gutter: Gutter {
+            drag: scrolls.drag.clone(),
+            on_action,
+        },
+    };
     let options = diff.options();
     let char_width = char_width(window);
     let number_width =
@@ -171,10 +291,8 @@ pub fn render_diff<V: 'static>(
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .child(header_strip(diff, on_action.clone(), cx))
-        .child(rows_area(
-            diff, scrolls, row_source, options, metrics, on_action, cx,
-        ))
+        .child(header_strip(diff, sources.gutter.on_action.clone(), cx))
+        .child(rows_area(diff, scrolls, &sources, options, metrics, cx))
 }
 
 /// The find bar that floats over the patch: the field the host renders and
@@ -299,8 +417,8 @@ struct Metrics {
     content_width: f32,
 }
 
-/// What the rows of one frame paint with: the option switches and the find
-/// state, so the row builders stay free of the host view.
+/// What the rows of one frame paint with: the option switches, the find state
+/// and the chosen lines, so the row builders stay free of the host view.
 #[derive(Clone)]
 struct Paint {
     show_whitespace: bool,
@@ -308,6 +426,8 @@ struct Paint {
     find: Rc<FindState>,
     /// Which cells the no-newline hint ends.
     newline: NewlineMarks,
+    /// The chosen lines of this frame and what they may do.
+    selection: LineSelections,
 }
 
 /// The cells the no-newline hint ends: one per side of the patch that lacks a
@@ -608,17 +728,16 @@ fn action_listener<V: 'static>(
 fn rows_area<V: 'static>(
     diff: &DiffView,
     scrolls: &DiffScrolls,
-    row_source: RowSource<V>,
+    sources: &Sources<V>,
     options: DiffOptions,
     metrics: Metrics,
-    on_action: OnAction<V>,
     cx: &Context<V>,
 ) -> Div {
     if diff.pending() {
         return empty_state(vec![theme::hint("Loading…").into_any_element()]);
     }
     if let Some(failure) = diff.failure() {
-        return failure_state(failure, on_action, cx);
+        return failure_state(failure, sources.gutter.on_action.clone(), cx);
     }
     if diff.binary() {
         return empty_state(vec![theme::hint("Binary file").into_any_element()]);
@@ -626,15 +745,16 @@ fn rows_area<V: 'static>(
     if diff.rows().is_empty() {
         return empty_state(vec![theme::hint("No differences").into_any_element()]);
     }
-    list_area(diff, scrolls, row_source, options, metrics, cx)
+    list_area(diff, scrolls, sources, options, metrics, cx)
 }
 
 /// The rows: an outer horizontal scroll the list rides in when lines run
-/// free, the virtualized list itself, and the hunk marks on the right edge.
+/// free, the virtualized list itself, the hunk marks on the right edge, and
+/// over them the strip of the chosen lines while there are any.
 fn list_area<V: 'static>(
     diff: &DiffView,
     scrolls: &DiffScrolls,
-    row_source: RowSource<V>,
+    sources: &Sources<V>,
     options: DiffOptions,
     metrics: Metrics,
     cx: &Context<V>,
@@ -644,12 +764,17 @@ fn list_area<V: 'static>(
         number_width: metrics.number_width,
         find: Rc::new(diff.find().clone()),
         newline: newline_mark(diff.rows(), diff.no_newline(), options.layout),
+        selection: LineSelections::default(),
     };
     let hunk_rows: Rc<Vec<usize>> = Rc::new(
         (0..diff.hunks().len())
             .filter_map(|index| diff.hunk_row(index))
             .collect(),
     );
+    let selection = (sources.lines)(cx.entity().read(cx), cx);
+    let paint_lines = sources.lines.clone();
+    let paint_gutter = sources.gutter.clone();
+    let row_source = sources.rows.clone();
     div()
         .relative()
         .flex_1()
@@ -672,13 +797,24 @@ fn list_area<V: 'static>(
                         })
                         .child(
                             uniform_list("diff-rows", diff.rows().len(), {
-                                cx.processor(move |view, range: Range<usize>, _window, cx| {
+                                cx.processor(move |view, range: Range<usize>, window, cx| {
                                     let first = range.start;
+                                    let mut paint = paint.clone();
+                                    paint.selection = paint_lines(view, cx);
+                                    drag_ends_on_release(window, &paint_gutter.drag);
                                     row_source(view, range, cx)
                                         .into_iter()
                                         .enumerate()
-                                        .map(|(offset, row)| diff_row(&row, &paint, first + offset))
-                                        .collect()
+                                        .map(|(offset, row)| {
+                                            diff_row(
+                                                &row,
+                                                &paint,
+                                                first + offset,
+                                                &paint_gutter,
+                                                cx,
+                                            )
+                                        })
+                                        .collect::<Vec<AnyElement>>()
                                 })
                             })
                             .size_full()
@@ -690,6 +826,118 @@ fn list_area<V: 'static>(
             (hunk_rows.len() > 1)
                 .then(|| hunk_strip(scrolls.clone(), hunk_rows.clone(), diff.rows().len())),
         )
+        .when(!selection.chosen.is_empty(), |area| {
+            // The band spans the rows but listens to nothing, so the rows under
+            // it still take the pointer; only the strip in the middle does.
+            area.child(
+                div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(selection_strip(
+                        &selection,
+                        sources.gutter.on_action.clone(),
+                        cx,
+                    )),
+            )
+        })
+}
+
+/// Lets a press go when the button is released, wherever it is released, and
+/// forgets an older press before a new one reaches the gutters: the window's
+/// listeners run before those of the rows.
+fn drag_ends_on_release(window: &mut Window, drag: &Drag) {
+    let released = drag.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, _, _, _| {
+        if event.button == MouseButton::Left {
+            released.set(None);
+        }
+    });
+    let pressed = drag.clone();
+    window.on_mouse_event(move |event: &MouseDownEvent, _, _, _| {
+        if event.button == MouseButton::Left {
+            pressed.set(None);
+        }
+    });
+}
+
+/// The strip over the rows while lines are chosen: what is chosen, a button
+/// per thing the choice may do, and the close button that forgets the choice.
+/// The strip itself takes the pointer back, since the strip's parent lets it
+/// pass through to the rows.
+fn selection_strip<V: 'static>(
+    selection: &LineSelections,
+    on_action: OnAction<V>,
+    cx: &Context<V>,
+) -> Stateful<Div> {
+    let mut buttons: Vec<AnyElement> = Vec::new();
+    match &selection.ops {
+        Ok(ops) => {
+            if ops.stage {
+                buttons.push(
+                    theme::button(
+                        "stage-lines",
+                        "Stage lines",
+                        true,
+                        action_listener(DiffAction::StageLines, on_action.clone(), cx),
+                    )
+                    .into_any_element(),
+                );
+            }
+            if ops.unstage {
+                buttons.push(
+                    theme::button(
+                        "unstage-lines",
+                        "Unstage lines",
+                        true,
+                        action_listener(DiffAction::UnstageLines, on_action.clone(), cx),
+                    )
+                    .into_any_element(),
+                );
+            }
+            if ops.discard {
+                buttons.push(
+                    theme::button(
+                        "discard-lines",
+                        "Discard\u{2026}",
+                        false,
+                        action_listener(DiffAction::DiscardLines, on_action.clone(), cx),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        Err(why) if !why.is_empty() => buttons.push(theme::hint(why.clone()).into_any_element()),
+        Err(_) => {}
+    }
+    div()
+        .id("selection-strip")
+        .h(px(STRIP_HEIGHT))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .pl(px(10.0))
+        .pr(px(4.0))
+        .rounded(px(STRIP_HEIGHT / 2.0))
+        .bg(theme::topbar())
+        .border_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme::text())
+                .child(selection.chosen.describe()),
+        )
+        .children(buttons)
+        .child(theme::tab_button(
+            "selection-close",
+            "\u{00d7}",
+            action_listener(DiffAction::ClearSelection, on_action, cx),
+        ))
 }
 
 /// The narrow strip on the right edge of the rows: one mark per hunk at the
@@ -799,19 +1047,95 @@ fn failure_state<V: 'static>(failure: &str, on_action: OnAction<V>, cx: &Context
     ])
 }
 
-/// One row of the patch: a hunk header, a unified line, or a split pair.
-fn diff_row(row: &DiffRow, paint: &Paint, index: usize) -> Div {
+/// One row of the patch: a hunk header, a unified line, or a split pair. A row
+/// that shows a change line takes the press on its gutter that chooses the
+/// line, and — while a press is held — reports the rows the pointer moves
+/// over, so the selection grows to them.
+fn diff_row<V: 'static>(
+    row: &DiffRow,
+    paint: &Paint,
+    index: usize,
+    gutter: &Gutter<V>,
+    cx: &mut Context<V>,
+) -> AnyElement {
     if let Some(header) = &row.header {
-        return hunk_header_row(header);
+        return hunk_header_row(header, row.hunk, paint, gutter, cx).into_any_element();
     }
     match &row.right {
-        Some(right) => split_row(&row.left, right, paint, index),
-        None => line_row(&row.left, paint, index),
+        Some(right) => split_row(row, right, paint, index, gutter, cx).into_any_element(),
+        None => line_row(row, paint, index, gutter, cx).into_any_element(),
     }
 }
 
-/// The `@@ … @@` line between hunks, set off on the panel color.
-fn hunk_header_row(header: &str) -> Div {
+/// The change line the cell of `side` at the row shows, as
+/// [`DiffView::selectable`] names it, for the renderer to know whether a press
+/// on the cell's gutter chooses anything.
+fn change_line(row: &DiffRow, side: usize) -> Option<usize> {
+    let cell = row
+        .right
+        .as_ref()
+        .filter(|_| side == 1)
+        .unwrap_or(&row.left);
+    let change = match side {
+        1 => matches!(cell.kind, DiffCellKind::Added | DiffCellKind::Modified),
+        _ => matches!(
+            cell.kind,
+            DiffCellKind::Added | DiffCellKind::Deleted | DiffCellKind::Modified
+        ),
+    };
+    change.then_some(row.lines[side]).flatten()
+}
+
+/// The `@@ … @@` line between hunks, set off on the panel color, with the
+/// buttons that act on the hunk below it when the comparison allows anything.
+fn hunk_header_row<V: 'static>(
+    header: &str,
+    hunk: usize,
+    paint: &Paint,
+    gutter: &Gutter<V>,
+    cx: &mut Context<V>,
+) -> Div {
+    let on_action = gutter.on_action.clone();
+    let mut buttons: Vec<AnyElement> = Vec::new();
+    let live = paint.selection.ops.is_ok();
+    if let Ok(ops) = &paint.selection.ops {
+        if ops.stage {
+            buttons.push(
+                hunk_button(
+                    ("hunk-stage", hunk),
+                    "Stage hunk",
+                    DiffAction::StageHunk(hunk),
+                    gutter,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if ops.unstage {
+            buttons.push(
+                hunk_button(
+                    ("hunk-unstage", hunk),
+                    "Unstage hunk",
+                    DiffAction::UnstageHunk(hunk),
+                    gutter,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if ops.discard {
+            buttons.push(
+                hunk_button(
+                    ("hunk-discard", hunk),
+                    "Discard\u{2026}",
+                    DiffAction::DiscardHunk(hunk),
+                    gutter,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+    }
     div()
         .h(px(LINE_HEIGHT))
         .w_full()
@@ -820,17 +1144,135 @@ fn hunk_header_row(header: &str) -> Div {
         .items_center()
         .overflow_hidden()
         .bg(theme::surface())
-        .px(px(12.0))
-        .font_family(MONO.to_string())
-        .text_size(px(FONT_SIZE - 1.0))
-        .text_color(theme::text_faint())
-        .child(div().min_w(px(0.0)).truncate().child(header.to_string()))
+        .pl(px(12.0))
+        .pr(px(6.0))
+        .child(
+            div()
+                .id(("hunk-select", hunk))
+                .min_w(px(0.0))
+                .truncate()
+                .font_family(MONO.to_string())
+                .text_size(px(FONT_SIZE - 1.0))
+                .text_color(theme::text_faint())
+                .when(live, |text| {
+                    text.cursor_pointer()
+                        .hover(|text| text.text_color(theme::text_muted()))
+                        .on_click(action_listener(
+                            DiffAction::SelectHunk(hunk),
+                            on_action.clone(),
+                            cx,
+                        ))
+                })
+                .child(header.to_string()),
+        )
+        .children(buttons)
+}
+
+/// A small button of a hunk header: a label in the UI font, 16px high so it
+/// fits the row, bordered and muted until hovered.
+fn hunk_button<V: 'static>(
+    id: (&'static str, usize),
+    label: &'static str,
+    action: DiffAction,
+    gutter: &Gutter<V>,
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .ml(px(6.0))
+        .h(px(16.0))
+        .px(px(5.0))
+        .flex()
+        .items_center()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::topbar())
+        .text_size(px(10.0))
+        .line_height(px(12.0))
+        .text_color(theme::text_muted())
+        .cursor_pointer()
+        .hover(|button| button.bg(theme::hover()).text_color(theme::text()))
+        .on_click(action_listener(action, gutter.on_action.clone(), cx))
+        .child(label)
+}
+
+/// The listener of a gutter that chooses a line: the press chooses, toggles
+/// or grows the selection, and remembers the row until the release so the
+/// rows the pointer crosses meanwhile grow the selection to them.
+fn press<V: 'static>(
+    row: usize,
+    side: usize,
+    gutter: &Gutter<V>,
+    cx: &mut Context<V>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let pressed = gutter.drag.clone();
+    let on_action = gutter.on_action.clone();
+    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+        let (extend, toggle) = line_click(event);
+        pressed.set(Some((row, side)));
+        on_action(
+            view,
+            DiffAction::SelectLine {
+                row,
+                side,
+                extend,
+                toggle,
+            },
+            window,
+            cx,
+        )
+    })
+}
+
+/// The listener of a row that grows the selection to it while a press that
+/// chose a line is held and the pointer crosses the row.
+fn drag_over<V: 'static>(
+    row: usize,
+    side: usize,
+    gutter: &Gutter<V>,
+    cx: &mut Context<V>,
+) -> impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static {
+    let held = gutter.drag.clone();
+    let on_action = gutter.on_action.clone();
+    cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if held.get().is_some_and(|(anchor, _)| anchor != row) {
+            on_action(view, DiffAction::ExtendLine { row, side }, window, cx);
+        }
+    })
+}
+
+/// Whether the cell of `side` shows a line a press on its gutter may choose:
+/// a change line, in a comparison something can be done with lines.
+fn selectable(paint: &Paint, row: &DiffRow, side: usize) -> bool {
+    paint.selection.ops.is_ok() && change_line(row, side).is_some()
+}
+
+/// Whether the cell of `side` shows one of the chosen lines.
+fn chosen(paint: &Paint, row: &DiffRow, side: usize) -> bool {
+    change_line(row, side).is_some_and(|line| paint.selection.chosen.contains(row.hunk, line))
 }
 
 /// A unified row: both line numbers, the marker and the line, with its change
-/// color on the left edge and the background — never color alone.
-fn line_row(cell: &DiffCell, paint: &Paint, index: usize) -> Div {
+/// color on the left edge and the background — never color alone. A change
+/// line's gutter takes the press that chooses it, and the row reports the
+/// pointer crossing it while such a press is held.
+fn line_row<V: 'static>(
+    row: &DiffRow,
+    paint: &Paint,
+    index: usize,
+    gutter: &Gutter<V>,
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    let cell = &row.left;
+    let selectable = selectable(paint, row, 0);
+    let chosen = chosen(paint, row, 0);
     div()
+        .id(("diff-row", index))
         .h(px(LINE_HEIGHT))
         .w_full()
         .flex()
@@ -845,20 +1287,45 @@ fn line_row(cell: &DiffCell, paint: &Paint, index: usize) -> Div {
                     .border_color(cell_color(cell.kind))
             },
         )
+        .when(chosen, |row| {
+            row.bg(theme::selection().opacity(0.45))
+                .border_color(theme::accent())
+        })
+        .child(
+            number_cell(
+                ("diff-number", index * 2),
+                cell.numbers.first().copied().flatten(),
+                paint.number_width,
+                chosen,
+            )
+            .when(selectable, |number| {
+                number
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, press(index, 0, gutter, cx))
+            }),
+        )
+        .when(selectable, |row| {
+            row.on_mouse_move(drag_over(index, 0, gutter, cx))
+        })
         .child(number_cell(
-            cell.numbers.first().copied().flatten(),
-            paint.number_width,
-        ))
-        .child(number_cell(
+            ("diff-number", index * 2 + 1),
             cell.numbers.get(1).copied().flatten(),
             paint.number_width,
+            false,
         ))
         .child(marker_cell(cell))
         .child(text_cell(cell, paint, index, 0))
 }
 
 /// A side-by-side row: the old side and the new one, with a hairline between.
-fn split_row(left: &DiffCell, right: &DiffCell, paint: &Paint, index: usize) -> Div {
+fn split_row<V: 'static>(
+    row: &DiffRow,
+    right: &DiffCell,
+    paint: &Paint,
+    index: usize,
+    gutter: &Gutter<V>,
+    cx: &mut Context<V>,
+) -> Div {
     div()
         .h(px(LINE_HEIGHT))
         .w_full()
@@ -866,15 +1333,29 @@ fn split_row(left: &DiffCell, right: &DiffCell, paint: &Paint, index: usize) -> 
         .flex_row()
         .items_center()
         .overflow_hidden()
-        .child(half(left, paint, index, 0))
+        .child(half(row, &row.left, paint, index, 0, gutter, cx))
         .child(div().flex_none().w(px(1.0)).h_full().bg(theme::border()))
-        .child(half(right, paint, index, 1))
+        .child(half(row, right, paint, index, 1, gutter, cx))
 }
 
 /// One side of a split row, sized to exactly half the row so the two sides
-/// always line up. `side` is `0` for the old one and `1` for the new one.
-fn half(cell: &DiffCell, paint: &Paint, index: usize, side: usize) -> Div {
+/// always line up. `side` is `0` for the old one and `1` for the new one; the
+/// gutter of a change line chooses it.
+fn half<V: 'static>(
+    row: &DiffRow,
+    cell: &DiffCell,
+    paint: &Paint,
+    index: usize,
+    side: usize,
+    gutter: &Gutter<V>,
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    let selectable = selectable(paint, row, side);
+    let chosen = chosen(paint, row, side);
+    let numbers = cell.numbers.first().copied().flatten();
+    let width = paint.number_width;
     div()
+        .id(("diff-half", index * 2 + side))
         .h_full()
         .flex_grow(1.0)
         .flex_basis(px(0.0))
@@ -893,25 +1374,47 @@ fn half(cell: &DiffCell, paint: &Paint, index: usize, side: usize) -> Div {
                     .border_color(cell_color(cell.kind))
             },
         )
+        .when(chosen, |side| {
+            side.bg(theme::selection().opacity(0.45))
+                .border_color(theme::accent())
+        })
         .child(number_cell(
-            cell.numbers.first().copied().flatten(),
-            paint.number_width,
+            ("diff-number", index * 2 + side),
+            numbers,
+            width,
+            chosen,
         ))
+        .when(selectable, |half| {
+            half.on_mouse_down(MouseButton::Left, press(index, side, gutter, cx))
+                .on_mouse_move(drag_over(index, side, gutter, cx))
+        })
         .child(marker_cell(cell))
         .child(text_cell(cell, paint, index, side))
 }
 
-/// A line-number cell: the right-aligned digits of one side, or blank.
-fn number_cell(number: Option<u32>, width: f32) -> Div {
+/// A line-number cell: the right-aligned digits of one side, or blank; filled
+/// with the selection color while its line is chosen.
+fn number_cell(
+    id: (&'static str, usize),
+    number: Option<u32>,
+    width: f32,
+    chosen: bool,
+) -> Stateful<Div> {
     div()
+        .id(id)
         .flex_none()
         .w(px(width))
+        .h_full()
         .px(px(NUMBER_PADDING))
         .flex()
+        .items_center()
         .justify_end()
         .font_family(MONO.to_string())
         .text_size(px(FONT_SIZE - 1.0))
-        .text_color(theme::text_faint())
+        .when(chosen, |cell| {
+            cell.bg(theme::selection()).text_color(theme::text())
+        })
+        .when(!chosen, |cell| cell.text_color(theme::text_faint()))
         .child(number.map_or(String::new(), |number| number.to_string()))
 }
 
@@ -1340,6 +1843,7 @@ fn count_text(text: String, color: Hsla) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Modifiers;
 
     fn cell(text: &str, inline: &[(usize, usize)]) -> DiffCell {
         DiffCell {
@@ -1362,6 +1866,7 @@ mod tests {
         DiffRow {
             hunk: 0,
             header: None,
+            lines: [None, None],
             left,
             right,
         }
@@ -1778,18 +2283,21 @@ mod tests {
         let unified = DiffRow {
             hunk: 0,
             header: None,
+            lines: [Some(0), None],
             left: added.clone(),
             right: None,
         };
         let continued = DiffRow {
             hunk: 0,
             header: None,
+            lines: [Some(0), None],
             left: carried,
             right: None,
         };
         let paired = DiffRow {
             hunk: 0,
             header: None,
+            lines: [Some(0), Some(1)],
             left: modified.clone(),
             right: Some(modified),
         };
@@ -1804,5 +2312,108 @@ mod tests {
         assert_eq!(unified, 40.0 * 2.0 + MARKER_WIDTH + 80.0 + TEXT_PADDING);
         let split = content_width(DiffLayout::SideBySide, 40.0, 10, 8.0);
         assert_eq!(split, (40.0 + MARKER_WIDTH + 80.0 + TEXT_PADDING) * 2.0);
+    }
+
+    /// A press on a gutter, with the modifiers held.
+    fn press(modifiers: Modifiers) -> MouseDownEvent {
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(0.0), px(0.0)),
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }
+    }
+
+    #[test]
+    fn a_press_names_its_line_by_side_and_change() {
+        let mut added = cell("+one", &[]);
+        added.kind = DiffCellKind::Added;
+        let mut deleted = cell("-one", &[]);
+        deleted.kind = DiffCellKind::Deleted;
+        let mut modified = cell("one", &[]);
+        modified.kind = DiffCellKind::Modified;
+        // A unified addition keeps its line in the left cell.
+        let unified = DiffRow {
+            hunk: 0,
+            header: None,
+            lines: [Some(3), None],
+            left: added.clone(),
+            right: None,
+        };
+        assert_eq!(change_line(&unified, 0), Some(3));
+        assert_eq!(change_line(&unified, 1), None, "no right line in unified");
+        // Split: a deletion is on the left only, an addition on the right only,
+        // a modification on both.
+        let split = DiffRow {
+            hunk: 0,
+            header: None,
+            lines: [Some(1), Some(2)],
+            left: deleted.clone(),
+            right: Some(added.clone()),
+        };
+        assert_eq!(change_line(&split, 0), Some(1));
+        assert_eq!(change_line(&split, 1), Some(2));
+        let pair = DiffRow {
+            hunk: 0,
+            header: None,
+            lines: [Some(1), Some(2)],
+            left: modified.clone(),
+            right: Some(modified),
+        };
+        assert_eq!(change_line(&pair, 0), Some(1));
+        assert_eq!(change_line(&pair, 1), Some(2));
+        // A deletion on the right names nothing, nor does a context line.
+        let wrong_side = DiffRow {
+            hunk: 0,
+            header: None,
+            lines: [None, Some(2)],
+            left: cell("one", &[]),
+            right: Some(deleted),
+        };
+        assert_eq!(change_line(&wrong_side, 1), None);
+        assert_eq!(change_line(&wrong_side, 0), None);
+        assert_eq!(change_line(&unified_with_context(), 0), None);
+    }
+
+    fn unified_with_context() -> DiffRow {
+        DiffRow {
+            hunk: 0,
+            header: None,
+            lines: [Some(0), None],
+            left: cell(" one", &[]),
+            right: None,
+        }
+    }
+
+    #[test]
+    fn shift_extends_and_the_platform_modifier_toggles() {
+        assert_eq!(line_click(&press(Modifiers::default())), (false, false));
+        assert_eq!(
+            line_click(&press(Modifiers {
+                shift: true,
+                ..Default::default()
+            })),
+            (true, false)
+        );
+        let toggle = if cfg!(target_os = "macos") {
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            }
+        } else {
+            Modifiers {
+                control: true,
+                ..Default::default()
+            }
+        };
+        assert_eq!(line_click(&press(toggle)), (false, true));
+        assert_eq!(
+            line_click(&press(Modifiers {
+                shift: true,
+                ..toggle
+            })),
+            (true, true)
+        );
     }
 }

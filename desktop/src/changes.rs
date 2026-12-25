@@ -154,6 +154,16 @@ fn header(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
                 cx.listener(|view, _, _, cx| view.untrack_selected(cx)),
             )
         }))
+        // Discard asks first; the word is a danger's color because what it
+        // throws away is only in the working tree.
+        .children(session.can_discard_selected().then(|| {
+            details::small_button(
+                "discard-selected",
+                "Discard\u{2026}",
+                cx.listener(|view, _, _, cx| view.discard_files(cx)),
+            )
+            .text_color(theme::danger())
+        }))
         .children(ignore_button(
             view,
             session.can_ignore_selected(),

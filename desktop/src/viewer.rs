@@ -45,6 +45,7 @@ fn patch_column(
     let input = session.find_input().clone();
     let find_focus = view.find_focus();
     let rows = view.rows_source();
+    let lines = view.lines_source();
     let on_action = |view: &mut Workspace,
                      action: DiffAction,
                      _: &mut Window,
@@ -70,7 +71,7 @@ fn patch_column(
             .size_full(),
         )
         .child(diff_view::render_diff(
-            &diff, &scrolls, window, rows, on_action, cx,
+            &diff, &scrolls, window, lines, rows, on_action, cx,
         ))
         .when(find_open, |this| {
             let field = text_input::render_input(

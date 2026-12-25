@@ -1,0 +1,497 @@
+//! What a destructive operation asks before it runs.
+//!
+//! A discard and a restore are the two operations whose result cannot be found
+//! again in the index, so the client shows what is about to happen and waits.
+//! Everything a dialog needs is decided here, as plain data: the title, the
+//! lines it lists, the word on its confirming button, and whether the button
+//! should look dangerous. Nothing here runs Git, and cancelling is the default
+//! in the renderer — this model only ever describes.
+
+use std::path::PathBuf;
+
+use pitui_core::{CommitHash, GitPath};
+use pitui_git::desktop::discard::RestoreTarget;
+
+use crate::state::{display_path, plural};
+
+/// What the user is asked to agree to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfirmKind {
+    /// The chosen lines of one file go back to what the index holds.
+    DiscardLines {
+        path: GitPath,
+        lines: usize,
+        hunks: usize,
+    },
+    /// Tracked paths go back to the index and untracked ones leave the working
+    /// tree.
+    DiscardFiles {
+        tracked: Vec<GitPath>,
+        untracked: Vec<GitPath>,
+    },
+    /// Paths take the content a commit holds.
+    RestoreFiles {
+        paths: Vec<GitPath>,
+        oid: CommitHash,
+        subject: String,
+        target: RestoreTarget,
+    },
+}
+
+/// One line of the dialog: a path, what will happen to it, or a sentence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Line {
+    /// A path the index holds, whose changes are discarded.
+    Tracked(GitPath),
+    /// A path the index does not hold, which leaves the working tree.
+    Untracked(GitPath),
+    /// A path a restore writes.
+    Path(GitPath),
+    /// Something the user should read before agreeing.
+    Note(String),
+}
+
+/// A destructive operation waiting for the user's answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Confirmation {
+    kind: ConfirmKind,
+    backup: Option<PathBuf>,
+}
+
+/// What a restore writes, by target.
+const TARGET_WORKTREE: &str = "Only the working tree is written; the index keeps its version.";
+const TARGET_INDEX: &str = "Only the index is written; the working tree keeps its version.";
+const TARGET_BOTH: &str = "The index and the working tree are written.";
+
+/// Where the content that leaves the working tree can be found again.
+const UNTRACKED_SAVED: &str = "Untracked files are moved into the backup folder, not deleted.";
+/// The only warning there is when nothing is copied away.
+const NOTHING_SAVED: &str = "Nothing is saved: the discarded content cannot be recovered.";
+/// The index has no bytes of its own, so a restore of only the index copies
+/// nothing even when a backup folder was named.
+const INDEX_NOTHING_SAVED: &str = "The working tree is not written, so no file is copied.";
+/// What an index restore overwrites that no reference holds.
+const STAGED_LOST: &str = "Staged changes that were never committed are lost.";
+
+impl Confirmation {
+    /// The question about `kind`, with the directory a backup is saved in when
+    /// one is made.
+    pub fn new(kind: ConfirmKind, backup: Option<PathBuf>) -> Self {
+        Self { kind, backup }
+    }
+
+    /// The title of the dialog: what would happen, and to how much.
+    pub fn title(&self) -> String {
+        match &self.kind {
+            ConfirmKind::DiscardLines { path, lines, .. } => {
+                format!("Discard {lines} line{} of {path}?", plural(*lines))
+            }
+            ConfirmKind::DiscardFiles { tracked, untracked } => {
+                match (tracked.len(), untracked.len()) {
+                    (_, 0) => format!(
+                        "Discard changes in {} path{}?",
+                        tracked.len(),
+                        plural(tracked.len())
+                    ),
+                    (0, _) => format!(
+                        "Remove {} untracked file{}?",
+                        untracked.len(),
+                        plural(untracked.len())
+                    ),
+                    (changed, removed) => format!(
+                        "Discard changes in {changed} path{} and remove {removed} untracked file{}?",
+                        plural(changed),
+                        plural(removed)
+                    ),
+                }
+            }
+            ConfirmKind::RestoreFiles { paths, oid, .. } => format!(
+                "Restore {} path{} from {}?",
+                paths.len(),
+                plural(paths.len()),
+                oid.short()
+            ),
+        }
+    }
+
+    /// The body of the dialog: what it touches, then what the user should know
+    /// before agreeing.
+    pub fn lines(&self) -> Vec<Line> {
+        match &self.kind {
+            ConfirmKind::DiscardLines { .. } => self.notes(),
+            ConfirmKind::DiscardFiles { tracked, untracked } => {
+                let mut lines = Vec::new();
+                for path in tracked {
+                    push_once(&mut lines, Line::Tracked(path.clone()));
+                }
+                for path in untracked {
+                    push_once(&mut lines, Line::Untracked(path.clone()));
+                }
+                if !untracked.is_empty() && self.backup.is_some() {
+                    lines.push(Line::Note(UNTRACKED_SAVED.to_string()));
+                }
+                lines.extend(self.notes());
+                lines
+            }
+            ConfirmKind::RestoreFiles { paths, target, .. } => {
+                let mut lines = Vec::new();
+                for path in paths {
+                    push_once(&mut lines, Line::Path(path.clone()));
+                }
+                lines.push(Line::Note(target_note(*target).to_string()));
+                if matches!(target, RestoreTarget::Index | RestoreTarget::Both) {
+                    lines.push(Line::Note(STAGED_LOST.to_string()));
+                }
+                lines.extend(self.notes());
+                lines
+            }
+        }
+    }
+
+    /// The warnings that close the dialog: where a copy is, or that there is
+    /// none. Only the working tree has bytes that exist nowhere else, so a
+    /// restore of the index alone copies nothing and says so.
+    fn notes(&self) -> Vec<Line> {
+        let copied = !matches!(
+            &self.kind,
+            ConfirmKind::RestoreFiles {
+                target: RestoreTarget::Index,
+                ..
+            }
+        );
+        vec![Line::Note(match (&self.backup, copied) {
+            (Some(dir), true) => {
+                format!(
+                    "A copy of every discarded file is saved in {}.",
+                    display_path(dir)
+                )
+            }
+            (None, _) => NOTHING_SAVED.to_string(),
+            (Some(_), false) => INDEX_NOTHING_SAVED.to_string(),
+        })]
+    }
+
+    /// The word on the button that goes ahead.
+    pub fn confirm_label(&self) -> &'static str {
+        match &self.kind {
+            ConfirmKind::DiscardLines { .. } => "Discard",
+            ConfirmKind::DiscardFiles { tracked, .. } if tracked.is_empty() => "Remove",
+            ConfirmKind::DiscardFiles { .. } => "Discard",
+            ConfirmKind::RestoreFiles { .. } => "Restore",
+        }
+    }
+
+    /// What a restore writes; `None` for a discard.
+    pub fn restore_target(&self) -> Option<RestoreTarget> {
+        match &self.kind {
+            ConfirmKind::RestoreFiles { target, .. } => Some(*target),
+            _ => None,
+        }
+    }
+
+    /// Changes what the restore writes; `true` when it changed. A discard has
+    /// no target, so nothing changes there.
+    pub fn set_restore_target(&mut self, target: RestoreTarget) -> bool {
+        let ConfirmKind::RestoreFiles {
+            target: current, ..
+        } = &mut self.kind
+        else {
+            return false;
+        };
+        if *current == target {
+            return false;
+        }
+        *current = target;
+        true
+    }
+
+    /// Whether the operation throws content away, which the renderer colours as
+    /// a danger.
+    pub fn is_discard(&self) -> bool {
+        matches!(
+            self.kind,
+            ConfirmKind::DiscardLines { .. } | ConfirmKind::DiscardFiles { .. }
+        )
+    }
+}
+
+/// What the target of a restore writes.
+fn target_note(target: RestoreTarget) -> &'static str {
+    match target {
+        RestoreTarget::Worktree => TARGET_WORKTREE,
+        RestoreTarget::Index => TARGET_INDEX,
+        RestoreTarget::Both => TARGET_BOTH,
+    }
+}
+
+/// The path a line names, if it names one.
+fn line_path(line: &Line) -> Option<&GitPath> {
+    match line {
+        Line::Tracked(path) | Line::Untracked(path) | Line::Path(path) => Some(path),
+        Line::Note(_) => None,
+    }
+}
+
+/// Appends a path line, unless the same path is listed already.
+fn push_once(lines: &mut Vec<Line>, line: Line) {
+    let Some(path) = line_path(&line) else {
+        lines.push(line);
+        return;
+    };
+    if !lines.iter().any(|other| line_path(other) == Some(path)) {
+        lines.push(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OID: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d";
+
+    fn git_path(path: &str) -> GitPath {
+        GitPath::from(path)
+    }
+
+    fn oid() -> CommitHash {
+        CommitHash(OID.to_string())
+    }
+
+    fn backup() -> PathBuf {
+        PathBuf::from("/Users/me/.local/share/pitui/backups")
+    }
+
+    fn discard_lines(backup: Option<PathBuf>) -> Confirmation {
+        Confirmation::new(
+            ConfirmKind::DiscardLines {
+                path: git_path("src/main.rs"),
+                lines: 3,
+                hunks: 2,
+            },
+            backup,
+        )
+    }
+
+    fn discard_files(
+        tracked: &[&str],
+        untracked: &[&str],
+        backup: Option<PathBuf>,
+    ) -> Confirmation {
+        Confirmation::new(
+            ConfirmKind::DiscardFiles {
+                tracked: tracked.iter().map(|path| git_path(path)).collect(),
+                untracked: untracked.iter().map(|path| git_path(path)).collect(),
+            },
+            backup,
+        )
+    }
+
+    fn restore(paths: &[&str], backup: Option<PathBuf>) -> Confirmation {
+        Confirmation::new(
+            ConfirmKind::RestoreFiles {
+                paths: paths.iter().map(|path| git_path(path)).collect(),
+                oid: oid(),
+                subject: "Add the thing".to_string(),
+                target: RestoreTarget::Worktree,
+            },
+            backup,
+        )
+    }
+
+    #[test]
+    fn a_discard_of_lines_asks_about_those_lines() {
+        let confirm = discard_lines(Some(backup()));
+        assert_eq!(confirm.title(), "Discard 3 lines of src/main.rs?");
+        assert_eq!(confirm.confirm_label(), "Discard");
+        assert!(confirm.is_discard());
+        assert_eq!(confirm.restore_target(), None);
+        let mut confirm = confirm;
+        assert!(!confirm.set_restore_target(RestoreTarget::Both));
+    }
+
+    #[test]
+    fn one_line_and_one_path_are_singular() {
+        let mut confirm = discard_lines(None);
+        confirm.kind = ConfirmKind::DiscardLines {
+            path: git_path("x.rs"),
+            lines: 1,
+            hunks: 1,
+        };
+        assert_eq!(confirm.title(), "Discard 1 line of x.rs?");
+        assert_eq!(
+            discard_files(&["x.rs"], &[], None).title(),
+            "Discard changes in 1 path?"
+        );
+        assert_eq!(
+            discard_files(&[], &["y.rs"], None).title(),
+            "Remove 1 untracked file?"
+        );
+        assert_eq!(
+            restore(&["x.rs"], None).title(),
+            "Restore 1 path from 1a2b3c4d?"
+        );
+    }
+
+    #[test]
+    fn a_discard_of_files_is_titled_by_what_it_touches() {
+        assert_eq!(
+            discard_files(&["a.rs", "b.rs"], &[], None).title(),
+            "Discard changes in 2 paths?"
+        );
+        assert_eq!(
+            discard_files(&[], &["notes.md", "a.png"], None).title(),
+            "Remove 2 untracked files?"
+        );
+        assert_eq!(
+            discard_files(&["a.rs"], &["notes.md", "a.png"], None).title(),
+            "Discard changes in 1 path and remove 2 untracked files?"
+        );
+        assert_eq!(
+            discard_files(&["a.rs"], &[], None).confirm_label(),
+            "Discard"
+        );
+        assert_eq!(
+            discard_files(&[], &["a.rs"], None).confirm_label(),
+            "Remove"
+        );
+        assert!(discard_files(&["a.rs"], &["b.rs"], None).is_discard());
+    }
+
+    #[test]
+    fn a_restore_is_titled_with_the_commit() {
+        let confirm = restore(&["a.rs", "b.rs", "c.rs"], None);
+        assert_eq!(confirm.title(), "Restore 3 paths from 1a2b3c4d?");
+        assert_eq!(confirm.confirm_label(), "Restore");
+        assert!(!confirm.is_discard());
+    }
+
+    #[test]
+    fn a_discard_of_lines_lists_nothing_but_the_notes() {
+        let confirm = discard_lines(Some(backup()));
+        assert_eq!(
+            confirm.lines(),
+            vec![Line::Note(
+                "A copy of every discarded file is saved in \
+                 /Users/me/.local/share/pitui/backups."
+                    .to_string()
+            )]
+        );
+        assert_eq!(
+            discard_lines(None).lines(),
+            vec![Line::Note(
+                "Nothing is saved: the discarded content cannot be recovered.".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_discard_of_files_lists_tracked_paths_before_untracked_ones() {
+        let confirm = discard_files(&["b.rs", "a.rs"], &["z.png", "y.md"], None);
+        assert_eq!(
+            confirm.lines(),
+            vec![
+                Line::Tracked(git_path("b.rs")),
+                Line::Tracked(git_path("a.rs")),
+                Line::Untracked(git_path("z.png")),
+                Line::Untracked(git_path("y.md")),
+                Line::Note(
+                    "Nothing is saved: the discarded content cannot be recovered.".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_path_is_listed_once() {
+        let confirm = discard_files(&["a.rs", "a.rs"], &["a.rs", "b.rs"], None);
+        assert_eq!(
+            confirm.lines(),
+            vec![
+                Line::Tracked(git_path("a.rs")),
+                Line::Untracked(git_path("b.rs")),
+                Line::Note(
+                    "Nothing is saved: the discarded content cannot be recovered.".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn untracked_files_are_said_to_be_saved_only_when_they_are() {
+        let saved = discard_files(&["a.rs"], &["b.rs"], Some(backup())).lines();
+        assert_eq!(
+            saved,
+            vec![
+                Line::Tracked(git_path("a.rs")),
+                Line::Untracked(git_path("b.rs")),
+                Line::Note(UNTRACKED_SAVED.to_string()),
+                Line::Note(
+                    "A copy of every discarded file is saved in \
+                     /Users/me/.local/share/pitui/backups."
+                        .to_string()
+                ),
+            ]
+        );
+        let unsaved = discard_files(&["a.rs"], &["b.rs"], None).lines();
+        assert_eq!(unsaved.len(), 3, "no word about a folder there is");
+        assert!(!unsaved.contains(&Line::Note(UNTRACKED_SAVED.to_string())));
+        // Tracked paths alone say nothing about untracked files.
+        let tracked = discard_files(&["a.rs"], &[], Some(backup())).lines();
+        assert!(!tracked.contains(&Line::Note(UNTRACKED_SAVED.to_string())));
+    }
+
+    #[test]
+    fn a_restore_lists_its_paths_then_what_is_written() {
+        let confirm = restore(&["a.rs", "b.rs"], None);
+        assert_eq!(
+            confirm.lines(),
+            vec![
+                Line::Path(git_path("a.rs")),
+                Line::Path(git_path("b.rs")),
+                Line::Note(TARGET_WORKTREE.to_string()),
+                Line::Note(
+                    "Nothing is saved: the discarded content cannot be recovered.".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_target_decides_what_the_restore_says_it_writes() {
+        let mut confirm = restore(&["a.rs"], Some(backup()));
+        assert_eq!(confirm.restore_target(), Some(RestoreTarget::Worktree));
+        assert_eq!(confirm.lines()[1], Line::Note(TARGET_WORKTREE.to_string()));
+        assert!(confirm.set_restore_target(RestoreTarget::Index));
+        assert_eq!(confirm.restore_target(), Some(RestoreTarget::Index));
+        assert_eq!(
+            confirm.lines(),
+            vec![
+                Line::Path(git_path("a.rs")),
+                Line::Note(TARGET_INDEX.to_string()),
+                Line::Note(STAGED_LOST.to_string()),
+                Line::Note(INDEX_NOTHING_SAVED.to_string()),
+            ],
+            "nothing is copied for the index alone, and what it held is gone"
+        );
+        assert!(confirm.set_restore_target(RestoreTarget::Both));
+        assert_eq!(confirm.lines()[1], Line::Note(TARGET_BOTH.to_string()));
+        assert_eq!(confirm.lines()[2], Line::Note(STAGED_LOST.to_string()));
+        assert_eq!(
+            confirm.lines()[3],
+            Line::Note(
+                "A copy of every discarded file is saved in \
+                 /Users/me/.local/share/pitui/backups."
+                    .to_string()
+            )
+        );
+        assert!(
+            !confirm.set_restore_target(RestoreTarget::Both),
+            "the same target again"
+        );
+        assert_eq!(
+            confirm.title(),
+            "Restore 1 path from 1a2b3c4d?",
+            "the title stays"
+        );
+    }
+}

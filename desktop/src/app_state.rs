@@ -14,12 +14,13 @@ use gpui::{
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
-    CommitContext, CommitError, CommitReport, DiffEnd, HistoryPage, discovery::Repository,
+    CommitContext, CommitError, CommitReport, DiffEnd, HistoryPage, discard::RestoreTarget,
+    discovery::Repository, select::SelectionSide,
 };
 
 use crate::diff_state::{DiffOptions, DiffTarget, PatchRequest};
 use crate::diff_view::DiffScrolls;
-use crate::drafts::Drafts;
+use crate::drafts::{self, Drafts};
 use crate::file_tree::{FileSort, FileView};
 use crate::git_io;
 use crate::manager::Manager;
@@ -27,7 +28,7 @@ use crate::manager_window::ManagerWindow;
 use crate::search_state::{SEARCH_LIMIT, SearchEdit, SearchField, SearchRequest};
 use crate::state::{
     self, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind, Outcome,
-    PageRequest, Pane, Session,
+    PageRequest, Pane, Session, display_path,
 };
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
 use crate::text_input::{Key, Outcome as EditOutcome};
@@ -1437,9 +1438,11 @@ impl AppState {
         cx.notify();
     }
 
-    /// Escape closes the Ignore menu first, then the file filter, then the
-    /// find field, then clears the comparison, then a held preview, then the
-    /// notice, so one key steps back through whatever is on top.
+    /// Escape answers a waiting question with no first — nothing runs and the
+    /// chosen lines stay — then closes the Ignore menu, then the file filter,
+    /// then the find field, then clears the comparison, then a held preview,
+    /// then the chosen lines, then the notice, so one key steps back through
+    /// whatever is on top.
     pub(crate) fn escape(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
             return;
@@ -1449,11 +1452,13 @@ impl AppState {
             return;
         };
         let mut moved = false;
-        if session.set_ignore_open(false)
+        if session.cancel_confirm()
+            || session.set_ignore_open(false)
             || session.set_file_filter_open(false)
             || session.set_find_open(false)
             || session.clear_compare()
             || session.set_previewing(false)
+            || session.clear_selection()
         {
             moved = session
                 .selected_entry()
@@ -2038,6 +2043,154 @@ impl AppState {
         self.run_write_action(window, |session| session.toggle_stage_row(row), cx);
     }
 
+    /// Stages the change lines chosen in the patch on screen.
+    pub(crate) fn stage_lines(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::stage_lines, cx);
+    }
+
+    /// Unstages the change lines chosen in the patch on screen.
+    pub(crate) fn unstage_lines(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::unstage_lines, cx);
+    }
+
+    /// Asks before the change lines chosen in the patch on screen are discarded,
+    /// with a copy of them saved under the user's data directory when there is
+    /// one.
+    pub(crate) fn discard_lines(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let backup = self.backup_dir();
+        self.run_session_action(window, |session| session.discard_lines(backup), cx);
+    }
+
+    /// Asks before the marked or selected files lose what the working tree
+    /// holds, with a copy saved under the user's data directory when there is
+    /// one.
+    pub(crate) fn discard_files(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let backup = self.backup_dir();
+        self.run_session_action(window, move |session| session.discard_files(backup), cx);
+    }
+
+    /// Asks before `paths` take the content `oid` holds.
+    pub(crate) fn restore_files(
+        &mut self,
+        window: WindowId,
+        paths: Vec<GitPath>,
+        oid: CommitHash,
+        subject: String,
+        cx: &mut Context<Self>,
+    ) {
+        let backup = self.backup_dir();
+        self.run_session_action(
+            window,
+            move |session| session.restore_files(paths, oid, subject, backup),
+            cx,
+        );
+    }
+
+    /// Changes what the restore the dialog asks about writes.
+    pub(crate) fn set_restore_target(
+        &mut self,
+        window: WindowId,
+        target: RestoreTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(
+            window,
+            move |session| session.set_restore_target(target),
+            cx,
+        );
+    }
+
+    /// Runs the destructive operation the dialog asks about, and starts the
+    /// queue it joins.
+    pub(crate) fn confirm_pending(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_write_action(window, Session::confirm_pending, cx);
+    }
+
+    /// Closes the dialog without running what it asks about.
+    pub(crate) fn cancel_confirm(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_session_action(window, Session::cancel_confirm, cx);
+    }
+
+    /// Chooses the change line the cell of `side` at `row` shows; a shift-click
+    /// extends from the row clicked last and a command-click toggles.
+    pub(crate) fn select_line(
+        &mut self,
+        window: WindowId,
+        row: usize,
+        side: usize,
+        extend: bool,
+        toggle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(
+            window,
+            move |session| session.select_line(row, side, extend, toggle),
+            cx,
+        );
+    }
+
+    /// Adds every change line of `hunk` to the chosen lines.
+    pub(crate) fn select_hunk(&mut self, window: WindowId, hunk: usize, cx: &mut Context<Self>) {
+        self.run_session_action(window, move |session| session.select_hunk(hunk), cx);
+    }
+
+    /// Stages, unstages or discards every change line of `hunk` on its own; a
+    /// discard asks first, with a copy saved under the user's data directory
+    /// when there is one.
+    pub(crate) fn act_on_hunk(
+        &mut self,
+        window: WindowId,
+        hunk: usize,
+        side: SelectionSide,
+        cx: &mut Context<Self>,
+    ) {
+        let backup = (side == SelectionSide::Discard)
+            .then(|| self.backup_dir())
+            .flatten();
+        if side == SelectionSide::Discard {
+            self.run_session_action(
+                window,
+                move |session| session.act_on_hunk(hunk, side, backup),
+                cx,
+            );
+        } else {
+            self.run_write_action(
+                window,
+                move |session| session.act_on_hunk(hunk, side, None),
+                cx,
+            );
+        }
+    }
+
+    /// Forgets every chosen line.
+    pub(crate) fn clear_selection(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_session_action(window, Session::clear_selection, cx);
+    }
+
+    /// The directory the content a discard or a restore takes away is copied
+    /// into, under the user's data directory; `None` when there is none, and
+    /// then nothing is copied and the dialog says so.
+    pub(crate) fn backup_dir(&self) -> Option<PathBuf> {
+        drafts::data_local_dir().map(|dir| dir.join("pitui").join("backups"))
+    }
+
+    /// Runs one of the session's actions on the active tab and re-renders when
+    /// it changed something.
+    fn run_session_action(
+        &mut self,
+        window: WindowId,
+        action: impl FnOnce(&mut Session) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if !self.session_mut(tab).is_some_and(action) {
+            return;
+        }
+        cx.notify();
+    }
+
     /// Adds a rule of `kind` to `.gitignore` for the marked or selected files
     /// and closes the Ignore menu it was chosen from.
     pub(crate) fn ignore_selected(
@@ -2068,14 +2221,14 @@ impl AppState {
         cx.notify();
     }
 
-    /// Runs the queued write requests strictly one at a time, so Git never
-    /// sees two at once and the second runs against what the first left. Once
-    /// the last one settled the working tree is loaded again and what the
-    /// write did is shown as a notice; a failure keeps the banner up and
-    /// nothing further runs. A commit asked for while the writes ran waits
-    /// here too, and runs once they settled and the working tree is loaded —
-    /// a commit under way holds the queue back, since both change the index.
-    /// A tab closed meanwhile drops everything.
+    /// Runs the queued write jobs strictly one at a time, so Git never sees two
+    /// at once and the second runs against what the first left. Once the last
+    /// one settled the working tree is loaded again and what the write did is
+    /// shown as a notice, with the place the copy of what it took away is in; a
+    /// failure keeps the banner up and nothing further runs. A commit asked for
+    /// while the writes ran waits here too, and runs once they settled and the
+    /// working tree is loaded — a commit under way holds the queue back, since
+    /// both change the index. A tab closed meanwhile drops everything.
     fn pump_writes(&mut self, tab: TabId, cx: &mut Context<Self>) {
         let Some(session) = self.session_mut(tab) else {
             return;
@@ -2083,17 +2236,17 @@ impl AppState {
         let Some(root) = session.root().map(|root| root.to_path_buf()) else {
             return;
         };
-        let Some(request) = session.begin_write() else {
+        let Some(job) = session.begin_write() else {
             return;
         };
-        let task = cx.background_spawn(git_io::write(root, request.clone()));
+        let task = cx.background_spawn(git_io::run_write(root, job.clone()));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             _ = this.update(cx, |app, cx| {
                 if !app
                     .session_mut(tab)
-                    .is_some_and(|session| session.finish_write(&request, outcome))
+                    .is_some_and(|session| session.finish_write(&job, outcome))
                 {
                     return;
                 }
@@ -2109,9 +2262,15 @@ impl AppState {
                     // reads the index as the load reports it, not as it was
                     // before the writes landed.
                     app.load(tab, cx);
-                    let notice = app
-                        .session_mut(tab)
-                        .and_then(|session| session.take_write_notice());
+                    let notice = app.session_mut(tab).and_then(|session| {
+                        let notice = session.take_write_notice()?;
+                        Some(match session.take_backup_notice() {
+                            Some(backup) => {
+                                format!("{notice} A copy is in {}.", display_path(&backup))
+                            }
+                            None => notice,
+                        })
+                    });
                     if let Some(session) = app.session_mut(tab)
                         && let Some(notice) = notice
                     {

@@ -2,28 +2,33 @@
 //!
 //! Every call blocks on child processes, so they are handed to
 //! [`gpui::AppContext::background_spawn`] and never run on the UI thread. Every
-//! call reads except [`write`] and [`commit`], the two entry points that change
-//! a repository: the former runs the requests the session queued and nothing
+//! call reads except [`run_write`] and [`commit`], the two entry points that
+//! change a repository: the former runs the jobs the session queued and nothing
 //! else, the latter commits the index with the message the user finished.
 
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
 
 use pitui_core::CommitHash;
 use pitui_git::GitFailure;
 use pitui_git::desktop::{
     CommitContext, CommitError, CommitReport, CommitRequest, Comparison, Details, DiffEnd,
     HistoryPage, InitError, InitOptions, InitReport, MAX_PATCH_BYTES, PatchOptions, PatchText,
-    RepoSummary, ScanError, ScanLimits, ScanOutcome, Snapshot, WriteReport, WriteRequest,
+    RepoSummary, ScanError, ScanLimits, ScanOutcome, Snapshot, discard,
     discovery::Repository,
     search::{SearchError, SearchOutcome, SearchQuery},
+    select,
 };
+
+/// Why a selection of lines was not applied, as [`WriteFailure::Selection`]
+/// carries it.
+use pitui_git::desktop::select::SelectionError;
 
 /// The patch queries of `pitui_git::desktop::patch`, under a name of their
 /// own so the wrapper below can keep the obvious one.
 use pitui_git::desktop::patch as patches;
 
 use crate::diff_state::PatchRequest;
-use crate::state::{LoadRequest, PageRequest};
+use crate::state::{LoadRequest, PageRequest, WriteJob};
 
 /// Resolves the repository and worktree identity of `cwd`; see
 /// [`pitui_git::desktop::discovery::discover`].
@@ -53,12 +58,95 @@ pub async fn load(request: LoadRequest) -> Result<Snapshot, GitFailure> {
     }
 }
 
-/// The one write entry point of the client: [`pitui_git::desktop::write`] on
-/// the worktree at `root`. Every path of the request was pre-checked and
-/// reaches Git as NUL-separated raw bytes on stdin, never as a shell string,
-/// so no file name can act as a pattern or an option.
-pub async fn write(root: PathBuf, request: WriteRequest) -> Result<WriteReport, GitFailure> {
-    pitui_git::desktop::write(&root, &request)
+/// What a write could not do: a Git that failed, or a selection of lines that
+/// could not be applied as it was chosen.
+///
+/// A selection that failed inside its own Git call stays a selection failure:
+/// the lines were what was refused, not the command, and the session clears
+/// what the user chose by whether it was the file that moved under them.
+#[derive(Debug)]
+pub enum WriteFailure {
+    /// The request reached Git and Git refused it.
+    Git(GitFailure),
+    /// The lines were refused before or by `git apply`.
+    Selection(SelectionError),
+}
+
+impl fmt::Display for WriteFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Git(failure) => write!(formatter, "{failure}"),
+            Self::Selection(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for WriteFailure {}
+
+impl From<GitFailure> for WriteFailure {
+    /// A Git that could not be run at all is reported as what it said.
+    fn from(failure: GitFailure) -> Self {
+        Self::Git(failure)
+    }
+}
+
+impl From<SelectionError> for WriteFailure {
+    /// The lines were what was refused, whatever Git said about them.
+    fn from(error: SelectionError) -> Self {
+        Self::Selection(error)
+    }
+}
+
+/// What a write did, as the status bar tells it: the sentence the operation
+/// reported and, when content was copied away first, where that copy is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WriteOutcome {
+    /// The sentence the operation reports, shown as it is.
+    pub message: String,
+    /// The file or directory the discarded content was copied into.
+    pub backup: Option<PathBuf>,
+}
+
+/// The one write entry point of the client, on the worktree at `root`. A
+/// whole-file request is [`pitui_git::desktop::write`]; a request about lines
+/// is [`pitui_git::desktop::select::apply`], which reads the patch again,
+/// compares it with the fingerprint the view handed back and asks `git apply`
+/// to check the patch before anything is applied; a discard or a restore is
+/// [`pitui_git::desktop::discard`], which copies what it removes into `backup`
+/// first. Every path was pre-checked and reaches Git as NUL-separated raw
+/// bytes on stdin, never as a shell string, so no file name can act as a
+/// pattern or an option.
+pub async fn run_write(root: PathBuf, job: WriteJob) -> Result<WriteOutcome, WriteFailure> {
+    match job {
+        WriteJob::File(request) => {
+            let report = pitui_git::desktop::write(&root, &request)?;
+            Ok(WriteOutcome {
+                message: report.message,
+                backup: None,
+            })
+        }
+        WriteJob::Lines { request, backup } => {
+            let report = select::apply(&root, &request, backup.as_deref())?;
+            Ok(WriteOutcome {
+                message: report.message,
+                backup: report.backup,
+            })
+        }
+        WriteJob::Discard { request, backup } => {
+            let report = discard::discard(&root, &request, backup.as_deref())?;
+            Ok(WriteOutcome {
+                message: report.message,
+                backup: report.backup,
+            })
+        }
+        WriteJob::Restore { request, backup } => {
+            let report = discard::restore(&root, &request, backup.as_deref())?;
+            Ok(WriteOutcome {
+                message: report.message,
+                backup: report.backup,
+            })
+        }
+    }
 }
 
 /// What [`load_with_context`] brought back: the snapshot, and the commit

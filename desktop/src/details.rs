@@ -2,11 +2,13 @@
 //! or the files of a comparison, plus the splitter that sizes the pane.
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Div, DragMoveEvent, Entity,
-    FontWeight, Hsla, Pixels, Stateful, Window, div, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Div, DragMoveEvent, ElementId,
+    Entity, FontWeight, Hsla, Pixels, Stateful, Window, div, prelude::*, px,
 };
-use pitui_core::CommitHash;
+use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::{ChangeKind, Details, FileChange};
+
+use std::rc::Rc;
 
 use crate::state::{self, Copied, DetailsPage, Session};
 use crate::theme;
@@ -195,7 +197,7 @@ fn commit_content(
         message_section(&details.message).into_any_element(),
         people_section(details, own).into_any_element(),
         meta_section(&details.oid, refs, links).into_any_element(),
-        files_section(&details.files, "commit").into_any_element(),
+        files_section(&details.files, "commit", Some(restore_from(cx))).into_any_element(),
     ])
     .into_any_element()
 }
@@ -307,7 +309,7 @@ fn comparison_body(
             let count = comparison.files.len();
             scroll(vec![
                 comparison_summary(count).into_any_element(),
-                files_section(&comparison.files, "comparison").into_any_element(),
+                files_section(&comparison.files, "comparison", None).into_any_element(),
             ])
             .into_any_element()
         }
@@ -387,7 +389,7 @@ fn copied_label(copied: Option<Copied>) -> Option<Div> {
 
 /// A text button of the header; `theme::button` is taller than the strip.
 pub(crate) fn small_button(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -667,8 +669,29 @@ fn oid_cell(oid: &CommitHash) -> Div {
         .child(oid.0.clone())
 }
 
-/// The file list of a commit or a comparison, with status letters.
-pub(crate) fn files_section(files: &[FileChange], id: &'static str) -> Div {
+/// What a file row's Restore button reports the path to: the workspace, which
+/// asks before the path takes the content of the commit whose files are
+/// listed.
+pub(crate) type Restore = Rc<dyn Fn(&GitPath, &mut Window, &mut App) + 'static>;
+
+/// The Restore report of the main window, where the commit on screen is the
+/// one the session loaded.
+pub(crate) fn restore_from(cx: &Context<Workspace>) -> Restore {
+    Rc::new(cx.listener(|view: &mut Workspace, path: &GitPath, _, cx| {
+        view.restore_from_details(path.clone(), cx)
+    }))
+}
+
+/// The file list of a commit or a comparison, with status letters. Where
+/// `restore` is given — a commit's list in the main window — every row offers,
+/// while hovered, to restore the file from that commit; a comparison has no
+/// content to restore from, and a window without the session has no way to
+/// ask.
+pub(crate) fn files_section(
+    files: &[FileChange],
+    id: &'static str,
+    restore: Option<Restore>,
+) -> Div {
     let mut children: Vec<AnyElement> = vec![
         div()
             .flex_none()
@@ -687,7 +710,7 @@ pub(crate) fn files_section(files: &[FileChange], id: &'static str) -> Div {
             .iter()
             .take(MAX_FILE_ROWS)
             .enumerate()
-            .map(|(position, change)| file_row(id, position, change)),
+            .map(|(position, change)| file_row(id, position, change, restore.clone())),
     );
     if files.len() > MAX_FILE_ROWS {
         children.push(
@@ -709,13 +732,23 @@ pub(crate) fn files_section(files: &[FileChange], id: &'static str) -> Div {
 }
 
 /// One file: its status letter, then the path; a rename or copy shows the
-/// old path before an arrow.
-fn file_row(_id: &'static str, _position: usize, change: &FileChange) -> AnyElement {
+/// old path before an arrow. Where `restore` is given the row carries the
+/// Restore button that shows while the row is hovered.
+fn file_row(
+    id: &'static str,
+    position: usize,
+    change: &FileChange,
+    restore: Option<Restore>,
+) -> AnyElement {
     let path = match &change.old_path {
         Some(old) => format!("{} → {}", old.as_str(), change.path.as_str()),
         None => change.path.as_str().to_string(),
     };
     div()
+        .id((id, position))
+        .when(restore.is_some(), |row| {
+            row.group(file_row_group(id, position))
+        })
         .w_full()
         .flex()
         .flex_row()
@@ -736,7 +769,32 @@ fn file_row(_id: &'static str, _position: usize, change: &FileChange) -> AnyElem
                 .text_color(theme::text())
                 .child(path),
         )
+        .children(restore.map(|restore| restore_button(id, position, &change.path, restore)))
         .into_any_element()
+}
+
+/// The hover group of one file row, unique to it: the row is the group's only
+/// member, so its Restore button shows while that row is hovered and no other.
+fn file_row_group(id: &str, position: usize) -> String {
+    format!("{id}-file-row-{position}")
+}
+
+/// The button that reports `path` to `restore`: hidden until its row is
+/// hovered, and not there to press while it is.
+fn restore_button(
+    id: &'static str,
+    position: usize,
+    path: &GitPath,
+    restore: Restore,
+) -> Stateful<Div> {
+    let path = path.clone();
+    small_button(
+        (ElementId::from((id, position)), "restore"),
+        "Restore\u{2026}",
+        move |_, window, cx| restore(&path, window, cx),
+    )
+    .invisible()
+    .group_hover(file_row_group(id, position), |style| style.visible())
 }
 
 pub(crate) fn status_color(kind: ChangeKind) -> Hsla {

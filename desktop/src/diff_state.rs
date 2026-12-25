@@ -136,6 +136,12 @@ pub struct DiffRow {
     pub hunk: usize,
     /// The `@@ … @@` line as a row of its own.
     pub header: Option<String>,
+    /// Index into `hunks()[hunk].lines` of the line each cell shows, left then
+    /// right: what a line-level selection names. A hunk header names none, a
+    /// unified row keeps its line on the left, and every row a wrapped line
+    /// continues repeats the index of that line, so clicking any piece of it
+    /// selects the line.
+    pub lines: [Option<usize>; 2],
     pub left: DiffCell,
     /// `None` in unified layout.
     pub right: Option<DiffCell>,
@@ -174,6 +180,10 @@ pub struct DiffView {
     binary: bool,
     truncated: bool,
     sizes: (Option<u64>, Option<u64>),
+    /// `PatchText::fingerprint()` of the patch on screen: what a line selection
+    /// hands back so Git can tell the file changed since. `None` while nothing
+    /// is shown or the patch could not be read.
+    fingerprint: Option<u64>,
     failure: Option<String>,
     rows: Vec<DiffRow>,
     /// First row of every hunk, which is its header row.
@@ -192,6 +202,19 @@ impl DiffView {
 
     pub fn options(&self) -> DiffOptions {
         self.options
+    }
+
+    /// The context Git was asked for, which is the one a line selection has to
+    /// name so the patch is regenerated exactly as it was shown.
+    pub fn context(&self) -> PatchContext {
+        self.options.context
+    }
+
+    /// Fingerprint of the patch on screen, for the selection to hand back;
+    /// `None` while nothing is shown or the patch could not be read, and then no
+    /// line can be selected.
+    pub fn fingerprint(&self) -> Option<u64> {
+        self.fingerprint
     }
 
     /// Changing context or whitespace asks Git again; the rest only rebuilds
@@ -379,6 +402,7 @@ impl DiffView {
                 self.binary = text.binary;
                 self.truncated = text.truncated;
                 self.sizes = (text.old_size, text.new_size);
+                self.fingerprint = Some(text.fingerprint());
                 // A binary patch carries sizes only, and a path that does not
                 // differ prints nothing at all: neither has rows to show.
                 self.patch = if text.binary {
@@ -391,6 +415,7 @@ impl DiffView {
             Err(failure) => {
                 self.failure = Some(sanitize_failure(&failure.stderr));
                 self.patch = None;
+                self.fingerprint = None;
             }
         }
         self.rebuild();
@@ -510,6 +535,7 @@ impl DiffView {
         self.binary = false;
         self.truncated = false;
         self.sizes = (None, None);
+        self.fingerprint = None;
         self.failure = None;
         self.settled = false;
         self.rebuild();
@@ -544,6 +570,7 @@ impl DiffView {
             rows.push(DiffRow {
                 hunk: index,
                 header: Some(hunk.header.clone()),
+                lines: [None, None],
                 left: DiffCell {
                     numbers: [None, None],
                     kind: DiffCellKind::Context,
@@ -619,11 +646,15 @@ impl DiffView {
                 continue;
             }
             let hunk = row.hunk;
+            // Every piece of a wrapped line is a piece of the same line, so each
+            // one names the line the row it came from named.
+            let lines = row.lines;
             let left = wrap_cell(&row.left, width);
             let Some(right) = row.right.as_ref() else {
                 wrapped.extend(left.into_iter().map(|left| DiffRow {
                     hunk,
                     header: None,
+                    lines,
                     left,
                     right: None,
                 }));
@@ -637,17 +668,50 @@ impl DiffView {
             let mut left = left.into_iter();
             let mut right = right.into_iter();
             for _ in 0..count {
-                let left_cell = left.next().unwrap_or_else(|| pad(left_kind));
-                let right_cell = right.next().unwrap_or_else(|| pad(right_kind));
+                let left_cell = left.next();
+                let right_cell = right.next();
+                // A padded side shows no line of its own, so it names none.
+                let padded = [
+                    if left_cell.is_some() { lines[0] } else { None },
+                    if right_cell.is_some() { lines[1] } else { None },
+                ];
+                let left_cell = left_cell.unwrap_or_else(|| pad(left_kind));
+                let right_cell = right_cell.unwrap_or_else(|| pad(right_kind));
                 wrapped.push(DiffRow {
                     hunk,
                     header: None,
+                    lines: padded,
                     left: left_cell,
                     right: Some(right_cell),
                 });
             }
         }
         *rows = wrapped;
+    }
+
+    /// The change line each cell of the row at `row` shows, as an index into
+    /// `hunks()[hunk].lines` for the hunk the row belongs to: the left cell of a
+    /// deletion or a modification, the right one of an addition or a
+    /// modification, and `None` for a context line, an empty side, a hunk
+    /// header or a row past the end. A unified row keeps its line in the left
+    /// cell whatever kind it is, so an addition is selected there too.
+    pub fn selectable(&self, row: usize) -> [Option<usize>; 2] {
+        let Some(row) = self.rows.get(row) else {
+            return [None, None];
+        };
+        let left = matches!(
+            row.left.kind,
+            DiffCellKind::Added | DiffCellKind::Deleted | DiffCellKind::Modified
+        )
+        .then_some(row.lines[0])
+        .flatten();
+        let right = matches!(
+            row.right.as_ref().map(|cell| cell.kind),
+            Some(DiffCellKind::Added | DiffCellKind::Modified)
+        )
+        .then_some(row.lines[1])
+        .flatten();
+        [left, right]
     }
 
     /// Hunk the row at `row` belongs to; a row past the end counts as the last
@@ -722,10 +786,12 @@ fn side_cells(rows: &mut [DiffRow]) -> impl Iterator<Item = &mut DiffCell> {
 fn unified_rows(hunk: &DiffHunk, index: usize, highlight: bool, rows: &mut Vec<DiffRow>) {
     let texts: Vec<String> = hunk.lines.iter().map(|line| prepare(&line.text)).collect();
     let spans = inline_spans(hunk, &texts, highlight);
-    for ((line, text), inline) in hunk.lines.iter().zip(texts).zip(spans) {
+    for (line_index, ((line, text), inline)) in hunk.lines.iter().zip(texts).zip(spans).enumerate()
+    {
         rows.push(DiffRow {
             hunk: index,
             header: None,
+            lines: [Some(line_index), None],
             left: DiffCell {
                 numbers: [line.old_line_no, line.new_line_no],
                 kind: match line.kind {
@@ -766,6 +832,7 @@ fn split_rows(hunk: &DiffHunk, index: usize, highlight: bool, rows: &mut Vec<Dif
         rows.push(DiffRow {
             hunk: index,
             header: None,
+            lines: [paired.left_index, paired.right_index],
             left,
             right: Some(right),
         });
@@ -2320,5 +2387,195 @@ mod tests {
         foreign.target = DiffEnd::Index;
         view.remember_scroll_for(&foreign, 3);
         assert_eq!(view.scroll_for(&foreign), None);
+    }
+
+    // Line selection: which line a row shows --------------------------------
+
+    /// `lines` of every row, for the assertions of the line indices.
+    fn row_lines(view: &DiffView) -> Vec<[Option<usize>; 2]> {
+        view.rows().iter().map(|row| row.lines).collect()
+    }
+
+    #[test]
+    fn unified_rows_name_their_line_and_headers_name_none() {
+        let mut view = DiffView::new();
+        shown(&mut view, "x.rs", &two_hunks());
+        assert_eq!(
+            row_lines(&view),
+            [
+                [None, None],
+                [Some(0), None],
+                [Some(1), None],
+                [Some(2), None],
+                [None, None],
+                [Some(0), None],
+                [Some(1), None],
+            ],
+            "the index counts the lines of its own hunk"
+        );
+    }
+
+    #[test]
+    fn split_rows_name_the_line_of_each_side() {
+        let text = patch(&[
+            "diff --git a/x.txt b/x.txt",
+            "--- a/x.txt",
+            "+++ b/x.txt",
+            "@@ -1,5 +1,5 @@",
+            " one",
+            "-two",
+            "+TWO",
+            " three",
+            "+four",
+        ]);
+        let mut view = DiffView::new();
+        shown(&mut view, "x.txt", &text);
+        side_by_side(&mut view);
+        assert_eq!(
+            row_lines(&view),
+            [
+                [None, None],
+                // A context line is the same line on both sides.
+                [Some(0), Some(0)],
+                // A modification pairs the deletion with the addition.
+                [Some(1), Some(2)],
+                [Some(3), Some(3)],
+                // An addition alone leaves the left side empty.
+                [None, Some(4)],
+            ]
+        );
+    }
+
+    #[test]
+    fn wrapped_rows_repeat_the_line_they_continue() {
+        let mut text = patch(&[
+            "diff --git a/x.txt b/x.txt",
+            "--- a/x.txt",
+            "+++ b/x.txt",
+            "@@ -1 +1 @@",
+        ]);
+        text.push_str("-aaaaaaaaaaaaaaaaaaaaaaaa\n");
+        text.push_str("+b\n");
+        let mut view = DiffView::new();
+        shown(&mut view, "x.txt", &text);
+        view.set_wrap_width(Some(8));
+
+        // Unified: every piece of the deletion names that deletion.
+        assert_eq!(
+            row_lines(&view),
+            [
+                [None, None],
+                [Some(0), None],
+                [Some(0), None],
+                [Some(0), None],
+                [Some(1), None],
+            ]
+        );
+
+        // Side by side: the shorter side is padded, and a pad names no line.
+        side_by_side(&mut view);
+        assert_eq!(
+            row_lines(&view),
+            [
+                [None, None],
+                [Some(0), Some(1)],
+                [Some(0), None],
+                [Some(0), None],
+            ]
+        );
+    }
+
+    #[test]
+    fn selectable_names_the_change_lines_only() {
+        let mut view = DiffView::new();
+        shown(&mut view, "src/main.rs", &modification());
+        // A hunk header, a context line and a row past the end name nothing.
+        assert_eq!(view.selectable(0), [None, None]);
+        assert_eq!(view.selectable(1), [None, None]);
+        assert_eq!(view.selectable(9), [None, None]);
+        // A unified row keeps its change in the left cell, added or deleted.
+        assert_eq!(view.selectable(2), [Some(1), None]);
+        assert_eq!(view.selectable(3), [Some(2), None]);
+
+        side_by_side(&mut view);
+        assert_eq!(view.selectable(2), [Some(1), Some(2)], "the modified pair");
+
+        // An addition without a deletion leaves the left side empty, so only the
+        // right cell is selectable.
+        let text = patch(&[
+            "diff --git a/x.txt b/x.txt",
+            "--- a/x.txt",
+            "+++ b/x.txt",
+            "@@ -1 +1,2 @@",
+            " same",
+            "+added",
+        ]);
+        shown(&mut view, "x.txt", &text);
+        assert_eq!(view.selectable(1), [None, None], "the context line");
+        assert_eq!(view.selectable(2), [None, Some(1)]);
+        assert_eq!(view.selectable(3), [None, None], "past the end");
+    }
+
+    #[test]
+    fn the_fingerprint_travels_with_the_patch() {
+        let mut view = DiffView::new();
+        assert_eq!(view.fingerprint(), None, "nothing is shown");
+        assert_eq!(view.context(), PatchContext::Lines(3));
+        let request = view
+            .show(commit(), commit(), entry("src/main.rs"))
+            .expect("a request");
+        assert_eq!(view.fingerprint(), None, "nothing arrived yet");
+        assert!(view.apply(&request, ok(&modification())));
+        let first = view.fingerprint().expect("the patch on screen");
+        assert_eq!(first, ok(&modification()).expect("text").fingerprint());
+
+        // Another patch of the same file is another fingerprint.
+        let request = view.show(commit(), commit(), entry("x.rs")).unwrap();
+        assert_eq!(view.fingerprint(), None, "the old one went with the rows");
+        assert!(view.apply(&request, ok(&two_hunks())));
+        assert_ne!(view.fingerprint(), Some(first));
+
+        // A patch that could not be read has none, so nothing can be selected.
+        let retry = view.retry().unwrap();
+        assert!(view.apply(&retry, failed()));
+        assert_eq!(view.fingerprint(), None);
+
+        // So does a binary patch: its text is sizes only.
+        let request = view.show(commit(), commit(), entry("logo.png")).unwrap();
+        let binary = PatchText {
+            text: patch(&[
+                "diff --git a/logo.png b/logo.png",
+                "Binary files a/logo.png and b/logo.png differ",
+            ]),
+            binary: true,
+            truncated: false,
+            old_size: None,
+            new_size: None,
+        };
+        assert!(view.apply(&request, Ok(binary)));
+        assert!(
+            view.fingerprint().is_some(),
+            "the text is still fingerprinted"
+        );
+        assert!(view.rows().is_empty(), "but there is no line to select");
+        assert!(view.selectable(0) == [None, None]);
+
+        // The context the selection has to name is the one Git was asked with.
+        let options = view.options();
+        let request = view
+            .set_options(DiffOptions {
+                context: PatchContext::WholeFile,
+                ..options
+            })
+            .expect("Git is asked again");
+        assert_eq!(request.context, PatchContext::WholeFile);
+        assert_eq!(view.context(), PatchContext::WholeFile);
+        assert_eq!(view.fingerprint(), None, "the rows on screen are gone");
+        assert!(view.apply(&request, ok(&modification())));
+        assert_eq!(view.context(), PatchContext::WholeFile);
+        assert!(view.fingerprint().is_some());
+
+        view.clear();
+        assert_eq!(view.fingerprint(), None);
     }
 }

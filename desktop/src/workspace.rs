@@ -10,21 +10,24 @@ use gpui::{
     ScrollStrategy, Subscription, UTF16Selection, Window, WindowId as NativeWindowId, div,
     prelude::*, px, rgb,
 };
-use pitui_core::CommitHash;
+use pitui_core::{CommitHash, GitPath};
+use pitui_git::desktop::{discard::RestoreTarget, select::SelectionSide};
 
 use crate::app_state::{AppState, TabItem};
 use crate::changes::render_changes;
 use crate::commit_editor::Editor;
+use crate::confirm_dialog;
 use crate::diff_state::{DiffOptions, DiffTarget, next_context};
-use crate::diff_view::{DiffAction, DiffScrolls, wrap_columns};
+use crate::diff_view::{self, DiffAction, DiffScrolls, wrap_columns};
 use crate::file_tree::FileRow;
 use crate::history::render_history;
 use crate::keys::{
-    CloseTab, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus, CycleFocusBack,
+    CloseTab, ConfirmGo, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus, CycleFocusBack,
     CycleLayout, Escape, Find, FindNext, FindPrev, FoldAll, FoldMerge, GoBack, GoForward,
     GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenManager, OpenRepository,
     OpenReviewWindow, PreviousTab, QuickBranch, QuickLaunch, Quit, Refresh, ReopenTab, SelectNext,
-    SelectPrev, ShowSearch, SwapCompareEnds, ToggleDetails, ToggleStage, UnfoldAll, UnfoldMerge,
+    SelectPrev, ShowSearch, StageLines, SwapCompareEnds, ToggleDetails, ToggleStage, UnfoldAll,
+    UnfoldMerge, UnstageLines,
 };
 use crate::palette::{self, Palette, render_palette};
 use crate::quick_launch::{LaunchId, LaunchItem, Outcome as LaunchOutcome};
@@ -1664,6 +1667,21 @@ impl Workspace {
                 let window = self.window;
                 self.with_app(cx, |app, cx| app.set_find_open(window, false, cx));
             }
+            DiffAction::SelectLine {
+                row,
+                side,
+                extend,
+                toggle,
+            } => self.select_line(row, side, extend, toggle, cx),
+            DiffAction::ExtendLine { row, side } => self.select_line(row, side, true, false, cx),
+            DiffAction::SelectHunk(hunk) => self.select_hunk(hunk, cx),
+            DiffAction::StageHunk(hunk) => self.act_on_hunk(hunk, SelectionSide::Stage, cx),
+            DiffAction::UnstageHunk(hunk) => self.act_on_hunk(hunk, SelectionSide::Unstage, cx),
+            DiffAction::DiscardHunk(hunk) => self.act_on_hunk(hunk, SelectionSide::Discard, cx),
+            DiffAction::StageLines => self.stage_lines(cx),
+            DiffAction::UnstageLines => self.unstage_lines(cx),
+            DiffAction::DiscardLines => self.discard_lines(cx),
+            DiffAction::ClearSelection => self.clear_selection(cx),
         }
     }
 
@@ -1838,6 +1856,112 @@ impl Workspace {
     pub(crate) fn clear_marks(&mut self, cx: &mut Context<Self>) {
         let window = self.window;
         self.with_app(cx, |app, cx| app.clear_marks(window, cx));
+    }
+
+    /// Chooses the change line the cell of `side` at `row` of the patch shows.
+    pub(crate) fn select_line(
+        &mut self,
+        row: usize,
+        side: usize,
+        extend: bool,
+        toggle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| {
+            app.select_line(window, row, side, extend, toggle, cx)
+        });
+    }
+
+    /// Adds every change line of `hunk` to the chosen lines.
+    pub(crate) fn select_hunk(&mut self, hunk: usize, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.select_hunk(window, hunk, cx));
+    }
+
+    /// Forgets every chosen line.
+    pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.clear_selection(window, cx));
+    }
+
+    /// Stages the chosen lines.
+    pub(crate) fn stage_lines(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.stage_lines(window, cx));
+    }
+
+    /// Unstages the chosen lines.
+    pub(crate) fn unstage_lines(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.unstage_lines(window, cx));
+    }
+
+    /// Asks before the chosen lines go back to what the index holds.
+    pub(crate) fn discard_lines(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.discard_lines(window, cx));
+    }
+
+    /// Stages, unstages or asks before discarding every change line of `hunk`.
+    pub(crate) fn act_on_hunk(&mut self, hunk: usize, side: SelectionSide, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.act_on_hunk(window, hunk, side, cx));
+    }
+
+    /// Asks before the marked or selected paths lose their changes.
+    pub(crate) fn discard_files(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.discard_files(window, cx));
+    }
+
+    /// Asks before `path` takes the content of the commit whose details are
+    /// shown; nothing when no commit is shown.
+    pub(crate) fn restore_from_details(&mut self, path: GitPath, cx: &mut Context<Self>) {
+        let Some((oid, subject)) = self.session(cx).and_then(|session| {
+            session
+                .details()
+                .map(|details| (details.oid.clone(), subject_of(&details.message)))
+        }) else {
+            return;
+        };
+        let window = self.window;
+        self.with_app(cx, |app, cx| {
+            app.restore_files(window, vec![path], oid, subject, cx)
+        });
+    }
+
+    /// Changes what the restore the dialog asks about writes.
+    pub(crate) fn set_restore_target(&mut self, target: RestoreTarget, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.set_restore_target(window, target, cx));
+    }
+
+    /// Answers the question the dialog asks with yes: the write it waited for
+    /// runs.
+    pub(crate) fn confirm_go(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.confirm_pending(window, cx));
+    }
+
+    /// Answers the question the dialog asks with no: nothing runs, and the
+    /// chosen lines stay chosen.
+    pub(crate) fn confirm_cancel(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        self.with_app(cx, |app, cx| app.cancel_confirm(window, cx));
+    }
+
+    /// The chosen lines of the patch on screen and what they may do, read
+    /// while the list paints.
+    pub(crate) fn lines_source(&self) -> diff_view::LineSource<Workspace> {
+        Rc::new(|view: &Workspace, cx: &App| {
+            view.session(cx)
+                .map(|session| diff_view::LineSelections {
+                    chosen: session.selection().clone(),
+                    ops: session.line_ops(),
+                })
+                .unwrap_or_default()
+        })
     }
 
     /// Opens the Ignore menu with its pattern field focused, or closes it.
@@ -2263,6 +2387,17 @@ fn char_range(text: &str, range: Range<usize>) -> Range<usize> {
     chars_before_utf16(text, range.start)..chars_before_utf16(text, range.end)
 }
 
+/// The first line of a commit message, trimmed: what a dialog names a commit
+/// by when its short id is not enough.
+fn subject_of(message: &str) -> String {
+    message
+        .lines()
+        .next()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// How many characters of `text` stand before UTF-16 unit `units`.
 fn chars_before_utf16(text: &str, units: usize) -> usize {
     let mut seen = 0;
@@ -2459,6 +2594,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &Find, window, cx| view.open_find(window, cx)))
             .on_action(cx.listener(|view, _: &FindNext, _, cx| view.find_jump(true, cx)))
             .on_action(cx.listener(|view, _: &FindPrev, _, cx| view.find_jump(false, cx)))
+            .on_action(cx.listener(|view, _: &StageLines, _, cx| view.stage_lines(cx)))
+            .on_action(cx.listener(|view, _: &UnstageLines, _, cx| view.unstage_lines(cx)))
+            .on_action(cx.listener(|view, _: &ConfirmGo, _, cx| view.confirm_go(cx)))
             .on_action(
                 cx.listener(|view, _: &CycleFocus, window, cx| view.cycle_focus(1, window, cx)),
             )
@@ -2495,8 +2633,10 @@ impl Render for Workspace {
                     .child(content),
             )
             // The palette goes last so it paints over everything, dimmed
-            // backdrop included.
+            // backdrop included; a question waiting for its answer goes over
+            // even the palette.
             .children(palette_open.then(|| render_palette(self, window, cx)))
+            .children(confirm_dialog::render_confirm(self, cx))
     }
 }
 

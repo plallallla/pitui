@@ -86,40 +86,52 @@ pub struct SideBySideRow {
     pub left_line_no: Option<u32>,
     pub left_text: Option<String>,
     pub left_kind: DiffCellKind,
+    /// Index into [`DiffHunk::lines`] of the line the left side shows; `None`
+    /// when that side is empty.
+    pub left_index: Option<usize>,
     pub right_line_no: Option<u32>,
     pub right_text: Option<String>,
     pub right_kind: DiffCellKind,
+    /// Index into [`DiffHunk::lines`] of the line the right side shows; `None`
+    /// when that side is empty.
+    pub right_index: Option<usize>,
 }
 
 impl SideBySideRow {
-    fn context(line: &DiffLine) -> Self {
+    fn context(line: &DiffLine, index: usize) -> Self {
         Self {
             left_line_no: line.old_line_no,
             left_text: Some(line.text.clone()),
             left_kind: DiffCellKind::Context,
+            left_index: Some(index),
             right_line_no: line.new_line_no,
             right_text: Some(line.text.clone()),
             right_kind: DiffCellKind::Context,
+            right_index: Some(index),
         }
     }
 
-    fn pair(deleted: Option<&DiffLine>, added: Option<&DiffLine>) -> Self {
+    /// `deleted` and `added` are the lines of the two sides with their index
+    /// into the hunk, which is what a line-level selection names.
+    fn pair(deleted: Option<(usize, &DiffLine)>, added: Option<(usize, &DiffLine)>) -> Self {
         let modified = deleted.is_some() && added.is_some();
         Self {
-            left_line_no: deleted.and_then(|line| line.old_line_no),
-            left_text: deleted.map(|line| line.text.clone()),
+            left_line_no: deleted.and_then(|(_, line)| line.old_line_no),
+            left_text: deleted.map(|(_, line)| line.text.clone()),
             left_kind: match (deleted.is_some(), modified) {
                 (false, _) => DiffCellKind::Empty,
                 (true, true) => DiffCellKind::Modified,
                 (true, false) => DiffCellKind::Deleted,
             },
-            right_line_no: added.and_then(|line| line.new_line_no),
-            right_text: added.map(|line| line.text.clone()),
+            left_index: deleted.map(|(index, _)| index),
+            right_line_no: added.and_then(|(_, line)| line.new_line_no),
+            right_text: added.map(|(_, line)| line.text.clone()),
             right_kind: match (added.is_some(), modified) {
                 (false, _) => DiffCellKind::Empty,
                 (true, true) => DiffCellKind::Modified,
                 (true, false) => DiffCellKind::Added,
             },
+            right_index: added.map(|(index, _)| index),
         }
     }
 }
@@ -134,7 +146,7 @@ pub fn side_by_side_rows(hunk: &DiffHunk) -> Vec<SideBySideRow> {
     while index < hunk.lines.len() {
         match hunk.lines[index].kind {
             DiffLineKind::Context => {
-                rows.push(SideBySideRow::context(&hunk.lines[index]));
+                rows.push(SideBySideRow::context(&hunk.lines[index], index));
                 index += 1;
             }
             DiffLineKind::Metadata => {
@@ -143,9 +155,11 @@ pub fn side_by_side_rows(hunk: &DiffHunk) -> Vec<SideBySideRow> {
                     left_line_no: None,
                     left_text: Some(line.text.clone()),
                     left_kind: DiffCellKind::Context,
+                    left_index: Some(index),
                     right_line_no: None,
                     right_text: Some(line.text.clone()),
                     right_kind: DiffCellKind::Context,
+                    right_index: Some(index),
                 });
                 index += 1;
             }
@@ -163,13 +177,16 @@ pub fn side_by_side_rows(hunk: &DiffHunk) -> Vec<SideBySideRow> {
                 let adds = &hunk.lines[add_start..index];
                 for pair_index in 0..deletes.len().max(adds.len()) {
                     rows.push(SideBySideRow::pair(
-                        deletes.get(pair_index),
-                        adds.get(pair_index),
+                        deletes
+                            .get(pair_index)
+                            .map(|line| (delete_start + pair_index, line)),
+                        adds.get(pair_index)
+                            .map(|line| (add_start + pair_index, line)),
                     ));
                 }
             }
             DiffLineKind::Addition => {
-                rows.push(SideBySideRow::pair(None, Some(&hunk.lines[index])));
+                rows.push(SideBySideRow::pair(None, Some((index, &hunk.lines[index]))));
                 index += 1;
             }
         }
@@ -673,6 +690,14 @@ mod tests {
         assert_eq!(rows[1].right_kind, DiffCellKind::Modified);
         assert_eq!(rows[2].left_kind, DiffCellKind::Empty);
         assert_eq!(rows[2].right_kind, DiffCellKind::Added);
+        // Each side names the line of the hunk it shows, so a selection can
+        // hand an index back; an empty side names none.
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.left_index, row.right_index))
+                .collect::<Vec<_>>(),
+            [(Some(0), Some(2)), (Some(1), Some(3)), (None, Some(4))]
+        );
     }
 
     /// Joins patch lines the way Git prints them: newline separated, with a
@@ -1242,5 +1267,43 @@ index 1234567..89abcde 100644
         assert_eq!(rows[1].right_line_no, Some(2));
         assert_eq!(rows[1].left_text.as_deref(), Some("old"));
         assert_eq!(rows[1].right_text.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn rows_name_the_line_each_side_shows() {
+        let text = patch(&[
+            "diff --git a/x.txt b/x.txt",
+            "--- a/x.txt",
+            "+++ b/x.txt",
+            "@@ -1,5 +1,5 @@",
+            " one",
+            "-two",
+            "+TWO",
+            " three",
+            "+four",
+        ]);
+
+        let parsed = parse_file_patch(&text).expect("a patch");
+        let rows = side_by_side_rows(&parsed.hunks[0]);
+        let indices: Vec<(Option<usize>, Option<usize>)> = rows
+            .iter()
+            .map(|row| (row.left_index, row.right_index))
+            .collect();
+        assert_eq!(
+            indices,
+            [
+                // A context line is the same line on both sides.
+                (Some(0), Some(0)),
+                // The pair of the change: the deletion and the addition.
+                (Some(1), Some(2)),
+                (Some(3), Some(3)),
+                // An addition without a deletion leaves the left side empty.
+                (None, Some(4)),
+            ]
+        );
+        // The index is into the hunk's body lines, markers left out.
+        assert_eq!(parsed.hunks[0].lines[1].text, "two");
+        assert_eq!(parsed.hunks[0].lines[2].text, "TWO");
+        assert_eq!(parsed.hunks[0].lines[4].text, "four");
     }
 }

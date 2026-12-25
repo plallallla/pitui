@@ -725,7 +725,8 @@ fn commit_content(
         details::message_section(&details.message).into_any_element(),
         details::people_section(details, own).into_any_element(),
         details::meta_section(&details.oid, refs, links).into_any_element(),
-        details::files_section(&details.files, "search").into_any_element(),
+        details::files_section(&details.files, "search", Some(details::restore_from(cx)))
+            .into_any_element(),
     ])
     .into_any_element()
 }

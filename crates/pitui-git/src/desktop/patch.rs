@@ -80,6 +80,31 @@ pub struct PatchText {
     pub new_size: Option<u64>,
 }
 
+/// Offset basis and prime of the 64-bit FNV-1a hash [`fingerprint`] computes.
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+/// FNV-1a of `bytes`: the value a view hands back with a line selection so an
+/// apply can tell the patch on disk is no longer the one that was shown. It
+/// fingerprints text, not content — a hash of the bytes as printed, which is
+/// cheap, stable across runs, and enough to answer "did this file change since".
+pub fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+impl PatchText {
+    /// FNV-1a of `text`; the value the view hands back in a `SelectionRequest` so
+    /// an apply can tell the file changed since.
+    pub fn fingerprint(&self) -> u64 {
+        fingerprint(self.text.as_bytes())
+    }
+}
+
 /// Patch limit: the diff view degrades to a notice above this.
 pub const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
 

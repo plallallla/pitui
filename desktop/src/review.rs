@@ -268,7 +268,7 @@ impl Render for ReviewView {
                     .child(details::message_section(&details.message))
                     .child(details::people_section(details, own))
                     .child(details::meta_section(&details.oid, &[], links))
-                    .child(details::files_section(&details.files, "review"));
+                    .child(details::files_section(&details.files, "review", None));
                 body.into_any_element()
             }
             (None, Some(failure)) => div()

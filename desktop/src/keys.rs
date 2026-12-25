@@ -43,6 +43,9 @@ actions!(
         QuickLaunch,
         QuickBranch,
         ShowSearch,
+        StageLines,
+        UnstageLines,
+        ConfirmGo,
         RemoveSearchHit
     ]
 );
@@ -90,6 +93,9 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("QuickLaunch", "cmd-p", "ctrl-p"),
     ("QuickBranch", "cmd-b", "ctrl-b"),
     ("ShowSearch", "cmd-shift-f", "ctrl-shift-f"),
+    ("StageLines", "cmd-s", "ctrl-s"),
+    ("UnstageLines", "cmd-alt-s", "ctrl-alt-s"),
+    ("ConfirmGo", "cmd-enter", "ctrl-enter"),
 ];
 
 /// The keys `action` of [`BINDINGS`] is bound to on this platform; `""` for a
@@ -149,6 +155,9 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(keys("QuickLaunch"), QuickLaunch, None),
         KeyBinding::new(keys("QuickBranch"), QuickBranch, None),
         KeyBinding::new(keys("ShowSearch"), ShowSearch, None),
+        KeyBinding::new(keys("StageLines"), StageLines, None),
+        KeyBinding::new(keys("UnstageLines"), UnstageLines, None),
+        KeyBinding::new(keys("ConfirmGo"), ConfirmGo, None),
         // Space stages or unstages the selected files where the file column of
         // the Local Changes pane has the focus — the only element that carries
         // the `FileColumn` context. Everywhere else the key stays free for the
