@@ -765,11 +765,13 @@ pub fn test_url(
         cwd,
         &args,
         LS_REMOTE_COMMAND,
+        &[0],
         cancel,
         Some(timeout),
         &mut |_: &str| {},
     )
-    .map_err(StreamExit::into_test)?;
+    .map_err(StreamExit::into_test)?
+    .stdout;
     parse_ls_remote(&stdout).map_err(TestError::Git)
 }
 
@@ -836,9 +838,15 @@ pub fn fetch(
         }
     }
     let mut parser = FetchParser::new(on_event);
-    run_streaming(root, &args, FETCH_COMMAND, cancel, timeout, &mut |line| {
-        parser.line(line)
-    })
+    run_streaming(
+        root,
+        &args,
+        FETCH_COMMAND,
+        &[0],
+        cancel,
+        timeout,
+        &mut |line| parser.line(line),
+    )
     .map_err(StreamExit::into_fetch)?;
     Ok(parser.finish())
 }
@@ -897,11 +905,19 @@ pub fn clone(
     ];
     let shown_target = target.to_string_lossy().into_owned();
     let mut parser = FetchParser::new(on_event);
-    let outcome = run_streaming(cwd, &args, CLONE_COMMAND, cancel, timeout, &mut |line| {
-        // Git names the directory it clones into; the detail shows its name,
-        // not where it is.
-        parser.line(&line.replace(&shown_target, "<dir>"))
-    });
+    let outcome = run_streaming(
+        cwd,
+        &args,
+        CLONE_COMMAND,
+        &[0],
+        cancel,
+        timeout,
+        &mut |line| {
+            // Git names the directory it clones into; the detail shows its name,
+            // not where it is.
+            parser.line(&line.replace(&shown_target, "<dir>"))
+        },
+    );
     match outcome {
         Ok(_) => {
             let head = read_head(&target).map_err(|failure| CloneError::Git(failure, false))?;
@@ -1053,7 +1069,7 @@ impl<'a> FetchParser<'a> {
     }
 }
 
-fn progress_line(line: &str) -> Option<Progress> {
+pub(super) fn progress_line(line: &str) -> Option<Progress> {
     let line = line
         .strip_prefix("remote: ")
         .map(str::trim_start)
@@ -1133,10 +1149,17 @@ fn update_line(line: &str) -> Option<RefUpdate> {
 }
 
 /// Why a Git that was streamed ended early.
-enum StreamExit {
+pub(super) enum StreamExit {
     Cancelled,
     Timeout,
     Git(GitFailure),
+}
+
+/// What a Git that streamed its output left: its stdout and its exit status,
+/// which is 0 or one of the codes the caller accepted.
+pub(super) struct Streamed {
+    pub(super) stdout: Vec<u8>,
+    pub(super) code: i32,
 }
 
 impl StreamExit {
@@ -1161,15 +1184,18 @@ impl StreamExit {
 /// reporting every stderr line to `on_line` as it arrives and checking the
 /// cancel flag and the timeout while Git runs. On cancel or timeout the process
 /// is killed and waited for; the reader threads are left to finish on their
-/// own, so nothing blocks on a transport helper that holds a pipe open.
-fn run_streaming(
+/// own, so nothing blocks on a transport helper that holds a pipe open. An
+/// exit status in `accepted` counts as success beside 0, for a caller that
+/// reads what Git reported on stdout before deciding what the status meant.
+pub(super) fn run_streaming(
     cwd: &Path,
     args: &[OsString],
     shown: &str,
+    accepted: &[i32],
     cancel: &AtomicBool,
     timeout: Option<Duration>,
     on_line: &mut dyn FnMut(&str),
-) -> Result<Vec<u8>, StreamExit> {
+) -> Result<Streamed, StreamExit> {
     if cancel.load(Ordering::SeqCst) {
         return Err(StreamExit::Cancelled);
     }
@@ -1250,8 +1276,12 @@ fn run_streaming(
     if cancel.load(Ordering::SeqCst) {
         return Err(StreamExit::Cancelled);
     }
-    if status.success() {
-        return Ok(stdout);
+    let code = status.code();
+    if status.success() || code.is_some_and(|code| code != 0 && accepted.contains(&code)) {
+        return Ok(Streamed {
+            stdout,
+            code: code.unwrap_or(0),
+        });
     }
     let stderr = String::from_utf8_lossy(&tail).trim().to_string();
     Err(StreamExit::Git(GitFailure::new(shown, scrub(&stderr))))

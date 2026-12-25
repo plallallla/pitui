@@ -13,6 +13,8 @@
 //! [`ref_ops`], which move refs and the worktree. [`ongoing`] reads what Git
 //! has in progress — a merge, a rebase, a cherry-pick, a revert, `git am` or
 //! a bisect started anywhere — and continues, skips or aborts it on request.
+//! [`remote_ops`] lists, tests, adds and removes remotes and runs fetch,
+//! clone and prune; [`sync_ops`] pushes, pulls and fast-forwards.
 
 pub mod blob;
 pub mod commit;
@@ -28,6 +30,7 @@ pub mod scan;
 pub mod search;
 pub mod select;
 pub mod summary;
+pub mod sync_ops;
 pub mod writes;
 
 pub use commit::{

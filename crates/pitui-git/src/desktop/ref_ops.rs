@@ -4,8 +4,8 @@
 //! branch refs, [`switch`] checks out a branch, a remote branch, a commit or a
 //! tag with the local changes carried or stashed, [`set_upstream`] and
 //! [`unset_upstream`] edit what a branch tracks, and [`create_tag`],
-//! [`tag_details`] and [`delete_tags`] do the same for tags. Pushing is not
-//! here: it talks to a remote, which the package after this one does.
+//! [`tag_details`] and [`delete_tags`] do the same for tags. Pushing, pulling
+//! and fast-forwarding are in [`super::sync_ops`].
 //!
 //! Every name reaches Git the way Git itself judges names: a branch, tag or
 //! upstream name passes `git check-ref-format --branch` first ([`check_name`]),
@@ -302,7 +302,7 @@ pub fn check_name(root: &Path, name: &str) -> Result<(), RefError> {
 /// `--branch` the command reads a leading `-` as an option and takes no `--`,
 /// and a name behind the prefix can never start with one; its exit status 1
 /// prints nothing, so the reason is this module's own.
-fn check_full_ref(root: &Path, full: &str) -> Result<(), RefError> {
+pub(super) fn check_full_ref(root: &Path, full: &str) -> Result<(), RefError> {
     let invalid = |reason: &str| RefError::Invalid {
         name: full.to_string(),
         reason: reason.to_string(),
@@ -334,7 +334,7 @@ pub fn tag_exists(root: &Path, name: &str) -> Result<bool, GitFailure> {
 }
 
 /// `git show-ref --verify --quiet <ref>`: exit status 1 means no such ref.
-fn ref_exists(root: &Path, full: &str) -> Result<bool, GitFailure> {
+pub(super) fn ref_exists(root: &Path, full: &str) -> Result<bool, GitFailure> {
     let output = run_git(
         root,
         ["show-ref", "--verify", "--quiet", full],
