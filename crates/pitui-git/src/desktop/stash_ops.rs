@@ -37,6 +37,10 @@
 //! moved rather than by Git's exit status: a staged-only save of a file whose
 //! working tree holds changes beyond the staged ones makes the entry, then
 //! says `Cannot remove worktree changes` and leaves the working tree as it is.
+//! Neither push nor apply takes the exit status for an answer, because Git
+//! builds disagree on it: 2.54 folds every result to 0 or 1, 2.56 keeps 1 for
+//! conflicts and exits 128 for every other failure. Both read the repository
+//! instead.
 //! [`rename`] stores the same commit again under the new message and drops the
 //! old entry, so the entry moves to the top of the list; Git folds a newline in
 //! a message into a space. Git gives a ref that already points at a commit no
@@ -57,7 +61,7 @@ use super::{
     DiffEnd, FileChange, compare, full_oid, lossy, optional,
     patch_io::MAX_PATCH_IO_BYTES,
     remote_ops::FailureKind,
-    run_git,
+    run_git, run_git_any,
     writes::{check_paths, pathspec_args, pathspec_input},
 };
 
@@ -263,9 +267,9 @@ pub fn save(
         }
     };
     let before = tip(root)?;
-    // Exit status 1 is judged below rather than reported: Git makes the entry
-    // first and may still fail to put the working tree back.
-    let output = run_git(root, args, &[0, 1], &input)?;
+    // The exit status is not the answer (see the module text): Git makes the
+    // entry first and may still fail to put the working tree back.
+    let output = run_git_any(root, args, &input)?;
     let after = tip(root)?;
     if before == after {
         let said_nothing = String::from_utf8_lossy(&output.stdout).contains(NOTHING_TO_SAVE);
@@ -325,7 +329,9 @@ pub fn apply(
         args.push("--index".into());
     }
     args.push(OsString::from(entry.oid.0.clone()));
-    let output = run_git(root, args, &[0, 1], &[])?;
+    // Conflicts and refusals are read from the index and from Git's words, not
+    // from the exit status, which differs between Git builds.
+    let output = run_git_any(root, args, &[])?;
     if output.status.success() {
         return Ok(ApplyOutcome::Applied);
     }

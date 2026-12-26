@@ -967,6 +967,41 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_git_accepting(cwd, args, Accept::Codes(expected_exit_codes), input)
+}
+
+/// Like [`run_git`] for a command whose exit status is not the answer.
+///
+/// Git builds disagree on what a failure that is an outcome exits with: a
+/// `git stash push` that made the entry but could not put the working tree
+/// back exits 1 on Git 2.54, which folds every result to 0 or 1, and 128 on
+/// 2.56, which keeps 1 for conflicts and maps every other failure to the
+/// status `die()` uses. So any status means Git ran to the end and the caller
+/// reads the repository; only a process that died without one is a failure.
+fn run_git_any<I, S>(cwd: &Path, args: I, input: &[u8]) -> Result<Output, GitFailure>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_accepting(cwd, args, Accept::Any, input)
+}
+
+/// Which exit statuses count as Git having answered.
+enum Accept<'a> {
+    Codes(&'a [i32]),
+    Any,
+}
+
+fn run_git_accepting<I, S>(
+    cwd: &Path,
+    args: I,
+    accept: Accept<'_>,
+    input: &[u8],
+) -> Result<Output, GitFailure>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let args = args
         .into_iter()
         .map(|argument| argument.as_ref().to_os_string())
@@ -1018,10 +1053,11 @@ where
             format!("Git response exceeded {MAX_OUTPUT_BYTES} bytes"),
         ));
     }
-    if status
-        .code()
-        .is_some_and(|code| expected_exit_codes.contains(&code))
-    {
+    let accepted = match accept {
+        Accept::Codes(codes) => status.code().is_some_and(|code| codes.contains(&code)),
+        Accept::Any => status.code().is_some(),
+    };
+    if accepted {
         Ok(Output {
             status,
             stdout,
