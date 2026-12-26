@@ -49,6 +49,7 @@ use super::{
     patch::{PatchOptions, PatchText, patch_with_limit, untracked_patch},
     run_git,
     select::{LineSelection, SelectionError, SelectionSide, partial_patch},
+    stash_ops::{self, Stash, StashError},
 };
 
 /// The most a patch may hold that this module reads or writes.
@@ -70,6 +71,7 @@ const AM_COMMAND: &str = "git am --whitespace=nowarn";
 /// The command [`export_commits`] asks whether one commit is an ancestor of
 /// another.
 const ANCESTOR_COMMAND: &str = "git merge-base --is-ancestor <base> <tip>";
+const STASH_COMMAND: &str = "git stash show -p --binary [--include-untracked] <entry>";
 
 /// What a byte that is not UTF-8 became in [`PatchText::text`].
 const NOT_UTF8_REPLACEMENT: char = '\u{FFFD}';
@@ -338,6 +340,21 @@ pub fn export_commits(root: &Path, range: &CommitRange) -> Result<Exported, Patc
     exported(output.stdout)
 }
 
+/// A stash entry as one applicable patch, as [`stash_ops::patch`] prints it:
+/// `git stash show -p --binary --include-untracked <entry>` with the untracked
+/// files when the entry holds any. The paths are read off the diff. An entry
+/// that is no longer in the list, a Git refusal and a patch past
+/// [`MAX_PATCH_IO_BYTES`] are [`PatchError::Stash`], the stash module's own
+/// words.
+pub fn export_stash(
+    root: &Path,
+    stash: &Stash,
+    include_untracked: bool,
+) -> Result<Exported, PatchError> {
+    let text = stash_ops::patch(root, stash, include_untracked).map_err(PatchError::Stash)?;
+    exported(text.into_bytes())
+}
+
 /// What a patch looks like before anything is applied.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PatchPreview {
@@ -512,6 +529,9 @@ pub enum PatchError {
     Aborted(String),
     /// The selection was made on a patch that changed since.
     Selection(SelectionError),
+    /// The stash entry could not be shown: dropped elsewhere, refused by Git,
+    /// or too large.
+    Stash(StashError),
     Git(GitFailure),
 }
 
@@ -525,6 +545,7 @@ impl PatchError {
             Self::NothingToExport | Self::Truncated => DIFF_COMMAND,
             Self::NotAncestor(_) => ANCESTOR_COMMAND,
             Self::Aborted(_) => AM_COMMAND,
+            Self::Stash(_) => STASH_COMMAND,
             Self::NotAPatch | Self::NotAMailbox | Self::TooLarge(_) | Self::Refused(_) => {
                 CHECK_COMMAND
             }
@@ -573,6 +594,7 @@ impl fmt::Display for PatchError {
                 "git am stopped and was aborted, so the repository is as it was: {stderr}"
             ),
             Self::Selection(error) => write!(formatter, "{error}"),
+            Self::Stash(error) => write!(formatter, "{error}"),
             Self::Git(failure) => write!(formatter, "{failure}"),
         }
     }

@@ -29,6 +29,7 @@ pub mod remote_ops;
 pub mod scan;
 pub mod search;
 pub mod select;
+pub mod stash_ops;
 pub mod summary;
 pub mod sync_ops;
 pub mod writes;
@@ -54,6 +55,10 @@ pub use ref_ops::{
 };
 pub use scan::{
     SKIPPED_DIRECTORY_NAMES, ScanError, ScanHit, ScanHitKind, ScanLimits, ScanOutcome, scan,
+};
+pub use stash_ops::{
+    ApplyOutcome, PopReport, SaveOutcome, Stash, StashDetails, StashError, StashOptions, apply,
+    list, pop, rename, save,
 };
 pub use summary::{
     MAX_BRANCHES, MAX_README_BYTES, MAX_TAGS, Readme, RemoteKind, RemoteSummary, RepoSummary,
@@ -104,6 +109,9 @@ const BRANCH_FORMAT: &str = "--format=%(refname)%00%(refname:short)%00%(objectna
 /// the tag points at: peeled id, short peeled id, date, subject and whether
 /// the tag is annotated. A lightweight tag repeats its own id.
 const TAG_FORMAT: &str = "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(objectname:short)%00%(if)%(*objectname)%(then)%(*objectname)%00%(*objectname:short)%00%(*committerdate:iso8601-strict)%00%(*subject)%00annotated%(else)%(objectname)%00%(objectname:short)%00%(committerdate:iso8601-strict)%00%(subject)%00lightweight%(end)";
+
+/// How [`stash_entries`] names itself in a failure.
+const STASH_LIST_COMMAND: &str = "git stash list --format=%H";
 
 /// `%aN`/`%cN` merge `.mailmap` aliases, so one person keeps one name; `%b` is
 /// the message below the subject, which a commit without a body leaves empty.
@@ -158,6 +166,9 @@ pub struct Refs {
     pub upstreams: Vec<BranchState>,
     /// The stash tip, when at least one entry exists.
     pub stash: Option<CommitHash>,
+    /// Every stash entry, newest first: the walk over the history starts from
+    /// each, since no entry is reachable from another.
+    pub stashes: Vec<CommitHash>,
     /// `user.email` of the repository's configuration, when set.
     pub user_email: Option<String>,
 }
@@ -381,6 +392,7 @@ pub fn refs(root: &Path) -> Result<Refs, GitFailure> {
     let stash = optional(root, ["rev-parse", "--verify", "--quiet", "refs/stash"])?
         .map(|oid| full_oid("git rev-parse --verify --quiet refs/stash", &oid))
         .transpose()?;
+    let stashes = stash_entries(root)?;
     let user_email =
         optional(root, ["config", "--get", "user.email"])?.filter(|email| !email.is_empty());
 
@@ -391,8 +403,20 @@ pub fn refs(root: &Path) -> Result<Refs, GitFailure> {
         tags: parse_tags(&tags.stdout),
         upstreams: ref_ops::branch_states(root)?,
         stash,
+        stashes,
         user_email,
     })
+}
+
+/// The commit of every stash entry, newest first, one per line of
+/// `git stash list --format=%H`.
+fn stash_entries(root: &Path) -> Result<Vec<CommitHash>, GitFailure> {
+    let output = run(root, ["stash", "list", "--no-color", "--format=%H"])?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| full_oid(STASH_LIST_COMMAND, line))
+        .collect()
 }
 
 /// Lists the working-tree changes of the worktree at `root`, untracked files
@@ -403,8 +427,8 @@ pub fn status(root: &Path) -> Result<Vec<WorkingTreeChange>, GitFailure> {
 }
 
 /// The starting points of the history chain of `refs`: the commit every branch
-/// and every tag points at, the stash tip and `HEAD`, each as a full object id
-/// and listed once. Ids rather than ref names, because a ref moves with the
+/// and every tag points at, every stash entry and `HEAD`, each as a full object
+/// id and listed once. Ids rather than ref names, because a ref moves with the
 /// next commit while later pages of a chain must continue where its first page
 /// ended.
 pub fn tips(refs: &Refs) -> Vec<String> {
@@ -413,7 +437,7 @@ pub fn tips(refs: &Refs) -> Vec<String> {
         .iter()
         .map(|branch| &branch.head.0)
         .chain(refs.tags.iter().map(|tag| &tag.target.0))
-        .chain(refs.stash.iter().map(|stash| &stash.0))
+        .chain(refs.stashes.iter().map(|stash| &stash.0))
         .chain(refs.head.iter().map(|head| &head.0))
         .filter(|oid| seen.insert(*oid))
         .cloned()

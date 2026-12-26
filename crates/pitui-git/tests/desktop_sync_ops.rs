@@ -565,13 +565,21 @@ fn a_rejected_push_is_a_report_with_gits_reason_and_the_hints() {
         "refs/heads/main:refs/heads/main",
     ]);
     let config = repo.raw(&["config", "--list", "--show-origin"]);
+    let version = repo.raw(&["--version"]);
+    // One line: the CI report keeps only the two lines after a panic.
+    let flat = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .trim()
+            .replace(['\n', '\r'], " | ")
+    };
     assert!(
         report.notes.iter().any(|note| note.contains("hint:")),
-        "notes: {:?}\ndry run again, as this process runs Git:\n{}{}\nconfig Git reads:\n{}",
+        "notes: {:?} | git: {} | dry run again, as this process runs Git: {} {} | config Git reads: {}",
         report.notes,
-        String::from_utf8_lossy(&again.stdout),
-        String::from_utf8_lossy(&again.stderr),
-        String::from_utf8_lossy(&config.stdout)
+        flat(&version.stdout),
+        flat(&again.stdout),
+        flat(&again.stderr),
+        flat(&config.stdout)
     );
 
     // The push itself is the same report, and nothing moved.

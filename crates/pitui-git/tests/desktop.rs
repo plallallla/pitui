@@ -705,6 +705,56 @@ fn tips_name_each_starting_commit_once() {
 }
 
 #[test]
+fn every_stash_entry_is_a_starting_point_and_a_row_of_the_history() {
+    let (repository, _base, _feature, _main, _merge) = merged_worktree();
+    repository.write("main.txt", "changed\n");
+    repository.git(&["stash"]);
+    repository.write("main.txt", "changed again\n");
+    repository.git(&["stash", "-m", "second"]);
+    let listed: Vec<String> = repository
+        .git(&["stash", "list", "--format=%H"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(listed.len(), 2);
+
+    // No entry is reachable from another, so the walk starts from each.
+    let refs = refs(&repository.path).unwrap();
+    assert_eq!(
+        refs.stashes
+            .iter()
+            .map(|oid| oid.0.clone())
+            .collect::<Vec<_>>(),
+        listed
+    );
+    assert_eq!(refs.stash.as_ref(), refs.stashes.first());
+    let tips = tips(&refs);
+    assert_eq!(
+        tips.iter().filter(|tip| listed.contains(tip)).count(),
+        2,
+        "{tips:?}"
+    );
+
+    let snapshot = snapshot(&repository.path, false, 10).unwrap();
+    let rows: Vec<&str> = snapshot
+        .history
+        .iter()
+        .map(|row| row.oid.0.as_str())
+        .collect();
+    for oid in &listed {
+        assert!(rows.contains(&oid.as_str()), "{oid} is not a row: {rows:?}");
+    }
+    // The commits behind an entry — its base and its index commit, nothing
+    // untracked here — are rows too; the client hides them.
+    let parents: usize = listed
+        .iter()
+        .filter_map(|oid| snapshot.history.iter().find(|row| &row.oid.0 == oid))
+        .map(|row| row.parents.len())
+        .sum();
+    assert_eq!(parents, 4, "each entry has its base and its index commit");
+}
+
+#[test]
 fn history_pages_a_chain_that_concatenate_into_one_walk() {
     let repository = Repo::worktree();
     repository.write("tracked.txt", "one\n");

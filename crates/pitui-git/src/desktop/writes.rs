@@ -335,7 +335,7 @@ fn ignore(root: &Path, rules: &[IgnoreRule]) -> Result<WriteReport, GitFailure> 
 
 /// The arguments of a pathspec command: literal pathspecs, the subcommand with
 /// its own flags, and the pathspecs read from stdin as NUL-separated bytes.
-fn pathspec_args(command: &str, flags: &[&str]) -> Vec<OsString> {
+pub(super) fn pathspec_args(command: &str, flags: &[&str]) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--literal-pathspecs"),
         OsString::from(command),
@@ -350,7 +350,7 @@ fn pathspec_args(command: &str, flags: &[&str]) -> Vec<OsString> {
 
 /// The pre-check, then the raw bytes of `paths` for Git to read as pathspecs:
 /// one NUL-terminated entry each, exactly as Git reported them.
-fn pathspec_input(command: &str, paths: &[GitPath]) -> Result<Vec<u8>, GitFailure> {
+pub(super) fn pathspec_input(command: &str, paths: &[GitPath]) -> Result<Vec<u8>, GitFailure> {
     if paths.is_empty() {
         return Err(GitFailure::new(
             command,
