@@ -14,6 +14,7 @@ use gpui::{Context, Div, MouseDownEvent, Pixels, Point, Stateful, div, prelude::
 use pitui_core::CommitHash;
 use pitui_git::desktop::ref_ops::Track;
 
+use crate::pick_dialogs::ChosenCommit;
 use crate::state::{Session, display_path};
 use crate::sync_dialogs::remote_of;
 use crate::theme;
@@ -67,6 +68,19 @@ pub enum MenuKind {
         show: bool,
         count: usize,
     },
+    /// A commit of the history, or one the reflog names, as `short` and
+    /// `subject` say; `is_head` while it is where HEAD is. `commits` are the
+    /// rows a cherry-pick or a revert would take — this one, or the range
+    /// selected when it lies in it — oldest first. `present` is false for a
+    /// reflog entry whose object Git no longer has.
+    Commit {
+        oid: CommitHash,
+        short: String,
+        subject: String,
+        is_head: bool,
+        commits: Vec<ChosenCommit>,
+        present: bool,
+    },
 }
 
 /// One command of the menu.
@@ -117,6 +131,13 @@ pub enum MenuId {
     ToggleStashes,
     /// The delete dialog over every entry.
     StashDeleteAll,
+    /// The pick dialog, with this commit or the selected range as the
+    /// sequence.
+    CherryPick,
+    /// The revert dialog, with this commit or the selected range.
+    Revert,
+    /// The reset dialog, with this commit as the target.
+    Reset,
 }
 
 impl MenuId {
@@ -154,9 +175,13 @@ const NO_STASHES: &str = "no stashes";
 /// Merging the branch into itself moves nothing, and neither does rebasing
 /// onto it.
 const ALREADY_CURRENT: &str = "already the current branch";
-/// A merge or a rebase would stack on the operation Git has in progress, or
-/// on the unmerged paths one left.
+/// A merge, a rebase, a pick or a reset would stack on the operation Git has
+/// in progress, or on the unmerged paths one left.
 const IN_PROGRESS: &str = "finish the operation in progress first";
+/// A reflog entry whose object is gone: nothing can be done with it.
+const GONE: &str = "object no longer exists";
+/// Cherry-picking the commit HEAD is does nothing but stop on an empty pick.
+const ALREADY_HEAD: &str = "already the current commit";
 
 /// The commands for the ref, frequent first; the ones Git would refuse are
 /// listed greyed with the reason, so the menu never hides why. The session
@@ -283,6 +308,53 @@ fn commands(target: &MenuTarget, busy: bool) -> Vec<MenuItem> {
             MenuId::StashCopy.item("Copy patch"),
             MenuId::Delete.item("Delete stash").danger(),
         ],
+        MenuKind::Commit {
+            short,
+            is_head,
+            commits,
+            present,
+            ..
+        } => {
+            // An object Git no longer has holds every row off; so does an
+            // operation in progress, for what would stack on it. Cherry-picking
+            // the commit HEAD is would only stop on an empty pick.
+            let gone = (!present).then_some(GONE);
+            let held = gone.or(busy.then_some(IN_PROGRESS));
+            let count = commits.len();
+            let caption = match count {
+                1 => short.clone(),
+                count => format!("{count} commits"),
+            };
+            let pick = MenuId::CherryPick.item(format!("Cherry-pick {caption}\u{2026}"));
+            let pick = match held {
+                Some(reason) => pick.greyed(reason),
+                None if *is_head && count == 1 => pick.greyed(ALREADY_HEAD),
+                None => pick,
+            };
+            let revert = MenuId::Revert.item(format!("Revert {caption}\u{2026}"));
+            let revert = match held {
+                Some(reason) => revert.greyed(reason),
+                None => revert,
+            };
+            let reset = MenuId::Reset
+                .item(format!("Reset current branch to {short}\u{2026}"))
+                .danger();
+            let reset = match held {
+                Some(reason) => reset.greyed(reason),
+                None => reset,
+            };
+            vec![
+                pick,
+                revert,
+                reset,
+                MenuId::NewBranch
+                    .item(format!("New branch from {short}\u{2026}"))
+                    .greyed_if(gone.is_some(), GONE),
+                MenuId::NewTag
+                    .item(format!("New tag at {short}\u{2026}"))
+                    .greyed_if(gone.is_some(), GONE),
+            ]
+        }
         MenuKind::Stashes {
             has_changes,
             marked,
@@ -786,5 +858,88 @@ mod tests {
             .find(|item| item.id == MenuId::Rebase)
             .expect("the row is listed");
         assert_eq!(item.reason, Some(IN_PROGRESS));
+    }
+
+    fn commit(short: &str, is_head: bool, count: usize, present: bool) -> MenuTarget {
+        let commits: Vec<ChosenCommit> = (0..count)
+            .map(|at| ChosenCommit {
+                oid: CommitHash(format!("{at:040}")),
+                short: format!("{short}{at}"),
+                subject: format!("Subject {at}"),
+            })
+            .collect();
+        MenuTarget {
+            full_ref: format!("{short} Subject 0"),
+            kind: MenuKind::Commit {
+                oid: CommitHash("0".repeat(40)),
+                short: short.to_string(),
+                subject: "Subject 0".to_string(),
+                is_head,
+                commits,
+                present,
+            },
+        }
+    }
+
+    #[test]
+    fn a_commit_is_picked_reverted_and_reset_to() {
+        let target = commit("abc12345", false, 1, true);
+        let items = menu_items(&target, None);
+        let ids: Vec<MenuId> = items.iter().map(|item| item.id).collect();
+        assert_eq!(
+            ids,
+            [
+                MenuId::CherryPick,
+                MenuId::Revert,
+                MenuId::Reset,
+                MenuId::NewBranch,
+                MenuId::NewTag
+            ]
+        );
+        assert_eq!(items[0].label, "Cherry-pick abc12345\u{2026}");
+        assert_eq!(items[1].label, "Revert abc12345\u{2026}");
+        assert_eq!(items[2].label, "Reset current branch to abc12345\u{2026}");
+        assert!(items[2].danger);
+        assert_eq!(items[3].label, "New branch from abc12345\u{2026}");
+        assert_eq!(items[4].label, "New tag at abc12345\u{2026}");
+        assert!(items.iter().all(|item| item.enabled()));
+    }
+
+    #[test]
+    fn a_range_is_named_by_its_count() {
+        let target = commit("abc12345", false, 3, true);
+        let items = menu_items(&target, None);
+        assert_eq!(items[0].label, "Cherry-pick 3 commits\u{2026}");
+        assert_eq!(items[1].label, "Revert 3 commits\u{2026}");
+        // A revert of the last few commits may include HEAD; a cherry-pick of a
+        // range with HEAD in it still has the others to take.
+        let head = commit("abc12345", true, 3, true);
+        assert!(menu_items(&head, None)[0].enabled());
+        assert!(menu_items(&head, None)[1].enabled());
+    }
+
+    #[test]
+    fn the_commit_head_is_is_not_picked_and_a_gone_object_does_nothing() {
+        let head = commit("abc12345", true, 1, true);
+        let items = menu_items(&head, None);
+        assert_eq!(items[0].reason, Some(ALREADY_HEAD));
+        assert_eq!(items[1].reason, None, "reverting HEAD is a way to undo it");
+        assert_eq!(items[2].reason, None, "a reset to HEAD discards changes");
+        let gone = commit("abc12345", false, 1, false);
+        for item in menu_items(&gone, None) {
+            assert_eq!(item.reason, Some(GONE));
+            assert!(!item.enabled());
+        }
+        let busy = commit("abc12345", false, 1, true);
+        for item in menu_items(&busy, None).into_iter().take(3) {
+            assert_eq!(item.reason, None);
+        }
+        for id in [MenuId::CherryPick, MenuId::Revert, MenuId::Reset] {
+            let item = commands(&busy, true)
+                .into_iter()
+                .find(|item| item.id == id)
+                .expect("the row is listed");
+            assert_eq!(item.reason, Some(IN_PROGRESS));
+        }
     }
 }

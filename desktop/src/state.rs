@@ -11,14 +11,15 @@ use std::{
 };
 
 use pitui_core::{
-    Branch, CommitHash, DiffLineKind, Frontier, GitPath, GraphRow, Tag, WorkingTreeChange,
-    visible_position, visible_rows,
+    Branch, BranchKind, CommitHash, DiffLineKind, Frontier, GitPath, GraphRow, Tag,
+    WorkingTreeChange, visible_position, visible_rows,
 };
 use pitui_git::GitFailure;
 use pitui_git::desktop::merge_ops::{
     MergeError, MergeMode, MergePreview, MergetoolConfig, RebasePreview, Side, SideEffects,
 };
 use pitui_git::desktop::patch_io::{ImportMode, PatchPreview};
+use pitui_git::desktop::pick_ops::PickPreview;
 use pitui_git::desktop::{
     Action, ActionError, ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead,
     CommitReport, CommitRequest, Comparison, Conflict, Details, DiffEnd, HistoryPage, HistoryRow,
@@ -26,6 +27,8 @@ use pitui_git::desktop::{
     Stash, StatusOptions, UntrackedMode, WriteRequest,
     discard::{DiscardRequest, RestoreRequest, RestoreTarget},
     ref_ops::{BranchState, Changes, Start, SwitchTarget, TagDetails, Which},
+    reflog_ops::ReflogEntry,
+    reset_ops::{ResetMode, ResetScope},
     search::SearchOutcome,
     select::{HunkSelection, LineSelection, SelectionError, SelectionRequest, SelectionSide},
 };
@@ -40,6 +43,9 @@ use crate::image_state::{CompositeParts, ImageLoad, ImageMode, ImageRequest, Ima
 use crate::merge_dialogs::{MergeDraft, MergeOption, RebaseDraft, RebaseOption};
 use crate::merge_editor::Choice;
 use crate::patches::{ExportRequest, PatchImport};
+use crate::pick_dialogs::{
+    ChosenCommit, CommitChoice, ParentChoice, PickDraft, PickKind, ResetDraft, next_backup_name,
+};
 use crate::ref_actions::{
     RefDialog, RefField, RefJob, RefOutcome, StashOption, folder_suggestions, switch_label,
     switch_target,
@@ -136,6 +142,8 @@ pub enum RefSubmit {
     Refused,
     /// Nothing asked for a job: no dialog, or the tag details.
     Nothing,
+    /// A further question waits before the job: the hard reset's confirmation.
+    Asking,
 }
 
 /// The commit a copy action names: enough of a history row or of a search hit
@@ -476,6 +484,22 @@ pub enum Outcome {
     Failed,
 }
 
+/// The reflog of `HEAD` as its last reading listed it: newest first, each
+/// entry saying whether its object is still there and whether any ref reaches
+/// it. A reading that failed leaves the entries of the one before and says why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReflogList {
+    pub entries: Vec<ReflogEntry>,
+    /// Entries one reading returns; a longer reflog is cut there.
+    pub limit: usize,
+    pub loading: bool,
+    pub problem: Option<String>,
+}
+
+/// Entries the reflog list reads at most; the rest of a longer log is where
+/// Git's own tools go.
+pub const REFLOG_LIMIT: usize = 5000;
+
 #[derive(Clone, Debug)]
 pub struct Session {
     generation: Generation,
@@ -497,6 +521,10 @@ pub struct Session {
     /// The two ends of a comparison as history indices, `[base, target]`;
     /// `None` while a single commit is selected.
     ends: Option<[usize; 2]>,
+    /// The other end of a range of history rows, as a history index; the rows
+    /// from the selected one to it, inclusive, are what a cherry-pick or a
+    /// revert takes. `None` while a single row is selected.
+    range_end: Option<usize>,
     /// Merges whose side lines are folded away.
     collapsed: HashSet<CommitHash>,
     /// The row folding hid, brought back when that merge expands again.
@@ -601,6 +629,15 @@ pub struct Session {
     /// Rows Git has walked so far, before the stash shaping removed any: the
     /// next page starts here, in Git's count rather than in the list's.
     walked: usize,
+    /// Whether the reflog of `HEAD` is listed in place of the history; a view
+    /// of the tab, not a choice about the repository.
+    reflog_open: bool,
+    /// The reflog as its last reading listed it; `None` until one landed.
+    reflog: Option<ReflogList>,
+    /// The reflog row selected, an index into [`ReflogList::entries`].
+    reflog_selected: Option<usize>,
+    /// Counts the reflog readings, so only the latest lands.
+    reflog_sequence: u64,
     /// The commit search pane: its form, the hits and the one selected.
     search: SearchState,
     /// The commit the notice offers to make the starting point of the history:
@@ -703,6 +740,11 @@ impl Session {
             stashes: Vec::new(),
             show_stashes: true,
             walked: 0,
+            range_end: None,
+            reflog_open: false,
+            reflog: None,
+            reflog_selected: None,
+            reflog_sequence: 0,
             search: SearchState::default(),
             scope_offer: None,
             commit: CommitState::default(),
@@ -762,6 +804,10 @@ impl Session {
         self.visible.clear();
         self.selected = None;
         self.ends = None;
+        self.range_end = None;
+        self.reflog = None;
+        self.reflog_open = false;
+        self.reflog_selected = None;
         self.clear_comparison();
         self.back.clear();
         self.forward.clear();
@@ -1025,6 +1071,133 @@ impl Session {
         }
         self.show_stashes = show;
         true
+    }
+
+    // The reflog ----------------------------------------------------------------
+
+    /// Whether the reflog of `HEAD` is listed in place of the history.
+    pub fn reflog_open(&self) -> bool {
+        self.reflog_open
+    }
+
+    /// The reflog as its last reading listed it; `None` until one landed.
+    pub fn reflog(&self) -> Option<&ReflogList> {
+        self.reflog.as_ref()
+    }
+
+    /// The reflog row selected; `None` until the list landed or once it closed.
+    pub fn reflog_selected_entry(&self) -> Option<&ReflogEntry> {
+        self.reflog.as_ref()?.entries.get(self.reflog_selected?)
+    }
+
+    /// Index of the selected reflog row.
+    pub fn reflog_selected(&self) -> Option<usize> {
+        self.reflog_selected
+    }
+
+    /// Shows or hides the reflog in place of the history; the caller reads the
+    /// list when it opens and asks for the history again when it closes, since
+    /// the selection of the history is kept as it was. The details go with
+    /// the view either way.
+    pub fn toggle_reflog(&mut self) -> bool {
+        self.reflog_open = !self.reflog_open;
+        if !self.reflog_open {
+            self.reflog_selected = None;
+        } else {
+            self.reflog_selected = self
+                .reflog
+                .as_ref()
+                .and_then(|list| (!list.entries.is_empty()).then_some(0));
+        }
+        self.copied = None;
+        self.ends = None;
+        self.range_end = None;
+        self.clear_comparison();
+        self.clear_details();
+        true
+    }
+
+    /// Describes the reading of the reflog to run; `None` while the reflog is
+    /// not on screen. The list is marked as loading, so the view says so.
+    pub fn begin_reflog(&mut self) -> Option<u64> {
+        if !self.reflog_open {
+            return None;
+        }
+        self.reflog_sequence += 1;
+        match &mut self.reflog {
+            Some(list) => list.loading = true,
+            None => {
+                self.reflog = Some(ReflogList {
+                    entries: Vec::new(),
+                    limit: REFLOG_LIMIT,
+                    loading: true,
+                    problem: None,
+                })
+            }
+        }
+        Some(self.reflog_sequence)
+    }
+
+    /// The reflog Git read; a reading that is not the latest, or one that
+    /// landed after the view closed, is dropped. A failure keeps the entries
+    /// of the reading before and says what Git said. The selection lands on
+    /// the newest entry when there was none, and the details follow it.
+    pub fn set_reflog(&mut self, sequence: u64, read: Result<Vec<ReflogEntry>, String>) -> bool {
+        if !self.reflog_open || sequence != self.reflog_sequence {
+            return false;
+        }
+        let Some(list) = self.reflog.as_mut() else {
+            return false;
+        };
+        list.loading = false;
+        match read {
+            Ok(entries) => {
+                let first = entries.first().map(|_| 0);
+                list.entries = entries;
+                list.problem = None;
+                if self
+                    .reflog_selected
+                    .is_none_or(|index| index >= list.entries.len())
+                {
+                    self.reflog_selected = first;
+                    self.clear_details();
+                }
+            }
+            Err(problem) => list.problem = Some(problem),
+        }
+        true
+    }
+
+    /// Selects the reflog row `index`; the details go with the change.
+    pub fn select_reflog(&mut self, index: Option<usize>) -> bool {
+        let len = self.reflog.as_ref().map_or(0, |list| list.entries.len());
+        let clamped = match (index, len) {
+            (Some(index), len) if len > 0 => Some(index.min(len - 1)),
+            _ => None,
+        };
+        if clamped == self.reflog_selected {
+            return false;
+        }
+        self.reflog_selected = clamped;
+        self.copied = None;
+        self.clear_details();
+        true
+    }
+
+    /// Moves the reflog selection by `delta` rows, stopping at the ends;
+    /// `false` when it stayed where it was.
+    pub fn move_reflog_selection(&mut self, delta: isize) -> bool {
+        let Some(index) = self.reflog_selected else {
+            return false;
+        };
+        let Some(moved) = index.checked_add_signed(delta).filter(|moved| {
+            self.reflog
+                .as_ref()
+                .is_some_and(|list| *moved < list.entries.len())
+        }) else {
+            return false;
+        };
+        self.select_reflog(Some(moved))
     }
 
     /// Records the stash entries of the load about to land, so the history it
@@ -1463,11 +1636,17 @@ impl Session {
             _ => None,
         };
         if clamped == self.selected {
+            // Selecting the anchor of a range again collapses it.
+            if self.range_end.take().is_some() {
+                self.copied = None;
+                return true;
+            }
             return false;
         }
         self.selected = clamped;
         self.copied = None;
         self.ends = None;
+        self.range_end = None;
         self.clear_comparison();
         self.details_parent = 0;
         self.clear_details();
@@ -1522,9 +1701,73 @@ impl Session {
             return false;
         }
         self.ends = next;
+        self.range_end = None;
         self.copied = None;
         self.clear_comparison();
         true
+    }
+
+    /// Shift-click on the row at `position`: the range of selected rows grows
+    /// from the selected row to this one, inclusive, and the selection itself
+    /// stays. The range ends at the row the next plain click selects. Reports
+    /// whether the range changed.
+    pub fn extend_selection_to(&mut self, position: usize) -> bool {
+        let Some(&index) = self.visible.get(position) else {
+            return false;
+        };
+        if self.selected.is_none() {
+            return self.select(Some(index));
+        }
+        if self.range_end == Some(index) {
+            return false;
+        }
+        self.range_end = Some(index);
+        self.copied = None;
+        true
+    }
+
+    /// The selected rows as history indexes, `[lo, hi]`: the selected row
+    /// alone, or with the range from it to [`Self::range_end`], every row
+    /// between included; `None` while nothing is selected.
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        let selected = self.selected?;
+        let end = self.range_end.unwrap_or(selected);
+        Some((selected.min(end), selected.max(end)))
+    }
+
+    /// The rows a cherry-pick or a revert takes: the selected row alone, or
+    /// with the range from it to [`Self::range_end`], every row between
+    /// included; oldest first, as Git picks them. Empty while nothing is
+    /// selected.
+    pub fn selected_commits(&self) -> Vec<ChosenCommit> {
+        let Some((lo, hi)) = self.selection_range() else {
+            return Vec::new();
+        };
+        (lo..=hi)
+            .rev()
+            .filter_map(|index| self.history().get(index))
+            .map(|row| ChosenCommit {
+                oid: row.oid.clone(),
+                short: row.oid.short().to_string(),
+                subject: row.subject.clone(),
+            })
+            .collect()
+    }
+
+    /// How many rows [`Self::selected_commits`] names.
+    pub fn selected_commit_count(&self) -> usize {
+        match (self.selected, self.range_end) {
+            (Some(selected), Some(end)) => selected.abs_diff(end) + 1,
+            (Some(_), None) => 1,
+            (None, _) => 0,
+        }
+    }
+
+    /// The on-screen positions of the rows of the selection range, `[lo, hi]`;
+    /// `None` while nothing is selected.
+    pub fn selection_positions(&self) -> Option<(usize, usize)> {
+        let (lo, hi) = self.selection_range()?;
+        Some((self.visible_position(lo)?, self.visible_position(hi)?))
     }
 
     /// Trades the two ends, so the comparison runs the other way. The selection
@@ -2313,14 +2556,19 @@ impl Session {
     }
 
     /// The commit the details describe: the selected hit while the search
-    /// pane is on screen, the selected history row otherwise; `None` while
-    /// the pane has nothing under its selection.
+    /// pane is on screen, the selected reflog entry while the reflog is, the
+    /// selected history row otherwise; `None` while the pane has nothing under
+    /// its selection. A reflog entry whose object is gone names a commit Git
+    /// has nothing to say about, and the details say so rather than a commit.
     pub fn details_target(&self) -> Option<CommitHash> {
         match self.pane {
             Pane::Search => self
                 .search
                 .selected_oid()
                 .map(|oid| CommitHash(oid.to_string())),
+            Pane::History if self.reflog_open => {
+                self.reflog_selected_entry().map(|entry| entry.oid.clone())
+            }
             Pane::History | Pane::Changes => self.selected_oid().cloned(),
         }
     }
@@ -3423,6 +3671,239 @@ impl Session {
         matches!(self.progress, Progress::None) && self.conflicts.is_empty()
     }
 
+    /// Opens the question about cherry-picking or reverting `commits` onto
+    /// the current branch, oldest first; `false` while another question
+    /// waits, Git is busy, Git has an operation in progress, nothing is
+    /// chosen or `HEAD` is unborn. A merge among the rows asks for its
+    /// parent before anything is predicted.
+    pub fn open_pick_dialog(&mut self, kind: PickKind, commits: Vec<ChosenCommit>) -> bool {
+        if !self.ref_dialog_free() || !self.merge_rebase_allowed() {
+            return false;
+        }
+        if commits.is_empty() || self.head_oid().is_none() {
+            return false;
+        }
+        let parents = self.merge_parents(&commits);
+        let branch = self.current_branch().map(str::to_string);
+        self.ref_dialog = Some(RefDialog::Pick(PickDraft::new(
+            kind, branch, commits, parents,
+        )));
+        true
+    }
+
+    /// The parents the merges among `commits` have, numbered from `1`: Git
+    /// takes one number for the whole sequence, so no more than the fewest
+    /// parents of those merges are offered, and a parent is named by its
+    /// subject only where every merge has the same one there.
+    fn merge_parents(&self, commits: &[ChosenCommit]) -> Vec<ParentChoice> {
+        let merges: Vec<&HistoryRow> = commits
+            .iter()
+            .filter_map(|commit| self.find_commit(&commit.oid))
+            .filter_map(|index| self.history().get(index))
+            .filter(|row| row.parents.len() > 1)
+            .collect();
+        let Some(count) = merges.iter().map(|row| row.parents.len()).min() else {
+            return Vec::new();
+        };
+        (0..count)
+            .map(|at| {
+                let first = &merges[0].parents[at];
+                let same = merges.iter().all(|row| row.parents.get(at) == Some(first));
+                ParentChoice {
+                    number: at + 1,
+                    short: first.short().to_string(),
+                    subject: same
+                        .then(|| self.find_commit(first))
+                        .flatten()
+                        .and_then(|index| self.history().get(index))
+                        .map(|row| row.subject.clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// Opens the question about resetting the current branch to `commit`, with
+    /// a backup ref proposed under a name no branch has; `false` while another
+    /// question waits or Git is busy. What the reset would touch is counted
+    /// by the caller and lands through [`Self::set_reset_scope`].
+    pub fn open_reset_dialog(&mut self, commit: &ChosenCommit) -> bool {
+        if !self.ref_dialog_free() {
+            return false;
+        }
+        let from = self.head_oid().map(|oid| {
+            (
+                oid.short().to_string(),
+                self.find_commit(oid)
+                    .and_then(|index| self.history().get(index))
+                    .map_or_else(String::new, |row| row.subject.clone()),
+            )
+        });
+        let changed_paths = self
+            .loaded
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .changes
+                    .iter()
+                    .filter(|change| !change.is_ignored() && !change.is_untracked())
+                    .map(|change| change.path.as_str().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let names: Vec<String> = self
+            .branches()
+            .iter()
+            .filter(|branch| branch.kind == BranchKind::Local)
+            .map(|branch| branch.name.0.clone())
+            .collect();
+        let branch = self.current_branch().map(str::to_string);
+        let backup = next_backup_name(branch.as_deref(), &names);
+        self.ref_dialog = Some(RefDialog::Reset(ResetDraft::new(
+            branch,
+            commit.oid.clone(),
+            commit.short.clone(),
+            commit.subject.clone(),
+            from,
+            changed_paths,
+            backup,
+        )));
+        true
+    }
+
+    /// The commit the list row `position` names — of the reflog while it is
+    /// listed, else of the history — and the commits a pick from it would
+    /// take: that one, or the range selected when the row lies in it. `None`
+    /// for a row that is not one, or an entry whose object Git no longer has
+    /// when the history is listed.
+    pub fn commit_at(&self, position: usize) -> Option<CommitChoice> {
+        if self.reflog_open() {
+            let entry = self.reflog()?.entries.get(position)?;
+            return Some(CommitChoice {
+                oid: entry.oid.clone(),
+                short: entry.short.clone(),
+                subject: entry.description.clone(),
+                is_head: self.head_oid() == Some(&entry.oid),
+                commits: vec![ChosenCommit {
+                    oid: entry.oid.clone(),
+                    short: entry.short.clone(),
+                    subject: entry.description.clone(),
+                }],
+                present: entry.present,
+            });
+        }
+        let index = *self.visible().get(position)?;
+        let row = self.history().get(index)?;
+        let in_range = self
+            .selection_range()
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&index));
+        Some(CommitChoice {
+            oid: row.oid.clone(),
+            short: row.oid.short().to_string(),
+            subject: row.subject.clone(),
+            is_head: self.head_oid() == Some(&row.oid),
+            commits: if in_range {
+                self.selected_commits()
+            } else {
+                vec![ChosenCommit {
+                    oid: row.oid.clone(),
+                    short: row.oid.short().to_string(),
+                    subject: row.subject.clone(),
+                }]
+            },
+            present: true,
+        })
+    }
+
+    /// What Git predicted for the pick dialog's request `key`, as
+    /// [`PickDraft::request_key`] wrote it; `false` when the dialog is closed
+    /// or its request moved on, so the prediction is dropped for the one read
+    /// next.
+    pub fn set_pick_preview(&mut self, key: &str, preview: Result<PickPreview, String>) -> bool {
+        let Some(RefDialog::Pick(draft)) = &mut self.ref_dialog else {
+            return false;
+        };
+        if draft.request_key() != key {
+            return false;
+        }
+        draft.preview = Some(preview);
+        draft.previewed = Some(key.to_string());
+        true
+    }
+
+    /// Flips whether the new commits record where they came from; `false`
+    /// when the pick dialog is not open or is a revert, which records none.
+    pub fn toggle_pick_origin(&mut self) -> bool {
+        let Some(RefDialog::Pick(draft)) = &mut self.ref_dialog else {
+            return false;
+        };
+        if !draft.offers_origin() {
+            return false;
+        }
+        draft.record_origin = !draft.record_origin;
+        draft.error = None;
+        true
+    }
+
+    /// Chooses parent `number` of the merges for the sequence, or none;
+    /// `false` when the pick dialog is not open, asks for no parent, or says
+    /// so already. The prediction is read again for the new request.
+    pub fn set_pick_mainline(&mut self, number: Option<usize>) -> bool {
+        let Some(RefDialog::Pick(draft)) = &mut self.ref_dialog else {
+            return false;
+        };
+        if !draft.needs_mainline() || draft.mainline == number {
+            return false;
+        }
+        draft.mainline = number;
+        draft.error = None;
+        true
+    }
+
+    /// What Git counted for the reset dialog; `false` when it is closed. The
+    /// commit the branch moves from is named from the count where the history
+    /// did not have it.
+    pub fn set_reset_scope(&mut self, scope: Result<ResetScope, String>) -> bool {
+        let Some(RefDialog::Reset(draft)) = &mut self.ref_dialog else {
+            return false;
+        };
+        if draft.from.is_none()
+            && let Ok(scope) = &scope
+            && scope.head.is_some()
+        {
+            draft.from = Some((scope.short.clone(), scope.subject.clone()));
+        }
+        draft.scope = Some(scope);
+        true
+    }
+
+    /// Picks the reset mode; `false` when the reset dialog is not open or
+    /// already says so. A sentence Git said goes with the change.
+    pub fn set_reset_mode(&mut self, mode: ResetMode) -> bool {
+        let Some(RefDialog::Reset(draft)) = &mut self.ref_dialog else {
+            return false;
+        };
+        if draft.mode == mode {
+            return false;
+        }
+        draft.mode = mode;
+        draft.error = None;
+        true
+    }
+
+    /// Flips whether a backup ref keeps the commits before the reset; `false`
+    /// when the reset dialog is not open or there is nothing to back up.
+    pub fn toggle_reset_backup(&mut self) -> bool {
+        let Some(RefDialog::Reset(draft)) = &mut self.ref_dialog else {
+            return false;
+        };
+        if draft.from.is_none() {
+            return false;
+        }
+        draft.backup = !draft.backup;
+        draft.error = None;
+        true
+    }
+
     /// Opens the rename question with the current name in the field.
     pub fn open_rename_branch(&mut self, old: &str) -> bool {
         if !self.ref_dialog_free() {
@@ -3586,6 +4067,7 @@ impl Session {
             ) => Some(name),
             (RefDialog::Merge(MergeDraft { source, .. }), RefField::Name) => Some(source),
             (RefDialog::Rebase(RebaseDraft { onto, .. }), RefField::Name) => Some(onto),
+            (RefDialog::Reset(ResetDraft { backup_name, .. }), RefField::Name) => Some(backup_name),
             (
                 RefDialog::NewTag { message, .. }
                 | RefDialog::StashSave { message, .. }
@@ -3608,6 +4090,7 @@ impl Session {
             ) => Some(name),
             (RefDialog::Merge(MergeDraft { source, .. }), RefField::Name) => Some(source),
             (RefDialog::Rebase(RebaseDraft { onto, .. }), RefField::Name) => Some(onto),
+            (RefDialog::Reset(ResetDraft { backup_name, .. }), RefField::Name) => Some(backup_name),
             (
                 RefDialog::NewTag { message, .. }
                 | RefDialog::StashSave { message, .. }
@@ -3797,6 +4280,16 @@ impl Session {
     /// A key in the field `which` of the open dialog: Enter submits, Escape
     /// cancels, anything else edits.
     pub fn ref_field_key(&mut self, which: RefField, key: Key) -> RefEdit {
+        // A question sits over the dialog: the field beneath it takes no key,
+        // and Esc answers the question, not the dialog.
+        if self.confirm.is_some() {
+            return if key == Key::Escape {
+                self.cancel_confirm();
+                RefEdit::Escape
+            } else {
+                RefEdit::Ignored
+            };
+        }
         let Some(input) = self.ref_field_mut(which) else {
             return RefEdit::Ignored;
         };
@@ -3816,14 +4309,34 @@ impl Session {
         }
     }
 
-    /// The answer of the open dialog as a job; what Git would not take keeps
-    /// the dialog, with the sentence under the fields.
+    /// The answer of the open dialog as a job, as Enter in one of its fields
+    /// gives it; what Git would not take keeps the dialog, with the sentence
+    /// under the fields. A hard reset is not answered this way: it runs from
+    /// its button alone, so a key meant for the name field never discards the
+    /// working tree.
     pub fn submit_ref_dialog(&mut self) -> RefSubmit {
+        if matches!(&self.ref_dialog, Some(RefDialog::Reset(draft)) if draft.hard()) {
+            return RefSubmit::Nothing;
+        }
+        self.answer_ref_dialog()
+    }
+
+    /// The answer of the open dialog as a job, from its button; what Git would
+    /// not take keeps the dialog, with the sentence under the fields. A hard
+    /// reset that discards changes asks first, over the dialog.
+    pub fn answer_ref_dialog(&mut self) -> RefSubmit {
         let Some(dialog) = &self.ref_dialog else {
             return RefSubmit::Nothing;
         };
         if self.ref_busy() {
             return RefSubmit::Refused;
+        }
+        if matches!(dialog, RefDialog::Reset(draft) if draft.asks()) {
+            return if self.open_hard_reset_confirm() {
+                RefSubmit::Asking
+            } else {
+                RefSubmit::Refused
+            };
         }
         let Some(result) = dialog.job() else {
             return RefSubmit::Nothing;
@@ -3840,6 +4353,32 @@ impl Session {
                 RefSubmit::Refused
             }
         }
+    }
+
+    /// Asks whether to run the hard reset the open dialog describes, since it
+    /// discards changes no reflog holds; the dialog stays under the question,
+    /// so a "no" leaves the modes to choose from. `false` when the reset
+    /// dialog is closed or would discard nothing.
+    pub fn open_hard_reset_confirm(&mut self) -> bool {
+        let Some(RefDialog::Reset(draft)) = &self.ref_dialog else {
+            return false;
+        };
+        if !draft.asks() {
+            return false;
+        }
+        let paths = draft
+            .changed_paths
+            .iter()
+            .map(|path| GitPath::from(path.as_str()))
+            .collect();
+        let kind = ConfirmKind::HardReset {
+            branch: draft.branch.clone(),
+            short: draft.short.clone(),
+            paths,
+            backup: draft.backup.then(|| draft.backup_name.text().to_string()),
+        };
+        self.open_confirm(kind, None);
+        true
     }
 
     /// Closes the open dialog; a job in flight still lands.
@@ -12941,5 +13480,502 @@ mod tests {
         assert!(session.select_merge_line(7));
         assert_eq!(session.merge_editor().expect("open").selected, 1);
         assert!(!session.select_merge_line(5), "between the conflicts");
+    }
+
+    // Cherry-pick, revert and reset ------------------------------------------
+
+    fn picked(oid: &str) -> ChosenCommit {
+        ChosenCommit {
+            oid: CommitHash(oid.to_string()),
+            short: oid.to_string(),
+            subject: "Add the analysis engine".to_string(),
+        }
+    }
+
+    fn pick_draft(session: &Session) -> &PickDraft {
+        match session.ref_dialog() {
+            Some(RefDialog::Pick(draft)) => draft,
+            _ => panic!("the pick dialog is not open"),
+        }
+    }
+
+    fn reset_draft(session: &Session) -> &ResetDraft {
+        match session.ref_dialog() {
+            Some(RefDialog::Reset(draft)) => draft,
+            _ => panic!("the reset dialog is not open"),
+        }
+    }
+
+    fn predicted(oids: &[&str]) -> Result<PickPreview, String> {
+        Ok(PickPreview {
+            steps: oids
+                .iter()
+                .map(|oid| pitui_git::desktop::pick_ops::Step {
+                    oid: CommitHash((*oid).to_string()),
+                    short: (*oid).to_string(),
+                    subject: "Add the analysis engine".to_string(),
+                    conflicts: Vec::new(),
+                    unknown: None,
+                    already_there: false,
+                })
+                .collect(),
+            branch: Some("main".to_string()),
+        })
+    }
+
+    fn scope(conflicts: usize) -> Result<ResetScope, String> {
+        Ok(ResetScope {
+            head: Some(CommitHash("c".to_string())),
+            short: "c".to_string(),
+            subject: "Add the analysis engine".to_string(),
+            staged: 1,
+            unstaged: 2,
+            untracked: 1,
+            conflicts,
+        })
+    }
+
+    fn entry(oid: &str, selector: &str, description: &str, present: bool) -> ReflogEntry {
+        ReflogEntry {
+            oid: CommitHash(oid.to_string()),
+            short: oid.to_string(),
+            selector: selector.to_string(),
+            description: description.to_string(),
+            time: "2026-12-20 10:00:00 +0000".to_string(),
+            present,
+            lost: !present,
+        }
+    }
+
+    #[test]
+    fn a_shift_click_extends_the_selection_and_the_commits_come_oldest_first() {
+        let (mut session, _) = loaded(chain());
+        assert_eq!(session.selected_commit_count(), 1);
+        assert_eq!(session.selection_positions(), Some((0, 0)), "one row");
+        assert!(
+            !session.extend_selection_to(3),
+            "there is no fourth row to extend to"
+        );
+
+        assert!(session.extend_selection_to(2));
+        assert_eq!(session.selection_positions(), Some((0, 2)));
+        assert_eq!(session.selected_commit_count(), 3);
+        let oids: Vec<String> = session
+            .selected_commits()
+            .into_iter()
+            .map(|commit| commit.oid.0)
+            .collect();
+        assert_eq!(oids, ["a", "b", "c"], "oldest first, as Git picks them");
+        assert!(!session.extend_selection_to(2), "the same end again");
+        assert_eq!(session.selected_index(), Some(0), "the anchor stays");
+
+        // A row inside the range lends the whole range; one outside, itself.
+        let inside = session.commit_at(1).expect("row b");
+        assert_eq!(inside.commits.len(), 3);
+        assert!(!inside.is_head, "the row under the click is b, not HEAD");
+        let choice = session.commit_at(0).expect("row c");
+        assert_eq!(choice.short, "c");
+        assert!(choice.is_head);
+        assert!(choice.present);
+        assert_eq!(
+            choice.commits.len(),
+            3,
+            "the row of the range's end lends it whole too"
+        );
+        assert!(session.commit_at(3).is_none());
+
+        // Selecting the anchor again collapses the range; selecting another
+        // row starts over from it.
+        assert!(session.select_visible(0));
+        assert_eq!(session.selection_positions(), Some((0, 0)), "collapsed");
+        assert_eq!(session.selected_commit_count(), 1);
+        assert!(session.extend_selection_to(2));
+        assert!(session.select_visible(1));
+        assert_eq!(session.selection_positions(), Some((1, 1)), "from b alone");
+        let single = session.commit_at(1).expect("row b");
+        assert_eq!(single.commits.len(), 1);
+        assert!(!single.is_head);
+        assert_eq!(single.commits[0].oid.0, "b");
+    }
+
+    #[test]
+    fn a_pick_waits_for_its_parent_then_for_git_and_takes_only_a_fresh_prediction() {
+        use crate::pick_dialogs::PickBlock;
+        use pitui_git::desktop::pick_ops::PickRequest;
+        let (mut session, _) = loaded(merge_history());
+        assert!(
+            !session.open_pick_dialog(PickKind::CherryPick, Vec::new()),
+            "nothing chosen"
+        );
+        assert!(session.open_pick_dialog(PickKind::CherryPick, vec![picked("m"), picked("c")]));
+        assert_eq!(
+            pick_draft(&session).title(),
+            "Cherry-pick 2 commits onto main"
+        );
+        assert!(pick_draft(&session).needs_mainline());
+        assert_eq!(
+            pick_draft(&session).parents.len(),
+            2,
+            "the fewest parents of the merges"
+        );
+        let parents = &pick_draft(&session).parents;
+        assert_eq!(parents[0].number, 1);
+        assert_eq!(parents[0].short, "b");
+        assert_eq!(
+            parents[0].subject.as_deref(),
+            Some("Add the analysis engine")
+        );
+        assert_eq!(parents[1].number, 2);
+        assert_eq!(parents[1].short, "c");
+        assert!(pick_draft(&session).preview_request().is_none());
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Refused);
+        assert!(
+            session.ref_dialog().and_then(RefDialog::error).is_some(),
+            "the sentence names the parent"
+        );
+
+        assert!(session.set_pick_mainline(Some(2)));
+        assert_eq!(pick_draft(&session).request_key(), "m c 2");
+        assert_eq!(
+            pick_draft(&session).preview_request(),
+            Some(Ok(PickRequest {
+                commits: vec![CommitHash("m".into()), CommitHash("c".into())],
+                record_origin: false,
+                mainline: Some(2),
+            }))
+        );
+        assert_eq!(pick_draft(&session).blocked(), Some(PickBlock::Reading));
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Refused);
+
+        let key = pick_draft(&session).request_key();
+        assert!(
+            !session.set_pick_preview("m c 1", predicted(&["m", "c"])),
+            "the answer to another request is dropped"
+        );
+        assert_eq!(pick_draft(&session).blocked(), Some(PickBlock::Reading));
+        assert!(session.set_pick_preview(&key, predicted(&["m", "c"])));
+        assert_eq!(pick_draft(&session).blocked(), None);
+
+        // The origin switch changes the message only, so the prediction of
+        // the merge stands and nothing has to be read again.
+        assert!(session.toggle_pick_origin());
+        assert!(pick_draft(&session).record_origin);
+        assert_eq!(pick_draft(&session).blocked(), None);
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Queued);
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Refused, "not twice");
+        match session.begin_ref() {
+            Some(RefJob::CherryPick { request, branch }) => {
+                assert!(request.record_origin);
+                assert_eq!(request.mainline, Some(2));
+                assert_eq!(request.commits.len(), 2);
+                assert_eq!(branch.as_deref(), Some("main"));
+            }
+            other => panic!("a cherry-pick, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_revert_offers_no_origin_and_a_detached_head_is_refused() {
+        use crate::pick_dialogs::PickBlock;
+        use pitui_git::desktop::pick_ops::RevertRequest;
+        let (mut session, _) = loaded(chain());
+        assert!(session.open_pick_dialog(PickKind::Revert, vec![picked("a")]));
+        assert_eq!(pick_draft(&session).title(), "Revert a onto main");
+        assert!(!pick_draft(&session).offers_origin());
+        assert!(!session.toggle_pick_origin());
+        let key = pick_draft(&session).request_key();
+        assert!(session.set_pick_preview(&key, predicted(&["a"])));
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Queued);
+        match session.begin_ref() {
+            Some(RefJob::Revert { request, branch }) => {
+                assert_eq!(
+                    request,
+                    RevertRequest {
+                        commits: vec![CommitHash("a".into())],
+                        mainline: None,
+                    }
+                );
+                assert_eq!(branch.as_deref(), Some("main"));
+            }
+            other => panic!("a revert, not {other:?}"),
+        }
+
+        let mut detached = Session::initial(PathBuf::from("/repo"));
+        let generation = detached.begin_load(PathBuf::from("/repo")).generation;
+        let mut headless = snapshot(chain());
+        headless.branch = None;
+        detached.apply_snapshot(generation, Ok(headless));
+        assert!(detached.open_pick_dialog(PickKind::CherryPick, vec![picked("a")]));
+        assert!(pick_draft(&detached).branch.is_none());
+        assert_eq!(pick_draft(&detached).title(), "Cherry-pick a");
+        assert_eq!(pick_draft(&detached).blocked(), Some(PickBlock::Detached));
+        assert_eq!(detached.answer_ref_dialog(), RefSubmit::Refused);
+        assert!(detached.begin_ref().is_none());
+    }
+
+    #[test]
+    fn a_hard_reset_that_discards_changes_asks_first_and_enter_never_runs_it() {
+        let mut session = loaded_working();
+        let commit = picked("a");
+        assert!(session.open_reset_dialog(&commit));
+        assert!(
+            !session.open_reset_dialog(&commit),
+            "one question at a time"
+        );
+        assert_eq!(reset_draft(&session).title(), "Reset main to a");
+        assert_eq!(
+            reset_draft(&session).mode,
+            ResetMode::Mixed,
+            "Git's default"
+        );
+        assert!(reset_draft(&session).backup);
+        assert_eq!(reset_draft(&session).backup_name.text(), "backup/main-1");
+        assert_eq!(
+            reset_draft(&session).from,
+            Some(("c".to_string(), "Add the analysis engine".to_string()))
+        );
+        assert_eq!(
+            session.answer_ref_dialog(),
+            RefSubmit::Refused,
+            "nothing is counted yet"
+        );
+
+        assert!(session.set_reset_scope(scope(0)));
+        assert!(
+            !reset_draft(&session).asks(),
+            "a mixed reset keeps the working tree"
+        );
+        assert!(!session.open_hard_reset_confirm());
+        assert!(session.set_reset_mode(ResetMode::Hard));
+        assert!(reset_draft(&session).hard() && reset_draft(&session).asks());
+        assert_eq!(
+            reset_draft(&session).lost_lines(),
+            [
+                "src/clash.rs",
+                "src/both.rs",
+                "src/staged.rs",
+                "src/unstaged.rs"
+            ]
+        );
+
+        // Enter in the name field is no answer to a hard reset.
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Nothing);
+        assert!(session.confirm().is_none());
+        assert!(session.ref_dialog().is_some());
+
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Asking);
+        let Some(ConfirmKind::HardReset {
+            branch,
+            short,
+            paths,
+            backup,
+        }) = session.confirm().map(|confirm| confirm.kind().clone())
+        else {
+            panic!("the hard reset's question");
+        };
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(short, "a");
+        assert_eq!(
+            paths,
+            [
+                "src/clash.rs",
+                "src/both.rs",
+                "src/staged.rs",
+                "src/unstaged.rs"
+            ]
+            .map(GitPath::from)
+        );
+        assert_eq!(backup.as_deref(), Some("backup/main-1"));
+        assert!(
+            matches!(session.ref_dialog(), Some(RefDialog::Reset(_))),
+            "the question sits over the dialog"
+        );
+
+        // A key in the field beneath answers the question, never the dialog.
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Enter),
+            RefEdit::Ignored
+        );
+        assert!(session.confirm().is_some());
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Escape),
+            RefEdit::Escape
+        );
+        assert!(session.confirm().is_none(), "the question is gone");
+        assert!(session.ref_dialog().is_some(), "the dialog stays");
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Asking);
+        let ConfirmKind::HardReset { .. } = session.confirm_pending().expect("confirmed") else {
+            panic!("the hard reset's question");
+        };
+        _ = session.cancel_ref_dialog();
+
+        // A hard reset with nothing to discard runs at once; the job names
+        // the backup ref under the name typed.
+        assert!(session.open_reset_dialog(&commit));
+        assert!(session.set_reset_scope(Ok(ResetScope {
+            head: Some(CommitHash("c".into())),
+            short: "c".to_string(),
+            subject: "Add the analysis engine".to_string(),
+            staged: 0,
+            unstaged: 0,
+            untracked: 3,
+            conflicts: 0,
+        })));
+        assert!(session.set_reset_mode(ResetMode::Hard));
+        assert!(reset_draft(&session).hard() && !reset_draft(&session).asks());
+        assert!(
+            reset_draft(&session)
+                .scope_text()
+                .expect("counted")
+                .contains("3 untracked")
+        );
+        assert!(session.toggle_reset_backup());
+        assert!(session.toggle_reset_backup());
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Queued);
+        match session.begin_ref() {
+            Some(RefJob::Reset {
+                target,
+                mode,
+                backup,
+                branch,
+            }) => {
+                assert_eq!(target, CommitHash("a".into()));
+                assert_eq!(mode, ResetMode::Hard);
+                assert_eq!(backup.as_deref(), Some("backup/main-1"));
+                assert_eq!(branch.as_deref(), Some("main"));
+            }
+            other => panic!("a reset, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reset_with_unmerged_paths_or_a_bad_backup_name_stays() {
+        use crate::pick_dialogs::ResetBlock;
+        let mut session = loaded_working();
+        let commit = picked("a");
+        assert!(session.open_reset_dialog(&commit));
+        assert!(session.set_reset_scope(scope(1)));
+        assert_eq!(reset_draft(&session).blocked(), Some(ResetBlock::Conflicts));
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Refused);
+        assert!(session.begin_ref().is_none());
+
+        assert!(session.set_reset_scope(scope(0)));
+        assert_eq!(reset_draft(&session).blocked(), None);
+        assert!(reset_draft(&session).backup, "the backup is on by default");
+        session
+            .ref_field_mut(RefField::Name)
+            .expect("the backup name field")
+            .set_text("bad name");
+        assert_eq!(
+            reset_draft(&session).blocked(),
+            Some(ResetBlock::BackupName(
+                "A name cannot contain ' '.".to_string()
+            ))
+        );
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Refused);
+        session
+            .ref_field_mut(RefField::Name)
+            .expect("the backup name field")
+            .set_text("");
+        assert_eq!(
+            reset_draft(&session).blocked(),
+            Some(ResetBlock::BackupName("Enter a name.".to_string()))
+        );
+        assert_eq!(session.submit_ref_dialog(), RefSubmit::Refused);
+        assert!(session.toggle_reset_backup());
+        assert!(
+            !reset_draft(&session).backup,
+            "off: the name is no longer asked"
+        );
+        assert_eq!(reset_draft(&session).blocked(), None);
+        assert_eq!(
+            session.submit_ref_dialog(),
+            RefSubmit::Queued,
+            "a mixed reset runs on Enter"
+        );
+        match session.begin_ref() {
+            Some(RefJob::Reset { mode, backup, .. }) => {
+                assert_eq!(mode, ResetMode::Mixed);
+                assert_eq!(backup, None);
+            }
+            other => panic!("a reset, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_reflog_lists_where_head_has_been_and_names_the_commit_under_its_row() {
+        let (mut session, _) = loaded(chain());
+        assert!(session.begin_reflog().is_none(), "not on screen");
+        assert!(session.reflog_selected_entry().is_none());
+        assert!(session.toggle_reflog());
+        assert!(session.reflog_open());
+        assert!(session.toggle_reflog(), "and back");
+        assert!(!session.reflog_open());
+
+        assert!(session.toggle_reflog());
+        assert_eq!(
+            session.selected_index(),
+            Some(0),
+            "the history keeps its selection"
+        );
+        let sequence = session.begin_reflog().expect("on screen");
+        assert!(session.reflog().expect("the list").loading);
+        assert!(session.commit_at(0).is_none(), "nothing listed yet");
+        assert!(!session.set_reflog(
+            sequence - 1,
+            Ok(vec![entry("c", "HEAD@{0}", "commit: Add", true)])
+        ));
+        assert!(session.reflog().expect("the list").loading);
+        assert!(session.set_reflog(
+            sequence,
+            Ok(vec![
+                entry("c", "HEAD@{0}", "commit (initial): Add", true),
+                entry("x", "HEAD@{1}", "reset: moving to c", false),
+            ])
+        ));
+        let list = session.reflog().expect("the list");
+        assert!(!list.loading && list.problem.is_none());
+        assert_eq!(list.entries.len(), 2);
+        assert_eq!(session.reflog_selected(), Some(0), "the newest entry");
+        assert_eq!(
+            session.details_target(),
+            Some(CommitHash("c".into())),
+            "the details follow the reflog row"
+        );
+        let current = session.commit_at(0).expect("the newest entry");
+        assert!(current.is_head && current.present);
+        assert_eq!(current.commits.len(), 1);
+
+        assert!(session.move_reflog_selection(1));
+        assert_eq!(session.reflog_selected(), Some(1));
+        assert_eq!(session.details_target(), Some(CommitHash("x".into())));
+        assert!(!session.move_reflog_selection(1), "the end of the list");
+        assert!(!session.move_reflog_selection(-5), "before the start");
+        assert_eq!(session.reflog_selected(), Some(1));
+        let gone = session.commit_at(1).expect("the older entry");
+        assert!(!gone.present && !gone.is_head);
+        assert_eq!(gone.commits[0].oid.0, "x");
+        assert!(!session.select_reflog(Some(9)));
+        assert_eq!(session.reflog_selected(), Some(1), "clamped to the list");
+        assert!(!session.select_reflog(Some(1)), "already there");
+
+        // A failed reading keeps the entries and says what Git said; one that
+        // lands after the view closed is dropped.
+        let sequence = session.begin_reflog().expect("on screen");
+        assert!(session.set_reflog(sequence, Err("fatal: not a git repository".to_string())));
+        let list = session.reflog().expect("the list");
+        assert_eq!(list.entries.len(), 2);
+        assert_eq!(list.problem.as_deref(), Some("fatal: not a git repository"));
+        let sequence = session.begin_reflog().expect("on screen");
+        assert!(session.toggle_reflog());
+        assert!(!session.set_reflog(sequence, Ok(Vec::new())));
+        assert!(session.reflog_selected().is_none());
+        assert!(session.reflog_selected_entry().is_none());
+        assert_eq!(
+            session.details_target(),
+            Some(CommitHash("c".into())),
+            "the details go back to the history row"
+        );
+        assert!(session.commit_at(0).expect("the history again").is_head);
     }
 }

@@ -13,10 +13,13 @@
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::{
     merge_ops::{MergeRequest, RebaseRequest, Side},
+    pick_ops::{PickRequest, RevertRequest},
     ref_ops::{Changes, Deletion, Start, SwitchTarget, TagDetails, Track, Which},
+    reset_ops::ResetMode,
 };
 
 use crate::merge_dialogs::{MergeDraft, RebaseDraft};
+use crate::pick_dialogs::{PickDraft, ResetDraft};
 use crate::state::plural;
 use crate::text_input::TextInput;
 
@@ -121,6 +124,13 @@ pub enum RefDialog {
     /// Rebasing the current branch onto a commit: what Git would replay and
     /// where it would stop.
     Rebase(RebaseDraft),
+    /// Cherry-picking or reverting commits onto the current branch: which
+    /// commits in which order, and what Git predicts for them; see
+    /// [`crate::pick_dialogs`].
+    Pick(PickDraft),
+    /// Resetting the current branch to a commit: the mode, what it touches,
+    /// and the backup ref that keeps the committed history it moves from.
+    Reset(ResetDraft),
 }
 
 /// Why a stash dialog refuses to answer: the two options cannot both hold.
@@ -217,6 +227,27 @@ pub enum RefJob {
         request: RebaseRequest,
         onto: String,
         branch: String,
+    },
+    /// Applies the commits of `request` onto the current branch, in order; a
+    /// sequence that stops on a conflict is left to the operation strip.
+    /// `branch` names where they land, `None` while HEAD is detached.
+    CherryPick {
+        request: PickRequest,
+        branch: Option<String>,
+    },
+    /// Undoes the commits of `request` on the current branch, read as
+    /// [`Self::CherryPick`] reads a pick.
+    Revert {
+        request: RevertRequest,
+        branch: Option<String>,
+    },
+    /// Moves the current branch to `target` by `mode`; `backup` names a branch
+    /// created at the commit the branch moved from, before anything moves.
+    Reset {
+        target: CommitHash,
+        mode: ResetMode,
+        backup: Option<String>,
+        branch: Option<String>,
     },
     /// Settles each unmerged path with `side`'s version — deleting the paths
     /// that side has no version of — and stages the result.
@@ -591,6 +622,8 @@ impl RefDialog {
             Self::DeleteStashes { oids, .. } => Some(Ok(RefJob::StashDrop { oids: oids.clone() })),
             Self::Merge(draft) => Some(draft.job()),
             Self::Rebase(draft) => Some(draft.job()),
+            Self::Pick(draft) => Some(draft.job()),
+            Self::Reset(draft) => Some(draft.job()),
         }
     }
 
@@ -609,6 +642,8 @@ impl RefDialog {
             | Self::DeleteStashes { error, .. } => error.as_deref(),
             Self::Merge(draft) => draft.error.as_deref(),
             Self::Rebase(draft) => draft.error.as_deref(),
+            Self::Pick(draft) => draft.error.as_deref(),
+            Self::Reset(draft) => draft.error.as_deref(),
             Self::TagDetails { details, .. } => match details {
                 Some(Err(error)) => Some(error),
                 _ => None,
@@ -631,6 +666,8 @@ impl RefDialog {
             | Self::DeleteStashes { error: at, .. } => *at = error,
             Self::Merge(draft) => draft.error = error,
             Self::Rebase(draft) => draft.error = error,
+            Self::Pick(draft) => draft.error = error,
+            Self::Reset(draft) => draft.error = error,
             Self::TagDetails { details, .. } => {
                 if let Some(error) = error {
                     *details = Some(Err(error));

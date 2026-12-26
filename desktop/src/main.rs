@@ -41,6 +41,8 @@ mod palette;
 mod patch_dialog;
 mod patch_menu;
 mod patches;
+mod pick_dialog;
+mod pick_dialogs;
 mod quick_launch;
 mod ref_actions;
 mod ref_dialog;

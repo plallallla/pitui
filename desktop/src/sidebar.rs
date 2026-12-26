@@ -75,6 +75,14 @@ pub(crate) fn render_sidebar(
             session.is_some_and(Session::first_parent),
             cx.listener(|view, _, _, cx| view.toggle_first_parent(cx)),
         ))
+        // The reflog of HEAD in place of the history: where the branch has
+        // been, with the commits no ref holds.
+        .child(toggle_row(
+            "nav-reflog",
+            "Reflog",
+            session.is_some_and(Session::reflog_open),
+            cx.listener(|view, _, _, cx| view.toggle_reflog(cx)),
+        ))
         .child(div().flex_none().h(px(8.0)))
         .child(refs_header(session, cx))
         .children(session.map(|session| ref_filter(view, session, window, cx)))

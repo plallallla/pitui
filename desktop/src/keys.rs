@@ -66,7 +66,8 @@ actions!(
         MergePrevConflict,
         MergeTakeOurs,
         MergeTakeTheirs,
-        MergeTakeBoth
+        MergeTakeBoth,
+        ToggleReflog
     ]
 );
 
@@ -132,6 +133,9 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("FetchAll", "cmd-alt-shift-u", "ctrl-alt-shift-u"),
     ("Clone", "cmd-shift-n", "ctrl-shift-n"),
     ("ShowActivity", "cmd-shift-j", "ctrl-shift-j"),
+    // The reflog of HEAD in place of the history; Fork reaches it from the
+    // sidebar only, and ⌘⇧R is the compare swap here.
+    ("ToggleReflog", "cmd-alt-r", "ctrl-alt-r"),
 ];
 
 /// The merge editor's own bindings — ⌘/Ctrl+S saves and resolves,
@@ -245,6 +249,7 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(keys("Push"), Push, None),
         KeyBinding::new(keys("Clone"), Clone, None),
         KeyBinding::new(keys("ShowActivity"), ShowActivity, None),
+        KeyBinding::new(keys("ToggleReflog"), ToggleReflog, None),
         // Space stages or unstages the selected files where the file column of
         // the Local Changes pane has the focus — the only element that carries
         // the `FileColumn` context. Everywhere else the key stays free for the
@@ -395,9 +400,9 @@ mod tests {
     #[test]
     fn every_palette_action_has_a_shortcut_or_is_reached_without_one() {
         // The two panes the sidebar already lists, the remotes the toolbar's
-        // button opens, the conflicts the strip's count opens, and the merge
-        // and rebase dialogs that open from the branch menus as in Fork,
-        // without a key: Fork gives none of them one.
+        // button opens, the conflicts the strip's count opens, and the merge,
+        // rebase, cherry-pick, revert and reset dialogs that open from the
+        // menus as in Fork, without a key: Fork gives none of them one.
         let global_less = [
             "AllCommits",
             "LocalChanges",
@@ -405,6 +410,9 @@ mod tests {
             "ShowConflicts",
             "Merge",
             "Rebase",
+            "CherryPick",
+            "Revert",
+            "Reset",
         ];
         for (action, ..) in crate::palette::ACTIONS {
             let listed = global_less.contains(action);
@@ -433,6 +441,7 @@ mod tests {
             assert_eq!(shortcut("Pull").as_deref(), Some("⌘⇧L"));
             assert_eq!(shortcut("Push").as_deref(), Some("⌘⇧K"));
             assert_eq!(shortcut("CycleLayout").as_deref(), Some("⌘⌥⇧L"));
+            assert_eq!(shortcut("ToggleReflog").as_deref(), Some("⌘⌥R"));
             assert_eq!(commit_keys("Commit"), "cmd-enter");
             assert_eq!(commit_keys("CommitAndPush"), "cmd-shift-enter");
         } else {
@@ -449,14 +458,19 @@ mod tests {
             assert_eq!(shortcut("Pull").as_deref(), Some("Ctrl+Shift+L"));
             assert_eq!(shortcut("Push").as_deref(), Some("Ctrl+Shift+K"));
             assert_eq!(shortcut("CycleLayout").as_deref(), Some("Ctrl+Alt+Shift+L"));
+            assert_eq!(shortcut("ToggleReflog").as_deref(), Some("Ctrl+Alt+R"));
             assert_eq!(commit_keys("Commit"), "ctrl-enter");
             assert_eq!(commit_keys("CommitAndPush"), "ctrl-shift-enter");
         }
         assert_eq!(shortcut("Nope"), None);
         assert_eq!(shortcut("AllCommits"), None);
-        // Merge and rebase open from the branch menus without a key.
+        // Merge and rebase open from the branch menus without a key, as the
+        // pick, the revert and the reset do from the commit menu.
         assert_eq!(shortcut("Merge"), None);
         assert_eq!(shortcut("Rebase"), None);
+        assert_eq!(shortcut("CherryPick"), None);
+        assert_eq!(shortcut("Revert"), None);
+        assert_eq!(shortcut("Reset"), None);
     }
 
     #[test]

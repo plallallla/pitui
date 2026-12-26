@@ -171,6 +171,20 @@ fn panel(
             false,
             true,
         ),
+        RefDialog::Pick(draft) => (
+            draft.title(),
+            crate::pick_dialog::pick_body(draft, cx).into_any_element(),
+            draft.kind.verb().to_string(),
+            false,
+            true,
+        ),
+        RefDialog::Reset(draft) => (
+            draft.title(),
+            crate::pick_dialog::reset_body(draft, view, window, cx).into_any_element(),
+            "Reset".to_string(),
+            draft.hard(),
+            true,
+        ),
     };
     let ready = !busy && (!has_job || matches!(dialog.job(), Some(Ok(_))));
     div()
@@ -907,7 +921,7 @@ fn answers(
             },
             ready,
             danger,
-            cx.listener(|view: &mut Workspace, _, window, cx| view.submit_ref_dialog(window, cx)),
+            cx.listener(|view: &mut Workspace, _, window, cx| view.answer_ref_dialog(window, cx)),
         ));
     }
     row

@@ -171,7 +171,10 @@ pub(crate) fn rebase_body(
 
 /// What Git predicts, in a box: being read, what it could not say, or the
 /// lines of the prediction.
-fn prediction<T>(preview: Option<&Result<T, String>>, lines: &[String]) -> Stateful<Div> {
+pub(crate) fn prediction<T>(
+    preview: Option<&Result<T, String>>,
+    lines: &[String],
+) -> Stateful<Div> {
     let mut box_ = div()
         .id("ref-prediction")
         .flex_none()

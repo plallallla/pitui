@@ -280,7 +280,7 @@ fn answers(confirm: &Confirmation, cx: &Context<Workspace>) -> Div {
                             .hover(|style| style.bg(rgb(0x2a5fc2)))
                     }
                 })
-                .on_click(cx.listener(|view, _, _, cx| view.confirm_go(cx)))
+                .on_click(cx.listener(|view, _, window, cx| view.confirm_go(window, cx)))
                 .child(confirm.confirm_label().to_string()),
         )
 }

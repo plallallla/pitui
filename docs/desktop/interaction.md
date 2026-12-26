@@ -182,6 +182,8 @@ GPUI 只挂载可见行及少量预取行。列表统一滚动源驱动图线、
 - 审阅页列出被改写、已发布、删除的提交与恢复点。执行前核对上下文；冲突转助手、编辑暂停显示待办，重启从真实进行态恢复。不要在失败时自动硬重置。
 - Reset 三选项分别说明是否更改引用、索引、工作树，硬重置默认焦点“取消”。备份引用只能恢复已提交历史。Reflog 可从旧 OID 建分支，不先移动当前 HEAD。Bisect 条显示好/坏两端、当前候选、跳过和退出入口；无法唯一定位时列候选，不硬报成功。
 
+**4C 已交付（2026-12-26）**：拣选与反做——提交图的行右键（⌃点击）菜单 **Cherry-pick {abc1234 | N commits}…** / **Revert …**，⇧点击拉出范围，提交**最旧在前**交给 Git；命令面板同样入口；对象 `gone` 或有操作在进行时置灰并写原因，单独拣选 HEAD 所在提交置灰。对话框标题先说方向（`Cherry-pick 2 commits onto main`），detached HEAD 不可运行并说明要先检出分支；有合并提交时列 **Parent 1 / Parent 2** 单选（`--mainline`），拣选才有 **Record origin**（`-x`，只改信息，不作废预测）；按钮等 Git 的逐提交 `merge-tree` 预测，提交或父一改即 Stale、新预测落地才可点，Enter 运行；停在冲突交 4A 操作条，结果句写停在哪、前面应用了几条、后面还排几条，空的拣选/反做也明说。重置——菜单 **Reset current branch to abc1234…**（危险色）：首行 `c … → abc1234 …`，**Soft / Mixed / Hard** 单选下各一句说明动不动引用、索引、工作树（Mixed 默认），范围行写 staged/unstaged/untracked 数（未合并路径时置灰），Hard 列出会被丢弃的路径并说明 reflog 不记它们，**Back up the commits before** 默认开、名字默认 `backup/<branch>-N` 并写明只保存已提交历史，备份在引用移动前建立。**硬重置有东西可丢时先问**：确认层叠在对话框上，Esc 回对话框、Enter 不算答复，只有 ⌘⏎ / 按钮运行；没东西可丢的硬重置直接跑；结果句写模式与备份引用，硬重置另警告丢了多少路径、reflog 不记。Reflog——侧栏 **Reflog** 开关行、⌘⌥R / Ctrl+Alt+R、命令面板 **Reflog of HEAD** 把提交图换成 `HEAD` 的 reflog（SELECTOR | DESCRIPTION | COMMIT | DATE，最多 5000 条），点击行详情跟着走，右键同一套菜单：**New branch from <oid>…** 从旧 OID 建分支而不动 HEAD，Cherry-pick / Revert / Reset 也从条目出发；对象已不存在的行淡显挂 **gone** 且三项置灰（详情显示 Git 自己的失败，不虚报可恢复），对象在但没有引用到得了的挂 **no ref**；“Reflog of HEAD ×” 芯片回常规历史，历史的选择保留。**已知限制**：多提交的预测是逐提交单独试出的（对话框写明）；reflog 只看 `HEAD`，没有按引用筛选的列表；备份名字不带时间；全部界面只在单测与临时仓层面验证，未经真机走查。
+
 ## 7. 键盘、焦点和反馈
 
 下表为有公开线索的默认映射，依据 [快速启动](https://git-fork.com/blog/posts/quick-launch/)、[图折叠](https://git-fork.com/blog/posts/collapsible-graph/)、[Mac 发布记录][mac] 及 [Windows 发布记录][win]；具体焦点范围仍需双端核验。

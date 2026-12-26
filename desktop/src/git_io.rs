@@ -30,7 +30,10 @@ use pitui_git::desktop::{
         RebaseRequest, Side, SideEffects,
     },
     ongoing,
+    pick_ops::{self, PickError, PickPreview, PickRequest, RevertRequest},
     ref_ops::{self, Deletion, RefError, Restore, SwitchError, TagDetails},
+    reflog_ops::{self, ReflogEntry},
+    reset_ops::{self, ResetError, ResetScope},
     search::{SearchError, SearchOutcome, SearchQuery},
     select,
     stash_ops::{
@@ -49,6 +52,7 @@ use pitui_git::desktop::patch as patches;
 use crate::diff_state::PatchRequest;
 use crate::merge_dialogs::{merge_outcome, rebase_outcome};
 use crate::patches::ExportRequest;
+use crate::pick_dialogs::{PickKind, pick_outcome, reset_outcome};
 use crate::ref_actions::{RefJob, RefOutcome, first_sentence, start_label};
 use crate::state::{LoadRequest, PageRequest, WriteJob, plural};
 
@@ -269,6 +273,11 @@ pub enum RefFailure {
     /// commit, a merge Git refused, a file that changed since the editor read
     /// it, or no merge tool configured.
     Merge(MergeError),
+    /// A cherry-pick or a revert Git would not start or stopped finishing, or
+    /// a reset Git refused: a commit that names none, a sequence Git refused,
+    /// a backup ref Git could not make.
+    Pick(PickError),
+    Reset(ResetError),
     Git(GitFailure),
 }
 
@@ -277,11 +286,18 @@ impl RefFailure {
     /// words without the command that heard them, in one line.
     pub fn message(&self) -> String {
         match self {
-            Self::Ref(RefError::Git(failure)) | Self::Git(failure) => failure.stderr.clone(),
+            Self::Ref(RefError::Git(failure))
+            | Self::Pick(PickError::Git(failure))
+            | Self::Reset(ResetError::Git(failure))
+            | Self::Git(failure) => failure.stderr.clone(),
             Self::Stash(StashError::Git(failure)) => failure.stderr.clone(),
             Self::Merge(MergeError::Git(failure)) => failure.stderr.clone(),
             Self::Merge(MergeError::Refused { stderr, .. }) => stderr.clone(),
+            Self::Pick(PickError::Refused { stderr, .. })
+            | Self::Reset(ResetError::Refused { stderr, .. }) => stderr.clone(),
             Self::Merge(error) => error.to_string(),
+            Self::Pick(error) => error.to_string(),
+            Self::Reset(error) => error.to_string(),
             Self::Stash(error) => error.to_string(),
             Self::Ref(error) => error.to_string(),
             Self::FastForward(FastForwardError::Git(failure)) => failure.stderr.clone(),
@@ -310,6 +326,8 @@ impl fmt::Display for RefFailure {
             Self::FastForward(error) => write!(formatter, "{error}"),
             Self::Stash(error) => write!(formatter, "{error}"),
             Self::Merge(error) => write!(formatter, "{error}"),
+            Self::Pick(error) => write!(formatter, "{error}"),
+            Self::Reset(error) => write!(formatter, "{error}"),
             Self::Git(failure) => write!(formatter, "{failure}"),
         }
     }
@@ -350,6 +368,18 @@ impl From<StashError> for RefFailure {
 impl From<MergeError> for RefFailure {
     fn from(error: MergeError) -> Self {
         Self::Merge(error)
+    }
+}
+
+impl From<PickError> for RefFailure {
+    fn from(error: PickError) -> Self {
+        Self::Pick(error)
+    }
+}
+
+impl From<ResetError> for RefFailure {
+    fn from(error: ResetError) -> Self {
+        Self::Reset(error)
     }
 }
 
@@ -535,6 +565,32 @@ pub async fn run_ref(root: PathBuf, job: RefJob) -> Result<RefOutcome, RefFailur
             let report = merge_ops::rebase(&root, request)?;
             Ok(rebase_outcome(&report, branch, onto))
         }
+        RefJob::CherryPick { request, branch } => {
+            let report = pick_ops::cherry_pick(&root, request)?;
+            Ok(pick_outcome(
+                &report,
+                PickKind::CherryPick,
+                branch.as_deref(),
+            ))
+        }
+        RefJob::Revert { request, branch } => {
+            let report = pick_ops::revert(&root, request)?;
+            Ok(pick_outcome(&report, PickKind::Revert, branch.as_deref()))
+        }
+        RefJob::Reset {
+            target,
+            mode,
+            backup,
+            branch,
+        } => {
+            // Counted before anything moves: what a hard reset discards is
+            // gone once it ran, and the notice says how much that was.
+            let discarded = reset_ops::reset_scope(&root)
+                .map(|scope| scope.staged + scope.unstaged)
+                .unwrap_or(0);
+            let report = reset_ops::reset(&root, target, *mode, backup.as_deref())?;
+            Ok(reset_outcome(&report, branch.as_deref(), discarded))
+        }
         RefJob::TakeSide { paths, side } => {
             let report = merge_ops::take_side(&root, paths, *side)?;
             Ok(taken_side(&report, *side))
@@ -636,6 +692,35 @@ fn paths_text(paths: &[GitPath]) -> String {
 /// is what the dialog shows in place of the prediction.
 pub async fn merge_preview(root: PathBuf, request: MergeRequest) -> Result<MergePreview, String> {
     merge_ops::preview_merge(&root, &request).map_err(|error| error.to_string())
+}
+
+/// Asks Git what the cherry-pick or the revert would do, commit by commit,
+/// each tried on its own; see [`pitui_git::desktop::pick_ops`]. The sentence of
+/// a failure is what the dialog shows in place of the prediction.
+pub async fn pick_preview(
+    root: PathBuf,
+    request: Result<PickRequest, RevertRequest>,
+) -> Result<PickPreview, String> {
+    match &request {
+        Ok(request) => pick_ops::preview_pick(&root, request),
+        Err(request) => pick_ops::preview_revert(&root, request),
+    }
+    .map_err(|error| error.to_string())
+}
+
+/// Counts what a reset of the worktree would touch, changing nothing; see
+/// [`pitui_git::desktop::reset_ops::reset_scope`]. The sentence of a failure is
+/// what the dialog shows in place of the counts.
+pub async fn reset_scope(root: PathBuf) -> Result<ResetScope, String> {
+    reset_ops::reset_scope(&root).map_err(|error| error.to_string())
+}
+
+/// Reads where `HEAD` has been, newest first, each entry with whether its
+/// object is still there and whether any ref reaches it; see
+/// [`pitui_git::desktop::reflog_ops::reflog`]. The sentence of a failure is
+/// what the reflog list shows in place of the entries.
+pub async fn reflog(root: PathBuf, limit: usize) -> Result<Vec<ReflogEntry>, String> {
+    reflog_ops::reflog(&root, limit).map_err(|failure| failure.to_string())
 }
 
 /// Asks Git what the rebase would do, commit by commit; see

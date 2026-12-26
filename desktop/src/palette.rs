@@ -66,6 +66,26 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
         "Rebase the current branch onto a branch, tag or commit",
     ),
     (
+        "CherryPick",
+        "Cherry-pick…",
+        "Cherry-pick the selected commits onto the current branch",
+    ),
+    (
+        "Revert",
+        "Revert…",
+        "Revert the selected commits with new commits",
+    ),
+    (
+        "Reset",
+        "Reset…",
+        "Reset the current branch to the selected commit",
+    ),
+    (
+        "ToggleReflog",
+        "Reflog of HEAD",
+        "Show where HEAD has been, with the commits no ref holds",
+    ),
+    (
         "Clone",
         "Clone Repository…",
         "Clone a URL into a new directory",
@@ -164,19 +184,28 @@ impl Palette {
 
 /// One item per action of [`ACTIONS`], with the keys it is bound to on this
 /// platform. "Reopen Closed Tab" is offered only while a closed tab waits in
-/// some window, "Conflicts…" only while unmerged paths wait, and the merge
-/// and rebase dialogs only with a repository open and no operation in
-/// progress: an action that would do nothing is not listed.
+/// some window, "Conflicts…" only while unmerged paths wait, the merge and
+/// rebase dialogs only with a repository open and no operation in progress,
+/// and the cherry-pick, the revert and the reset only then too, with a commit
+/// of the history selected: an action that would do nothing is not listed.
 pub(crate) fn action_items(app: &AppState, window: WindowId) -> Vec<LaunchItem> {
     let session = app.session(window);
     let conflicts = session.is_some_and(|session| session.conflict_rows() > 0);
     let idle = session
         .is_some_and(|session| session.ongoing().is_none() && session.conflicts().is_empty());
+    let on_commit =
+        session.is_some_and(|session| session.selected_oid().is_some() && !session.reflog_open());
     ACTIONS
         .iter()
         .filter(|(name, ..)| *name != "ReopenTab" || app.can_reopen())
         .filter(|(name, ..)| *name != "ShowConflicts" || conflicts)
-        .filter(|(name, ..)| !matches!(*name, "Merge" | "Rebase") || idle)
+        .filter(|(name, ..)| {
+            !matches!(
+                *name,
+                "Merge" | "Rebase" | "CherryPick" | "Revert" | "Reset"
+            ) || idle
+        })
+        .filter(|(name, ..)| !matches!(*name, "CherryPick" | "Revert" | "Reset") || on_commit)
         .map(|(name, label, detail)| LaunchItem {
             id: LaunchId::Action(name),
             label: (*label).to_owned(),

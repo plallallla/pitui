@@ -5,11 +5,12 @@ use std::ops::Range;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, FontWeight, Hsla, SharedString, Stateful,
-    Window, canvas, div, prelude::*, px, rgb, size, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, FontWeight, Hsla, MouseButton,
+    MouseDownEvent, SharedString, Stateful, Window, canvas, div, prelude::*, px, rgb, size,
+    uniform_list,
 };
 use pitui_core::{EdgeKind, GraphRow, TrackId};
-use pitui_git::desktop::HistoryRow;
+use pitui_git::desktop::{HistoryRow, reflog_ops::ReflogEntry};
 
 use crate::details;
 use crate::state::{self, Session};
@@ -23,6 +24,8 @@ const COLUMN_DATE: f32 = 104.0;
 /// Trailing column that names the ends of a comparison, wide enough for
 /// `▶ target` at the badge's 10px.
 const COLUMN_END: f32 = 56.0;
+/// `HEAD@{N}` of a reflog row, wide enough for four digits at 11.5px.
+const COLUMN_SELECTOR: f32 = 80.0;
 const MAX_REF_BADGES: usize = 2;
 /// Share of the column a held preview covers while the details pane is closed.
 const PREVIEW_SHARE: f32 = 0.45;
@@ -82,15 +85,18 @@ pub(crate) fn render_history(
                 }));
             }
         })
-        .child(render_columns(
-            gutter.width,
-            session.compare_ends().is_some(),
-        ))
-        .children(render_conditions(session, cx))
-        .child(if session.history().is_empty() {
-            empty_history(session).into_any_element()
+        .child(if session.reflog_open() {
+            render_reflog_columns()
         } else {
+            render_columns(gutter.width, session.compare_ends().is_some())
+        })
+        .children(render_conditions(session, cx))
+        // The reflog is listed over an empty history too: it names where HEAD
+        // has been, whatever the log holds.
+        .child(if session.reflog_open() || !session.history().is_empty() {
             split_pane(view, session, gutter, window, cx)
+        } else {
+            empty_history(session).into_any_element()
         })
 }
 
@@ -125,12 +131,19 @@ fn split_pane(
                 this.flex_1()
             }
         })
-        .child(render_list(view, session, gutter, cx))
-        .children(
-            session
-                .has_more()
-                .then(|| render_load_more(session.is_paging(), cx)),
-        )
+        .child(if session.reflog_open() {
+            render_reflog_list(view, session, cx)
+        } else {
+            render_list(view, session, gutter, cx)
+        })
+        // The reflog is read whole, so there is no page to ask for.
+        .when(!session.reflog_open(), |this| {
+            this.children(
+                session
+                    .has_more()
+                    .then(|| render_load_more(session.is_paging(), cx)),
+            )
+        })
         .when(session.previewing() && !open, |this| {
             this.child(preview_overlay(view, window, cx))
         });
@@ -190,10 +203,24 @@ fn preview_overlay(view: &Workspace, window: &Window, cx: &Context<Workspace>) -
         .child(details::render_details(view, window, cx))
 }
 
-/// The thin strip above the list that names every active condition — a limited
-/// scope, first-parent mode, folded merges — with the control that clears it.
+/// The thin strip above the list that names every active condition — the
+/// reflog, a range of rows, a limited scope, first-parent mode, folded merges
+/// — with the control that clears it, where one clears it.
 fn render_conditions(session: &Session, cx: &Context<Workspace>) -> Option<Div> {
     let mut chips: Vec<AnyElement> = Vec::new();
+    if session.reflog_open() {
+        chips.push(
+            condition_chip(
+                "Reflog of HEAD",
+                "clear-reflog",
+                cx.listener(|view, _, _window, cx| view.toggle_reflog(cx)),
+            )
+            .into_any_element(),
+        );
+    } else if let Some(label) = selected_text(session.selected_commit_count()) {
+        // No `×`: a plain click on any row is what ends the range.
+        chips.push(theme::badge(label, theme::accent(), theme::surface()).into_any_element());
+    }
     if let Some(scope) = session.scope() {
         chips.push(
             condition_chip(
@@ -305,6 +332,12 @@ fn condition_button(
         .child(label.into())
 }
 
+/// What the strip says of a selection wider than one row. A single row is the
+/// ordinary selection and gets no words.
+fn selected_text(count: usize) -> Option<String> {
+    (count > 1).then(|| format!("{count} commits selected"))
+}
+
 /// Scope entries as a reader would spell them: `refs/heads/main` becomes `main`
 /// and a full object id is shortened to its first seven characters.
 fn scope_names(scope: &[String]) -> String {
@@ -344,6 +377,12 @@ fn empty_history(session: &Session) -> Div {
             "Git reported no commits for this repository.",
         )
     };
+    placeholder(Some(title), message)
+}
+
+/// The middle of the list area when there is nothing to list: a title over a
+/// line of explanation, or the line alone while a reading is still to land.
+fn placeholder(title: Option<&str>, message: &str) -> Div {
     div()
         .flex_1()
         .flex()
@@ -351,16 +390,17 @@ fn empty_history(session: &Session) -> Div {
         .items_center()
         .justify_center()
         .gap_1()
-        .child(
+        .children(title.map(|title| {
             div()
                 .text_size(px(13.0))
                 .text_color(theme::text())
-                .child(title),
-        )
-        .child(theme::hint(message))
+                .child(title.to_string())
+        }))
+        .child(theme::hint(message.to_string()))
 }
 
-fn render_columns(gutter: f32, comparing: bool) -> Div {
+/// The frame of the strip over the list that names the columns.
+fn column_head() -> Div {
     div()
         .flex_none()
         .h(px(22.0))
@@ -372,6 +412,10 @@ fn render_columns(gutter: f32, comparing: bool) -> Div {
         .bg(theme::topbar())
         .border_b_1()
         .border_color(theme::border())
+}
+
+fn render_columns(gutter: f32, comparing: bool) -> Div {
+    column_head()
         .child(div().flex_none().w(px(gutter)))
         .child(theme::caption("MESSAGE").flex_1().min_w(px(0.0)))
         .child(theme::caption("REFS").flex_none().w(px(COLUMN_REFS)))
@@ -381,6 +425,20 @@ fn render_columns(gutter: f32, comparing: bool) -> Div {
         .when(comparing, |this| {
             this.child(theme::caption("").flex_none().w(px(COLUMN_END)))
         })
+}
+
+/// Column heads of the reflog: the entry's name, what moved HEAD there, the
+/// commit it names and when. No gutter: the entries are one line, not a graph.
+fn render_reflog_columns() -> Div {
+    column_head()
+        .child(
+            theme::caption("SELECTOR")
+                .flex_none()
+                .w(px(COLUMN_SELECTOR)),
+        )
+        .child(theme::caption("DESCRIPTION").flex_1().min_w(px(0.0)))
+        .child(theme::caption("COMMIT").flex_none().w(px(COLUMN_OID)))
+        .child(theme::caption("DATE").flex_none().w(px(COLUMN_DATE)))
 }
 
 fn render_list(
@@ -403,6 +461,9 @@ fn render_list(
                 };
                 let head = session.head_oid().cloned();
                 let selected = session.selected_index();
+                // The rows a shift-click range covers read as one block with
+                // the row selected, since they are what a pick would take.
+                let selection = session.selection_positions();
                 let ends = session.compare_ends();
                 let mut rows: Vec<Stateful<Div>> =
                     Vec::with_capacity(range.end.saturating_sub(range.start));
@@ -426,7 +487,8 @@ fn render_list(
                         index,
                         row.clone(),
                         graph,
-                        selected == Some(index),
+                        selected == Some(index)
+                            || selection.is_some_and(|(lo, hi)| (lo..=hi).contains(&position)),
                         head.as_ref() == Some(&row.oid),
                         session.is_merge(index),
                         session.is_collapsed(index),
@@ -445,6 +507,227 @@ fn render_list(
         .size_full()
         .track_scroll(&scroll),
     )
+}
+
+/// The reflog of `HEAD` where the history would be: one row per place HEAD
+/// was, newest first. It is read whole, so there is no page to ask for, and a
+/// reading that failed keeps the rows of the one before and says why under
+/// them.
+fn render_reflog_list(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
+    let scroll = view.scroll_handle(cx);
+    // No list has landed yet: the reading was asked for when the view opened.
+    let Some(list) = session.reflog() else {
+        return placeholder(None, "Reading the reflog…");
+    };
+    let count = list.entries.len();
+    let loading = list.loading;
+    let limit = list.limit;
+    let problem = list.problem.clone();
+    let rows = div().flex_1().min_h(px(0.0)).relative().child(
+        uniform_list(
+            "reflog",
+            count,
+            cx.processor(move |view, range: Range<usize>, _window, cx| {
+                let Some(session) = view.session(cx) else {
+                    return Vec::new();
+                };
+                let Some(list) = session.reflog() else {
+                    return Vec::new();
+                };
+                let selected = session.reflog_selected();
+                let mut rows: Vec<Stateful<Div>> =
+                    Vec::with_capacity(range.end.saturating_sub(range.start));
+                for index in range {
+                    let Some(entry) = list.entries.get(index) else {
+                        continue;
+                    };
+                    rows.push(reflog_row(index, entry, selected == Some(index), cx));
+                }
+                rows
+            }),
+        )
+        .size_full()
+        .track_scroll(&scroll),
+    );
+    div()
+        .flex_1()
+        .min_h(px(0.0))
+        .relative()
+        .flex()
+        .flex_col()
+        .child(if loading && count == 0 {
+            placeholder(None, "Reading the reflog…").into_any_element()
+        } else if !loading && problem.is_none() && count == 0 {
+            placeholder(
+                Some("The reflog of HEAD is empty"),
+                "Git kept no record of where HEAD has been: the reflog is off, expired, or the branch has no commit yet.",
+            )
+            .into_any_element()
+        } else {
+            rows.into_any_element()
+        })
+        // One line under the rows; a failure is the more pressing of the two.
+        .children(match problem {
+            Some(problem) => Some(reflog_strip(problem, true)),
+            None => (count > 0 && count >= limit)
+                .then(|| reflog_strip(format!("Showing the newest {limit} entries"), false)),
+        })
+}
+
+/// One entry of the reflog. Its index is the position the state layer selects
+/// by and the one the menu speaks while the reflog is listed.
+fn reflog_row(
+    index: usize,
+    entry: &ReflogEntry,
+    selected: bool,
+    cx: &Context<Workspace>,
+) -> Stateful<Div> {
+    div()
+        .id(index)
+        .h(px(theme::ROW_HEIGHT))
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .px_2()
+        .map(|this| {
+            if selected {
+                this.bg(theme::selection())
+            } else {
+                this.hover(|style| style.bg(theme::hover()))
+            }
+        })
+        .on_click(cx.listener(move |view, _, _window, cx| {
+            view.select_reflog(Some(index), cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                view.select_reflog(Some(index), cx);
+                view.open_commit_menu(index, event.position, cx);
+            }),
+        )
+        .when(cfg!(target_os = "macos"), |this| {
+            this.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                    if event.modifiers.control {
+                        view.select_reflog(Some(index), cx);
+                        view.open_commit_menu(index, event.position, cx);
+                    }
+                }),
+            )
+        })
+        .child(reflog_selector_cell(&entry.selector))
+        .child(reflog_description_cell(entry))
+        .child(oid_cell(&entry.short))
+        .child(date_cell(&entry.time))
+}
+
+/// `HEAD@{N}`: the name the entry goes by, and what sets two visits to one
+/// commit apart.
+fn reflog_selector_cell(selector: &str) -> Div {
+    div()
+        .flex_none()
+        .w(px(COLUMN_SELECTOR))
+        .pr_2()
+        .truncate()
+        .text_size(px(11.5))
+        .text_color(theme::text())
+        .child(selector.to_string())
+}
+
+/// What Git wrote of the move, its verb coloured apart. An entry no ref
+/// reaches says so, since this list is the only thing naming its commit; one
+/// whose object is gone is drawn faint with the reason instead — `lost` is
+/// only read for an object still there, and would only repeat `gone`.
+fn reflog_description_cell(entry: &ReflogEntry) -> Div {
+    let (verb, rest) = reflog_description(&entry.description);
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .pr_2()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .text_size(px(12.0))
+        .map(|this| {
+            if entry.present {
+                this.text_color(theme::text())
+            } else {
+                this.text_color(theme::text_faint())
+            }
+        })
+        .children((entry.lost && entry.present).then(|| warning_badge("no ref")))
+        .children((!entry.present).then(|| warning_badge("gone")))
+        .child(match rest.filter(|_| !verb.is_empty()) {
+            Some(rest) => div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_color(theme::accent())
+                        .child(verb.to_string()),
+                )
+                .child(div().min_w(px(0.0)).truncate().child(format!(" {rest}")))
+                .into_any_element(),
+            None => div()
+                .min_w(px(0.0))
+                .truncate()
+                .child(entry.description.to_string())
+                .into_any_element(),
+        })
+}
+
+/// A reflog description as Git wrote it — `commit: Fix`, `reset: moving to
+/// main` — split at the first `: ` into the operation that moved HEAD and
+/// what it says of it. A description without one is all rest: there is no
+/// verb to colour.
+fn reflog_description(text: &str) -> (&str, Option<&str>) {
+    match text.split_once(": ") {
+        Some((verb, rest)) => (verb, Some(rest)),
+        None => ("", Some(text)),
+    }
+}
+
+/// One line under the reflog rows, in the height of the history's "Load more"
+/// strip: what Git said of a reading that failed, in the warning tint, or
+/// that the log was cut at its limit. One line only, since a failure can run
+/// long and the rows above are what the list is for.
+fn reflog_strip(text: String, warning: bool) -> Div {
+    let background = if warning {
+        Hsla::from(rgb(0xf6eedb))
+    } else {
+        theme::topbar()
+    };
+    div()
+        .flex_none()
+        .w_full()
+        .h(px(30.0))
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_t_1()
+        .border_color(theme::border())
+        .bg(background)
+        .child(
+            theme::hint(text)
+                .map(|this| {
+                    if warning {
+                        this.text_color(theme::warning())
+                    } else {
+                        this
+                    }
+                })
+                .min_w(px(0.0))
+                .max_w_full()
+                .truncate(),
+        )
 }
 
 /// Which end of the comparison a row is, if any.
@@ -509,25 +792,50 @@ fn commit_row(
             this.hover(|style| style.bg(theme::hover()))
         })
         .on_click(cx.listener(move |view, event: &ClickEvent, _window, cx| {
-            // ⌘/Ctrl-click picks the ends of a comparison; the modifier is read
-            // off the press, since a release can already be unmodified.
-            let platform = match event {
-                ClickEvent::Mouse(click) => click.down.modifiers.platform,
-                _ => false,
+            // ⌘/Ctrl-click picks the ends of a comparison and shift-click grows
+            // the range; the modifiers are read off the press, since a release
+            // can already be unmodified.
+            let (platform, shift) = match event {
+                ClickEvent::Mouse(click) => {
+                    (click.down.modifiers.platform, click.down.modifiers.shift)
+                }
+                _ => (false, false),
             };
             if platform {
                 view.toggle_end_at(position, cx);
+            } else if shift {
+                view.extend_selection_to(position, cx);
             } else {
                 view.select_index(position, cx);
             }
         }))
+        // The menu acts on the row it was opened on, so that row is selected
+        // first; a ⌃-click is the Mac's right button.
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                view.select_index(position, cx);
+                view.open_commit_menu(position, event.position, cx);
+            }),
+        )
+        .when(cfg!(target_os = "macos"), |this| {
+            this.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                    if event.modifiers.control {
+                        view.select_index(position, cx);
+                        view.open_commit_menu(position, event.position, cx);
+                    }
+                }),
+            )
+        })
         .child(gutter_cell(
             graph, gutter, index, position, merge, collapsed, cx,
         ))
         .child(body_cell(has_body))
         .child(subject_cell(&row.subject, is_head))
         .child(refs_cell(&refs, graph.track, is_head, stash.as_deref()))
-        .child(oid_cell(&row.oid))
+        .child(oid_cell(row.oid.short()))
         .child(author_cell(&row.author, own))
         .child(date_cell(&row.date))
         // The end column is reserved on every row, or the columns would slide
@@ -699,7 +1007,7 @@ fn refs_cell(refs: &[String], track: TrackId, is_head: bool, stash: Option<&str>
         .items_center()
         .gap_1()
         .overflow_hidden()
-        .children(stash.map(stash_badge))
+        .children(stash.map(warning_badge))
         .children(
             refs.iter()
                 .take(MAX_REF_BADGES)
@@ -720,14 +1028,15 @@ fn refs_cell(refs: &[String], track: TrackId, is_head: bool, stash: Option<&str>
         )
 }
 
-/// The chip of a stash entry's row, in the look of the detached HEAD badge in
-/// the toolbar: a warning tint, because an entry is a commit no branch names
-/// and `git stash` will not keep it forever.
-fn stash_badge(selector: &str) -> Div {
-    theme::badge(selector.to_string(), theme::warning(), rgb(0xf6eedb).into())
+/// The chip of a stash entry's row, of a reflog entry no ref reaches and of
+/// one whose object is gone, in the look of the detached HEAD badge in the
+/// toolbar: a warning tint, because each names a commit nothing else will
+/// keep — no branch names it, and `git stash` will not keep it forever.
+fn warning_badge(text: &str) -> Div {
+    theme::badge(text.to_string(), theme::warning(), rgb(0xf6eedb).into())
 }
 
-fn oid_cell(oid: &pitui_core::CommitHash) -> Div {
+fn oid_cell(short: &str) -> Div {
     div()
         .flex_none()
         .w(px(COLUMN_OID))
@@ -735,7 +1044,7 @@ fn oid_cell(oid: &pitui_core::CommitHash) -> Div {
         .truncate()
         .text_size(px(11.0))
         .text_color(theme::text_muted())
-        .child(oid.short().to_string())
+        .child(short.to_string())
 }
 
 /// The author over an avatar placeholder; the user's own commits are the ones
@@ -841,4 +1150,38 @@ fn render_load_more(paging: bool, cx: &Context<Workspace>) -> Div {
             .into_any_element()
         })
         .child(div().flex_none().w_1())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reflog_description, selected_text};
+
+    #[test]
+    fn a_description_splits_into_its_verb_and_the_rest() {
+        assert_eq!(reflog_description("commit: Fix"), ("commit", Some("Fix")));
+        assert_eq!(
+            reflog_description("checkout: moving from main to side"),
+            ("checkout", Some("moving from main to side"))
+        );
+        assert_eq!(
+            reflog_description("commit (merge): Merge branch 'side'"),
+            ("commit (merge)", Some("Merge branch 'side'"))
+        );
+    }
+
+    #[test]
+    fn a_description_without_a_verb_colon_is_all_rest() {
+        assert_eq!(reflog_description("rebase"), ("", Some("rebase")));
+        assert_eq!(reflog_description(""), ("", Some("")));
+        // Only `: ` ends the verb: a bare colon is part of the text.
+        assert_eq!(reflog_description("commit:"), ("", Some("commit:")));
+    }
+
+    #[test]
+    fn only_a_range_of_rows_is_named() {
+        assert_eq!(selected_text(2).as_deref(), Some("2 commits selected"));
+        assert_eq!(selected_text(7).as_deref(), Some("7 commits selected"));
+        assert_eq!(selected_text(1), None);
+        assert_eq!(selected_text(0), None);
+    }
 }

@@ -60,6 +60,16 @@ pub enum ConfirmKind {
     },
     /// The merge editor closes without writing what was typed into `path`.
     DiscardMergeEdit { path: GitPath },
+    /// The current branch moves hard to `short`, and with it the index and the
+    /// working tree: the changes to `paths` are discarded. `branch` is `None`
+    /// while HEAD is detached; `backup` names the ref that keeps the commits
+    /// before, when one is made.
+    HardReset {
+        branch: Option<String>,
+        short: String,
+        paths: Vec<GitPath>,
+        backup: Option<String>,
+    },
 }
 
 /// One line of the dialog: a path, what will happen to it, or a sentence.
@@ -96,6 +106,13 @@ const NOTHING_SAVED: &str = "Nothing is saved: the discarded content cannot be r
 const INDEX_NOTHING_SAVED: &str = "The working tree is not written, so no file is copied.";
 /// What an index restore overwrites that no reference holds.
 const STAGED_LOST: &str = "Staged changes that were never committed are lost.";
+/// What a hard reset takes that no reflog holds; the one thing the user must
+/// know before agreeing.
+const HARD_RESET_LOST: &str = "Nothing is saved: the discarded changes cannot be recovered. The reflog records where HEAD has been, not the working tree.";
+/// A hard reset without a backup ref: the commits before stay reachable for
+/// as long as Git keeps the reflog, which is not a promise.
+const NO_BACKUP_REF: &str =
+    "No backup branch is made; the commits before stay in the reflog of HEAD until Git prunes it.";
 
 impl Confirmation {
     /// The question about `kind`, with the directory a backup is saved in when
@@ -154,6 +171,28 @@ impl Confirmation {
             }
             ConfirmKind::DiscardMergeEdit { path } => {
                 format!("Discard the edits to {path}?")
+            }
+            ConfirmKind::HardReset {
+                branch,
+                short,
+                paths,
+                ..
+            } => {
+                let count = paths.len();
+                match (branch, count) {
+                    (Some(branch), 1) => {
+                        format!("Reset {branch} to {short} and discard the changes to 1 path?")
+                    }
+                    (Some(branch), count) => format!(
+                        "Reset {branch} to {short} and discard the changes to {count} paths?"
+                    ),
+                    (None, 1) => {
+                        format!("Reset HEAD to {short} and discard the changes to 1 path?")
+                    }
+                    (None, count) => {
+                        format!("Reset HEAD to {short} and discard the changes to {count} paths?")
+                    }
+                }
             }
         }
     }
@@ -226,6 +265,18 @@ impl Confirmation {
                 lines
             }
             ConfirmKind::DiscardMergeEdit { .. } => self.notes(),
+            ConfirmKind::HardReset { paths, backup, .. } => {
+                let mut lines: Vec<Line> =
+                    paths.iter().map(|path| Line::Path(path.clone())).collect();
+                lines.push(Line::Note(HARD_RESET_LOST.to_string()));
+                lines.push(Line::Note(match backup {
+                    Some(backup) => format!(
+                        "The commits before stay on {backup}, which holds committed history only."
+                    ),
+                    None => NO_BACKUP_REF.to_string(),
+                }));
+                lines
+            }
         }
     }
 
@@ -266,6 +317,7 @@ impl Confirmation {
                 Side::Theirs => "Take theirs",
             },
             ConfirmKind::DiscardMergeEdit { .. } => "Discard",
+            ConfirmKind::HardReset { .. } => "Reset",
         }
     }
 
@@ -301,7 +353,8 @@ impl Confirmation {
             | ConfirmKind::DiscardFiles { .. }
             | ConfirmKind::Skip { .. }
             | ConfirmKind::Abort { .. }
-            | ConfirmKind::DiscardMergeEdit { .. } => true,
+            | ConfirmKind::DiscardMergeEdit { .. }
+            | ConfirmKind::HardReset { .. } => true,
             ConfirmKind::ResolveSide {
                 deleted, unsaved, ..
             } => !deleted.is_empty() || unsaved.is_some(),
@@ -700,5 +753,55 @@ mod tests {
         assert!(confirm.is_discard());
         assert_eq!(confirm.lines(), [Line::Note(NOTHING_SAVED.to_string())]);
         assert_eq!(confirm.restore_target(), None);
+    }
+
+    #[test]
+    fn a_hard_reset_asks_about_the_paths_and_never_promises_them_back() {
+        let confirm = Confirmation::new(
+            ConfirmKind::HardReset {
+                branch: Some("main".to_string()),
+                short: "abc12345".to_string(),
+                paths: vec![git_path("a.txt"), git_path("src/b.rs")],
+                backup: Some("backup/main-1".to_string()),
+            },
+            None,
+        );
+        assert_eq!(
+            confirm.title(),
+            "Reset main to abc12345 and discard the changes to 2 paths?"
+        );
+        assert_eq!(confirm.confirm_label(), "Reset");
+        assert!(confirm.is_discard());
+        assert_eq!(
+            confirm.lines(),
+            [
+                Line::Path(git_path("a.txt")),
+                Line::Path(git_path("src/b.rs")),
+                Line::Note(HARD_RESET_LOST.to_string()),
+                Line::Note(
+                    "The commits before stay on backup/main-1, which holds committed history \
+                     only."
+                        .to_string()
+                ),
+            ]
+        );
+        // Without a backup ref the reflog is named as what it is: not a promise.
+        let bare = Confirmation::new(
+            ConfirmKind::HardReset {
+                branch: None,
+                short: "abc12345".to_string(),
+                paths: vec![git_path("a.txt")],
+                backup: None,
+            },
+            None,
+        );
+        assert_eq!(
+            bare.title(),
+            "Reset HEAD to abc12345 and discard the changes to 1 path?"
+        );
+        assert_eq!(
+            bare.lines().last(),
+            Some(&Line::Note(NO_BACKUP_REF.to_string()))
+        );
     }
 }

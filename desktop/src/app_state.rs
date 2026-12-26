@@ -20,6 +20,7 @@ use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
 use pitui_git::desktop::merge_ops::{MergeMode, Side};
 use pitui_git::desktop::patch_io::{Exported, ImportMode, PatchError};
+use pitui_git::desktop::reset_ops::ResetMode;
 use pitui_git::desktop::{
     Action, CommitContext, CommitError, CommitReport, Conflict, DiffEnd, HistoryPage,
     discard::RestoreTarget,
@@ -44,12 +45,14 @@ use crate::manager_window::ManagerWindow;
 use crate::merge_dialogs::{MergeOption, RebaseOption};
 use crate::merge_editor::Choice;
 use crate::patches::{self, Destination, ExportRequest};
+use crate::pick_dialogs::{ChosenCommit, PickKind};
 use crate::ref_actions::{RefDialog, RefField, RefJob, RefOutcome, StashOption};
 use crate::search_state::{SEARCH_LIMIT, SearchEdit, SearchField, SearchRequest};
 use crate::settings::Settings;
 use crate::state::{
     self, ActionRequest, CommitOutcome, Copied, DetailsPage, FindEdit, IgnoreEdit, IgnoreKind,
-    Outcome, PageRequest, Pane, RefEdit, RefRequest, RefSubmit, Session, display_path,
+    Outcome, PageRequest, Pane, REFLOG_LIMIT, RefEdit, RefRequest, RefSubmit, Session,
+    display_path,
 };
 use crate::sync_dialogs::{PushCandidate, remote_of};
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
@@ -824,6 +827,7 @@ impl AppState {
                 self.sync_details(tab, cx);
                 self.sync_comparison(tab, cx);
                 self.sync_patch(tab, cx);
+                self.sync_reflog(tab, cx);
                 cx.notify();
             }
             Outcome::Failed => {
@@ -1145,7 +1149,8 @@ impl AppState {
         cx.notify();
     }
 
-    /// `position` is a row of the list as drawn, folded rows not counted.
+    /// `position` is a row of the list as drawn, folded rows not counted; a
+    /// row of the reflog while it is listed.
     pub(crate) fn select_index(
         &mut self,
         window: WindowId,
@@ -1158,7 +1163,12 @@ impl AppState {
         let Some(session) = self.session_mut(tab) else {
             return;
         };
-        if !session.select_visible(position) {
+        let changed = if session.reflog_open() {
+            session.select_reflog(Some(position))
+        } else {
+            session.select_visible(position)
+        };
+        if !changed {
             return;
         }
         self.scroll_handle(tab)
@@ -1347,10 +1357,20 @@ impl AppState {
         if session.pane != Pane::History {
             return;
         }
-        if !session.move_selection(delta) {
+        let moved = if session.reflog_open() {
+            session.move_reflog_selection(delta)
+        } else {
+            session.move_selection(delta)
+        };
+        if !moved {
             return;
         }
-        if let Some(position) = session.selected_visible_position() {
+        let position = if session.reflog_open() {
+            session.reflog_selected()
+        } else {
+            session.selected_visible_position()
+        };
+        if let Some(position) = position {
             self.scroll_handle(tab)
                 .scroll_to_item(position, ScrollStrategy::Nearest);
         }
@@ -1898,8 +1918,10 @@ impl AppState {
             return;
         };
         let mut moved = false;
-        let closed = session.cancel_ref_dialog()
-            || session.cancel_confirm()
+        // The question of a destructive operation sits over a dialog it was
+        // opened from, so it answers first.
+        let closed = session.cancel_confirm()
+            || session.cancel_ref_dialog()
             || session.close_patch_import()
             || session.set_patch_menu_open(false)
             || session.set_ignore_open(false)
@@ -2768,6 +2790,29 @@ impl AppState {
             ConfirmKind::DiscardMergeEdit { .. } => {
                 session.close_merge_editor_forced();
             }
+            // The reset dialog stays under the question; a yes closes it and
+            // runs the reset as the dialog described it.
+            ConfirmKind::HardReset {
+                short,
+                backup,
+                branch,
+                ..
+            } => {
+                let job = RefJob::Reset {
+                    target: CommitHash(short.clone()),
+                    mode: ResetMode::Hard,
+                    backup: backup.clone(),
+                    branch: branch.clone(),
+                };
+                _ = session.cancel_ref_dialog();
+                refs = session.queue_ref_job(job);
+                if !refs {
+                    session.set_write_failure(
+                        "Git is still busy with the last change; reset again once it settled."
+                            .to_string(),
+                    );
+                }
+            }
             _ => {}
         }
         self.pump_writes(tab, cx);
@@ -3461,19 +3506,6 @@ impl AppState {
         true
     }
 
-    /// The answer of the open dialog as a job, run at once or refused with a
-    /// sentence under the fields.
-    pub(crate) fn submit_ref_dialog(&mut self, window: WindowId, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab(window) else {
-            return;
-        };
-        match self.session_mut(tab).map(Session::submit_ref_dialog) {
-            Some(RefSubmit::Queued) => self.run_ref_job_in(tab, cx),
-            Some(_) => cx.notify(),
-            None => {}
-        }
-    }
-
     /// Closes the open dialog; a job in flight still lands.
     pub(crate) fn cancel_ref_dialog(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
@@ -3631,6 +3663,25 @@ impl AppState {
                 })
                 .detach();
             }
+            Some(RefDialog::Pick(draft)) => {
+                let Some(request) = draft.preview_request() else {
+                    return;
+                };
+                let key = draft.request_key();
+                let task = cx.background_spawn(git_io::pick_preview(root, request));
+                cx.spawn(async move |this, cx| {
+                    let preview = task.await;
+                    _ = this.update(cx, |app, cx| {
+                        if app
+                            .session_mut(tab)
+                            .is_some_and(|session| session.set_pick_preview(&key, preview))
+                        {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
             _ => {}
         }
     }
@@ -3691,6 +3742,240 @@ impl AppState {
             self.predict_in(tab, cx);
             cx.notify();
         }
+    }
+
+    // Cherry-picks, reverts, resets and the reflog ---------------------------
+    // The pick dialog asks for a prediction of exactly what it will ask Git to
+    // do, as the merge dialog does; the reset dialog has Git count what the
+    // reset would touch, and a hard reset that discards asks once more.
+
+    /// Opens the question about cherry-picking or reverting the selected rows,
+    /// and reads what Git predicts for them.
+    pub(crate) fn open_pick_dialog(
+        &mut self,
+        window: WindowId,
+        kind: PickKind,
+        commits: Vec<ChosenCommit>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.open_ref_dialog(
+            window,
+            |session| session.open_pick_dialog(kind, commits),
+            cx,
+        ) {
+            return false;
+        }
+        if let Some(tab) = self.active_tab(window) {
+            self.predict_in(tab, cx);
+        }
+        true
+    }
+
+    /// Opens the question about resetting the current branch to `commit`, and
+    /// has Git count what the reset would touch.
+    pub(crate) fn open_reset_dialog(
+        &mut self,
+        window: WindowId,
+        commit: &ChosenCommit,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.open_ref_dialog(window, |session| session.open_reset_dialog(commit), cx) {
+            return false;
+        }
+        if let Some(tab) = self.active_tab(window) {
+            self.read_reset_scope_in(tab, cx);
+        }
+        true
+    }
+
+    /// Counts what the reset would touch for the dialog of `tab`.
+    fn read_reset_scope_in(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::reset_scope(root));
+        cx.spawn(async move |this, cx| {
+            let scope = task.await;
+            _ = this.update(cx, |app, cx| {
+                if app
+                    .session_mut(tab)
+                    .is_some_and(|session| session.set_reset_scope(scope))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Flips whether the picked commits record where they came from, and reads
+    /// the prediction again.
+    pub(crate) fn toggle_pick_origin(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.toggle_pick_origin())
+        {
+            self.predict_in(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Chooses parent `number` for the merges among the picked commits, and
+    /// reads the prediction again.
+    pub(crate) fn set_pick_mainline(
+        &mut self,
+        window: WindowId,
+        number: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_pick_mainline(number))
+        {
+            self.predict_in(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Picks the reset mode of the reset dialog.
+    pub(crate) fn set_reset_mode(
+        &mut self,
+        window: WindowId,
+        mode: ResetMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.set_reset_mode(mode), cx);
+    }
+
+    /// Flips whether a backup ref keeps the commits before the reset.
+    pub(crate) fn toggle_reset_backup(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_session_action(window, Session::toggle_reset_backup, cx);
+    }
+
+    /// The answer of the open dialog from its button; a hard reset that
+    /// discards changes opens the question over the dialog instead.
+    pub(crate) fn answer_ref_dialog(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        match self.session_mut(tab).map(Session::answer_ref_dialog) {
+            Some(RefSubmit::Queued) => self.run_ref_job_in(tab, cx),
+            Some(_) => cx.notify(),
+            None => {}
+        }
+    }
+
+    /// Shows the reflog of `HEAD` in place of the history and reads it, or
+    /// shows the history again.
+    pub(crate) fn toggle_reflog(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if !session.toggle_reflog() {
+            return;
+        }
+        let open = session.reflog_open();
+        if open && session.pane != Pane::History {
+            session.show_pane(Pane::History);
+        }
+        cx.notify();
+        if open {
+            self.load_reflog_in(tab, cx);
+        } else {
+            self.sync_details(tab, cx);
+            self.sync_comparison(tab, cx);
+            self.sync_patch(tab, cx);
+        }
+    }
+
+    /// Reads the reflog for the view of `tab` when it is on screen; a reading
+    /// that lands after the view closed, or after a newer one started, is
+    /// dropped by the session.
+    fn load_reflog_in(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(sequence) = session.begin_reflog() else {
+            return;
+        };
+        let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        let limit = session.reflog().map_or(REFLOG_LIMIT, |list| list.limit);
+        let task = cx.background_spawn(git_io::reflog(root, limit));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let read = task.await;
+            _ = this.update(cx, |app, cx| {
+                if app
+                    .session_mut(tab)
+                    .is_some_and(|session| session.set_reflog(sequence, read))
+                {
+                    app.sync_details(tab, cx);
+                    app.sync_comparison(tab, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the reflog again when it is on screen, so it follows a load that
+    /// landed after a ref job.
+    fn sync_reflog(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.reflog_open())
+        {
+            self.load_reflog_in(tab, cx);
+        }
+    }
+
+    /// Selects the reflog row `index`; the details follow it.
+    pub(crate) fn select_reflog(
+        &mut self,
+        window: WindowId,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        if !session.select_reflog(index) {
+            return;
+        }
+        if let Some(index) = session.reflog_selected() {
+            self.scroll_handle(tab)
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        self.sync_details(tab, cx);
+        cx.notify();
+    }
+
+    /// Extends the selection of the history from the row selected to the list
+    /// row `position`; the selected row and its details stay.
+    pub(crate) fn extend_selection_to(
+        &mut self,
+        window: WindowId,
+        position: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.extend_selection_to(position), cx);
     }
 
     // Conflicts: sides, the merge editor, the external tool ------------------

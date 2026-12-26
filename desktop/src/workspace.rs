@@ -18,6 +18,7 @@ use gpui::{
 };
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::merge_ops::{MergeMode, Side};
+use pitui_git::desktop::reset_ops::ResetMode;
 use pitui_git::desktop::sync_ops::{PullStrategy, PushError, PushReport};
 use pitui_git::desktop::{
     Action, Refs,
@@ -55,6 +56,7 @@ use crate::merge_editor::Choice;
 use crate::palette::{self, Palette, render_palette};
 use crate::patch_dialog;
 use crate::patches::{self, Destination, ExportRequest};
+use crate::pick_dialogs::{ChosenCommit, PickKind};
 use crate::quick_launch::{LaunchId, LaunchItem, Outcome as LaunchOutcome};
 use crate::ref_actions::{
     RefField, RefJob, StashOption, count_text, start_label, switch_target, track_text,
@@ -2520,6 +2522,10 @@ impl Workspace {
             "NewTag" => self.open_new_tag_dialog(window, cx),
             "Merge" => self.open_merge_dialog(None, window, cx),
             "Rebase" => self.open_rebase_dialog(None, window, cx),
+            "CherryPick" => self.pick_selected(PickKind::CherryPick, window, cx),
+            "Revert" => self.pick_selected(PickKind::Revert, window, cx),
+            "Reset" => self.reset_to_selected(window, cx),
+            "ToggleReflog" => self.toggle_reflog(cx),
             "Fetch" => self.fetch(false, cx),
             "FetchAll" => self.fetch(true, cx),
             "Pull" => self.open_pull(window, cx),
@@ -2634,6 +2640,36 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The menu of the list row `position` at the pointer, over everything: a
+    /// commit of the history, or of the reflog while it is listed. The pick
+    /// rows take the range selected when the row lies in it.
+    pub(crate) fn open_commit_menu(
+        &mut self,
+        position: usize,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .session(cx)
+            .and_then(|session| session.commit_at(position))
+            .map(|choice| MenuTarget {
+                full_ref: format!("{} {}", choice.short, choice.subject),
+                kind: MenuKind::Commit {
+                    oid: choice.oid,
+                    short: choice.short,
+                    subject: choice.subject,
+                    is_head: choice.is_head,
+                    commits: choice.commits,
+                    present: choice.present,
+                },
+            })
+        else {
+            return;
+        };
+        self.ref_menu = Some(RefMenu { target, at });
+        cx.notify();
+    }
+
     pub(crate) fn ref_menu(&self) -> Option<&RefMenu> {
         self.ref_menu.as_ref()
     }
@@ -2734,6 +2770,46 @@ impl Workspace {
                 self.open_ref_dialog(window, cx, |app, id, cx| {
                     app.open_delete_tags(id, names, cx)
                 });
+            }
+            // A commit is its own starting point: the branch or the tag is made
+            // at it, the pick takes the commits the menu carries, and the reset
+            // moves the branch to it.
+            (MenuKind::Commit { oid, .. }, MenuId::NewBranch) => {
+                let start = Start::Commit(oid.clone());
+                let label = start_label(&start);
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_new_branch_at(id, start.clone(), label.clone(), cx)
+                });
+            }
+            (MenuKind::Commit { oid, .. }, MenuId::NewTag) => {
+                let start = Start::Commit(oid.clone());
+                let label = start_label(&start);
+                let target = oid.clone();
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_new_tag_at(id, target.clone(), label.clone(), cx)
+                });
+            }
+            (MenuKind::Commit { commits, .. }, MenuId::CherryPick) => {
+                self.open_pick_dialog(PickKind::CherryPick, commits.clone(), window, cx);
+            }
+            (MenuKind::Commit { commits, .. }, MenuId::Revert) => {
+                self.open_pick_dialog(PickKind::Revert, commits.clone(), window, cx);
+            }
+            (
+                MenuKind::Commit {
+                    oid,
+                    short,
+                    subject,
+                    ..
+                },
+                MenuId::Reset,
+            ) => {
+                let commit = ChosenCommit {
+                    oid: oid.clone(),
+                    short: short.clone(),
+                    subject: subject.clone(),
+                };
+                self.open_reset_dialog(&commit, window, cx);
             }
             (_, MenuId::NewBranch) => {
                 let label = start_label(&start);
@@ -3039,6 +3115,116 @@ impl Workspace {
         });
     }
 
+    /// Opens the cherry-pick or the revert dialog over the active tab with
+    /// `commits` as the sequence, oldest first; a dialog already open, an
+    /// operation in progress or unmerged paths keep it from opening.
+    pub(crate) fn open_pick_dialog(
+        &mut self,
+        kind: PickKind,
+        commits: Vec<ChosenCommit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ref_dialog(window, cx, |app, id, cx| {
+            app.open_pick_dialog(id, kind, commits.clone(), cx)
+        });
+    }
+
+    /// Opens the reset dialog over the active tab with `commit` as the target.
+    pub(crate) fn open_reset_dialog(
+        &mut self,
+        commit: &ChosenCommit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ref_dialog(window, cx, |app, id, cx| {
+            app.open_reset_dialog(id, commit, cx)
+        });
+    }
+
+    /// The cherry-pick or the revert of the rows selected in the history, from
+    /// the palette.
+    pub(crate) fn pick_selected(
+        &mut self,
+        kind: PickKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(commits) = self.session(cx).map(Session::selected_commits) else {
+            return;
+        };
+        self.open_pick_dialog(kind, commits, window, cx);
+    }
+
+    /// The reset of the current branch to the row selected in the history,
+    /// from the palette.
+    pub(crate) fn reset_to_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(commit) = self.session(cx).and_then(|session| {
+            let row = session.selected_row()?;
+            Some(ChosenCommit {
+                oid: row.oid.clone(),
+                short: row.oid.short().to_string(),
+                subject: row.subject.clone(),
+            })
+        }) else {
+            return;
+        };
+        self.open_reset_dialog(&commit, window, cx);
+    }
+
+    /// Flips whether the picked commits record where they came from.
+    pub(crate) fn toggle_pick_origin(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_pick_origin(window_id, cx));
+    }
+
+    /// Chooses parent `number` for the merges among the picked commits.
+    pub(crate) fn set_pick_mainline(&mut self, number: Option<usize>, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.set_pick_mainline(window_id, number, cx));
+    }
+
+    /// Picks the reset mode of the reset dialog.
+    pub(crate) fn set_reset_mode(&mut self, mode: ResetMode, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.set_reset_mode(window_id, mode, cx));
+    }
+
+    /// Flips whether a backup ref keeps the commits before the reset.
+    pub(crate) fn toggle_reset_backup(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_reset_backup(window_id, cx));
+    }
+
+    /// The answer of the dialog from its button; a hard reset that discards
+    /// changes asks once more, over the dialog.
+    pub(crate) fn answer_ref_dialog(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.answer_ref_dialog(window_id, cx));
+    }
+
+    /// Shows the reflog of `HEAD` in place of the history, or the history
+    /// again.
+    pub(crate) fn toggle_reflog(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_reflog(window_id, cx));
+    }
+
+    /// Selects the reflog row `index`.
+    pub(crate) fn select_reflog(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.select_reflog(window_id, index, cx));
+    }
+
+    /// Extends the selection of the history from the row selected to the list
+    /// row `position`.
+    pub(crate) fn extend_selection_to(&mut self, position: usize, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.extend_selection_to(window_id, position, cx)
+        });
+    }
+
     /// Takes `side` for the unmerged `paths`: every file gets that side's
     /// version and is staged; a file that would be deleted is asked about
     /// first.
@@ -3194,13 +3380,6 @@ impl Workspace {
         if !matches!(outcome, Outcome::Ignored) {
             cx.stop_propagation();
         }
-    }
-
-    /// The answer of the dialog as a job, or the sentence under the fields.
-    pub(crate) fn submit_ref_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let window_id = self.window;
-        self.with_app(cx, |app, cx| app.submit_ref_dialog(window_id, cx));
-        self.refocus_after_dialog(window, cx);
     }
 
     /// Closes the dialog; a job in flight still lands.
@@ -4106,9 +4285,10 @@ impl Workspace {
 
     /// Answers the question the dialog asks with yes: the write it waited for
     /// runs.
-    pub(crate) fn confirm_go(&mut self, cx: &mut Context<Self>) {
-        let window = self.window;
-        self.with_app(cx, |app, cx| app.confirm_pending(window, cx));
+    pub(crate) fn confirm_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.confirm_pending(window_id, cx));
+        self.refocus_after_dialog(window, cx);
     }
 
     /// Answers the question the dialog asks with no: nothing runs, and the
@@ -4943,7 +5123,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|view, _: &FindPrev, _, cx| view.find_jump(false, cx)))
             .on_action(cx.listener(|view, _: &StageLines, _, cx| view.stage_lines(cx)))
             .on_action(cx.listener(|view, _: &UnstageLines, _, cx| view.unstage_lines(cx)))
-            .on_action(cx.listener(|view, _: &ConfirmGo, _, cx| view.confirm_go(cx)))
+            .on_action(cx.listener(|view, _: &ConfirmGo, window, cx| view.confirm_go(window, cx)))
             .on_action(cx.listener(|view, _: &ExportPatch, _, cx| view.toggle_patch_menu(cx)))
             .on_action(cx.listener(|view, _: &ApplyPatch, _, cx| view.apply_patch_file(cx)))
             .on_action(cx.listener(|view, _: &PastePatch, _, cx| view.paste_patch(cx)))
@@ -4988,9 +5168,9 @@ impl Render for Workspace {
             // even the palette, and a patch waiting to be applied over that.
             .children(activity_panel::render_activity_list(self, cx))
             .children(palette_open.then(|| render_palette(self, window, cx)))
-            .children(confirm_dialog::render_confirm(self, cx))
             .children(patch_dialog::render_patch_dialog(self, cx))
             .children(ref_dialog::render_ref_dialog(self, window, cx))
+            .children(confirm_dialog::render_confirm(self, cx))
             .children(ref_menu::render_ref_menu(self, window, cx))
             .children(remotes_dialog::render_remotes_dialog(self, window, cx))
             .children(render_push_dialog(self, window, cx))
