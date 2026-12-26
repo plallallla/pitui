@@ -31,8 +31,10 @@
 //! report ([`PullOutcome::Conflict`]), not an error: Git left a merge or a
 //! rebase in progress, which [`super::ongoing`] sees and the operation strip
 //! continues. With `autostash`, what became of the stashed changes is part of
-//! the report, since Git applies them itself and may leave them in the stash
-//! list. [`fast_forward`] reads the relation of the two refs first, so a
+//! the report: Git applies them itself and may leave them in the stash list,
+//! and names that in words that differ between its versions, so an index a
+//! finished pull left unmerged settles it whatever Git said.
+//! [`fast_forward`] reads the relation of the two refs first, so a
 //! branch that diverged is refused as such, with the counts, before Git runs.
 
 use std::{
@@ -731,7 +733,8 @@ const PULL_READ_CODES: [i32; 3] = [1, 2, 128];
 /// progress, hints and errors on stderr, and what the merge or the rebase
 /// said on stdout — and from `HEAD` before and after; a pull that stopped on a
 /// conflict is [`PullOutcome::Conflict`], with Git's conflict lines in the
-/// notes and the operation left for [`super::ongoing`] to continue.
+/// notes and the operation left for [`super::ongoing`] to continue. What
+/// became of an autostash is read from the index as well, once Git is done.
 pub fn pull(
     root: &Path,
     options: &PullOptions,
@@ -771,14 +774,37 @@ pub fn pull(
     }
     let after = head(root)?;
     let collected = notes.finish();
-    pull_report(
+    let mut report = pull_report(
         &upstream,
         streamed.code,
         &collected.lines,
         before,
         after,
         collected.notes,
-    )
+    )?;
+    if options.autostash {
+        settle_autostash(root, &mut report)?;
+    }
+    Ok(report)
+}
+
+/// Settles what became of the autostash from the repository itself when the
+/// pull finished and Git's words left it open: changes that came back
+/// conflicted leave the index unmerged, and an autostash a finished pull put
+/// back without a conflict was applied, whatever Git called that. A pull that
+/// stopped on a conflict keeps the autostash for the operation, said or not.
+fn settle_autostash(root: &Path, report: &mut PullReport) -> Result<(), GitFailure> {
+    if report.autostash == Autostash::Applied || matches!(report.outcome, PullOutcome::Conflict) {
+        return Ok(());
+    }
+    if super::ongoing::conflicts(root)?.is_empty() {
+        if report.autostash == Autostash::Kept {
+            report.autostash = Autostash::Applied;
+        }
+    } else {
+        report.autostash = Autostash::Conflict;
+    }
+    Ok(())
 }
 
 fn pull_args(options: &PullOptions) -> Vec<OsString> {
@@ -811,11 +837,18 @@ fn head(root: &Path) -> Result<Option<CommitHash>, GitFailure> {
 }
 
 /// The lines of a pull that say what became of the autostash or how far the
-/// rebase is; the report says them in words.
+/// rebase is; the report says them in words. Git words the autostash two
+/// ways: up to 2.54 in a line or two, since 2.55 as a wrapped paragraph.
 fn is_pull_detail(line: &str) -> bool {
     line.starts_with("Created autostash:")
         || line.starts_with("Applied autostash.")
         || line.starts_with("Applying autostash resulted in conflicts.")
+        || line.starts_with("Your local changes are stashed, however applying them")
+        || line.starts_with("resulted in conflicts.  You can either resolve the conflicts")
+        || line.starts_with("and then discard the stash with \"git stash drop\"")
+        || line.starts_with("do not want to resolve them now, run \"git reset --hard\"")
+        || line.starts_with("apply the local changes later by running \"git stash pop\".")
+        || line.starts_with("Autostash exists; creating a new stash entry.")
         || line.starts_with("Your changes are safe in the stash.")
         || line.starts_with("You can run \"git stash pop\"")
         || line.starts_with("When finished, apply stashed changes")
@@ -833,11 +866,13 @@ fn pull_report(
     notes: Vec<String>,
 ) -> Result<PullReport, PullError> {
     let said = |needle: &str| lines.iter().any(|line| line.contains(needle));
-    let autostash = if said("Applying autostash resulted in conflicts.") {
+    let autostash = if said("Applying autostash resulted in conflicts.")
+        || said("Your local changes are stashed, however applying them")
+    {
         Autostash::Conflict
     } else if said("Applied autostash.") {
         Autostash::Applied
-    } else if said("Created autostash:") {
+    } else if said("Created autostash:") || said("Autostash exists; creating a new stash entry.") {
         Autostash::Kept
     } else {
         Autostash::NotNeeded
@@ -1519,8 +1554,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (unsaved.outcome, unsaved.autostash),
-            (fast_forward, Autostash::Conflict)
+            (&unsaved.outcome, unsaved.autostash),
+            (&fast_forward, Autostash::Conflict)
+        );
+
+        // Since Git 2.55 the same thing is said as a wrapped paragraph.
+        let unsaved_since_2_55 = read(
+            0,
+            &[
+                "Created autostash: 1a2b3c4",
+                "Fast-forward",
+                "Your local changes are stashed, however applying them",
+                "resulted in conflicts.  You can either resolve the conflicts",
+                "and then discard the stash with \"git stash drop\", or, if you",
+                "do not want to resolve them now, run \"git reset --hard\" and",
+                "apply the local changes later by running \"git stash pop\".",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            (&unsaved_since_2_55.outcome, unsaved_since_2_55.autostash),
+            (&fast_forward, Autostash::Conflict)
         );
 
         let stopped = read(
@@ -1558,6 +1612,23 @@ mod tests {
         .unwrap();
         assert_eq!(
             (kept.outcome, kept.autostash),
+            (PullOutcome::Conflict, Autostash::Kept)
+        );
+
+        // A rebase that stops keeps the autostash in its directory and says so
+        // with yet other words.
+        let saved_for_later = read(
+            1,
+            &[
+                "Rebasing (1/2)",
+                "error: could not apply 1a2b3c4... ours",
+                "Autostash exists; creating a new stash entry.",
+                "Your changes are safe in the stash.",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            (saved_for_later.outcome, saved_for_later.autostash),
             (PullOutcome::Conflict, Autostash::Kept)
         );
 
@@ -1614,6 +1685,15 @@ mod tests {
     #[test]
     fn what_git_says_of_a_stash_and_a_rebase_is_not_a_note() {
         assert!(is_pull_detail("Created autostash: 1a2b3c4"));
+        assert!(is_pull_detail(
+            "Your local changes are stashed, however applying them"
+        ));
+        assert!(is_pull_detail(
+            "apply the local changes later by running \"git stash pop\"."
+        ));
+        assert!(is_pull_detail(
+            "Autostash exists; creating a new stash entry."
+        ));
         assert!(is_pull_detail("Rebasing (2/3)"));
         assert!(!is_pull_detail(
             "CONFLICT (content): Merge conflict in f.txt"

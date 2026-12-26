@@ -185,6 +185,13 @@ impl Repo {
         self.command(directory).args(args).output().unwrap()
     }
 
+    /// Runs Git the way the library does, with the environment of this
+    /// process: what Git read there when a report disagrees with the fixture.
+    fn raw(&self, args: &[&str]) -> Output {
+        let mut command = Command::new("git");
+        command.current_dir(&self.path).args(args).output().unwrap()
+    }
+
     /// Whether a ref exists in the repository at `directory`.
     fn has_ref_in(&self, directory: &Path, r#ref: &str) -> bool {
         self.attempt(directory, &["rev-parse", "--verify", "--quiet", r#ref])
@@ -549,10 +556,22 @@ fn a_rejected_push_is_a_report_with_gits_reason_and_the_hints() {
         }
     );
     assert!(report.needs_lease());
+    let again = repo.raw(&[
+        "push",
+        "--dry-run",
+        "--porcelain",
+        "--",
+        "origin",
+        "refs/heads/main:refs/heads/main",
+    ]);
+    let config = repo.raw(&["config", "--list", "--show-origin"]);
     assert!(
         report.notes.iter().any(|note| note.contains("hint:")),
-        "{:?}",
-        report.notes
+        "notes: {:?}\ndry run again, as this process runs Git:\n{}{}\nconfig Git reads:\n{}",
+        report.notes,
+        String::from_utf8_lossy(&again.stdout),
+        String::from_utf8_lossy(&again.stderr),
+        String::from_utf8_lossy(&config.stdout)
     );
 
     // The push itself is the same report, and nothing moved.
@@ -1003,11 +1022,7 @@ fn an_autostash_that_conflicts_is_left_in_the_stash_and_the_paths_unmerged() {
 
     let (outcome, events) = pull_events(&repo, &pull_options(PullStrategy::Merge, true));
     let report = outcome.unwrap();
-    let held = repo
-        .path
-        .join(".git")
-        .join("MERGE_AUTOSTASH")
-        .is_file();
+    let held = repo.path.join(".git").join("MERGE_AUTOSTASH").is_file();
     assert_eq!(
         report.autostash,
         Autostash::Conflict,
