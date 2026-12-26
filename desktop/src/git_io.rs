@@ -25,6 +25,10 @@ use pitui_git::desktop::{
     blob::{self, BlobRead},
     discard,
     discovery::Repository,
+    merge_ops::{
+        self, FileRead, MergeError, MergePreview, MergeRequest, MergetoolConfig, RebasePreview,
+        RebaseRequest, Side, SideEffects,
+    },
     ongoing,
     ref_ops::{self, Deletion, RefError, Restore, SwitchError, TagDetails},
     search::{SearchError, SearchOutcome, SearchQuery},
@@ -43,8 +47,9 @@ use pitui_git::desktop::select::SelectionError;
 use pitui_git::desktop::patch as patches;
 
 use crate::diff_state::PatchRequest;
+use crate::merge_dialogs::{merge_outcome, rebase_outcome};
 use crate::patches::ExportRequest;
-use crate::ref_actions::{RefJob, RefOutcome, start_label};
+use crate::ref_actions::{RefJob, RefOutcome, first_sentence, start_label};
 use crate::state::{LoadRequest, PageRequest, WriteJob, plural};
 
 /// Resolves the repository and worktree identity of `cwd`; see
@@ -260,6 +265,10 @@ pub enum RefFailure {
     /// A stash Git would not save to, apply or drop: an entry that is gone,
     /// options that disagree, or a patch too large to export.
     Stash(StashError),
+    /// A merge, a rebase or a resolution Git would not make: a name that is no
+    /// commit, a merge Git refused, a file that changed since the editor read
+    /// it, or no merge tool configured.
+    Merge(MergeError),
     Git(GitFailure),
 }
 
@@ -270,6 +279,9 @@ impl RefFailure {
         match self {
             Self::Ref(RefError::Git(failure)) | Self::Git(failure) => failure.stderr.clone(),
             Self::Stash(StashError::Git(failure)) => failure.stderr.clone(),
+            Self::Merge(MergeError::Git(failure)) => failure.stderr.clone(),
+            Self::Merge(MergeError::Refused { stderr, .. }) => stderr.clone(),
+            Self::Merge(error) => error.to_string(),
             Self::Stash(error) => error.to_string(),
             Self::Ref(error) => error.to_string(),
             Self::FastForward(FastForwardError::Git(failure)) => failure.stderr.clone(),
@@ -297,6 +309,7 @@ impl fmt::Display for RefFailure {
             Self::Switch(error) => write!(formatter, "{error}"),
             Self::FastForward(error) => write!(formatter, "{error}"),
             Self::Stash(error) => write!(formatter, "{error}"),
+            Self::Merge(error) => write!(formatter, "{error}"),
             Self::Git(failure) => write!(formatter, "{failure}"),
         }
     }
@@ -331,6 +344,12 @@ impl From<GitFailure> for RefFailure {
 impl From<StashError> for RefFailure {
     fn from(error: StashError) -> Self {
         Self::Stash(error)
+    }
+}
+
+impl From<MergeError> for RefFailure {
+    fn from(error: MergeError) -> Self {
+        Self::Merge(error)
     }
 }
 
@@ -500,7 +519,185 @@ pub async fn run_ref(root: PathBuf, job: RefJob) -> Result<RefOutcome, RefFailur
                 stash.selector
             )))
         }
+        RefJob::Merge {
+            request,
+            source,
+            branch,
+        } => {
+            let report = merge_ops::merge(&root, request)?;
+            Ok(merge_outcome(&report, source, branch))
+        }
+        RefJob::Rebase {
+            request,
+            onto,
+            branch,
+        } => {
+            let report = merge_ops::rebase(&root, request)?;
+            Ok(rebase_outcome(&report, branch, onto))
+        }
+        RefJob::TakeSide { paths, side } => {
+            let report = merge_ops::take_side(&root, paths, *side)?;
+            Ok(taken_side(&report, *side))
+        }
+        RefJob::SaveResolution {
+            path,
+            bytes,
+            expected,
+        } => {
+            let resolution = merge_ops::save_resolution(&root, path, bytes, expected)?;
+            Ok(RefOutcome::done(if resolution.remaining == 0 {
+                format!(
+                    "Resolved {path}; every conflict is settled. Continue the operation from its \
+                     strip when the rest of the result is reviewed."
+                )
+            } else {
+                format!(
+                    "Resolved {path}; {} conflict{} remain{}.",
+                    resolution.remaining,
+                    plural(resolution.remaining),
+                    if resolution.remaining == 1 { "s" } else { "" }
+                )
+            }))
+        }
+        RefJob::Mergetool { path, gui } => {
+            let report = merge_ops::run_mergetool(&root, path, *gui)?;
+            let mut message = format!("Ran {} on {path}.", report.tool);
+            if report.staged_by_git {
+                message.push_str(" Git staged the file as resolved.");
+            }
+            if !report.said.is_empty() {
+                message.push(' ');
+                message.push_str(&report.said);
+            }
+            Ok(RefOutcome {
+                message,
+                warning: (!report.staged_by_git).then(|| {
+                    if report.markers_left {
+                        "The file still holds conflict markers; it is not staged. Resolve it \
+                         here or in the tool again."
+                            .to_string()
+                    } else {
+                        "The tool did not say the file is resolved, so it is not staged. \
+                         Review the diff and resolve it here."
+                            .to_string()
+                    }
+                }),
+                deleted: None,
+            })
+        }
     }
+}
+
+/// What taking one side did, as the notice and the banner say it: which files
+/// got that side's version, which it deleted, and which stayed unresolved with
+/// Git's or the client's reason.
+fn taken_side(report: &merge_ops::SideReport, side: Side) -> RefOutcome {
+    let mut done: Vec<String> = Vec::new();
+    if !report.updated.is_empty() {
+        done.push(format!(
+            "took {} for {}",
+            side.name(),
+            paths_text(&report.updated)
+        ));
+    }
+    if !report.deleted.is_empty() {
+        done.push(format!("deleted {}", paths_text(&report.deleted)));
+    }
+    let message = if done.is_empty() {
+        format!("Nothing was resolved with {}.", side.name())
+    } else {
+        let mut text = done.join("; ");
+        text[..1].make_ascii_uppercase();
+        format!("{text}.")
+    };
+    let kept: Vec<String> = report
+        .failed
+        .iter()
+        .map(|(path, reason)| format!("{path}: {}", first_sentence(reason)))
+        .collect();
+    RefOutcome {
+        message,
+        warning: (!kept.is_empty()).then(|| format!("Not resolved \u{2014} {}.", kept.join(" "))),
+        deleted: None,
+    }
+}
+
+/// The paths as one list, `a.txt, src/b.rs`.
+fn paths_text(paths: &[GitPath]) -> String {
+    paths
+        .iter()
+        .map(|path| path.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Asks Git what the merge would do without changing anything; see
+/// [`pitui_git::desktop::merge_ops::preview_merge`]. The sentence of a failure
+/// is what the dialog shows in place of the prediction.
+pub async fn merge_preview(root: PathBuf, request: MergeRequest) -> Result<MergePreview, String> {
+    merge_ops::preview_merge(&root, &request).map_err(|error| error.to_string())
+}
+
+/// Asks Git what the rebase would do, commit by commit; see
+/// [`pitui_git::desktop::merge_ops::preview_rebase`].
+pub async fn rebase_preview(
+    root: PathBuf,
+    request: RebaseRequest,
+) -> Result<RebasePreview, String> {
+    merge_ops::preview_rebase(&root, &request).map_err(|error| error.to_string())
+}
+
+/// What taking `side` for `paths` would do, deleting included; see
+/// [`pitui_git::desktop::merge_ops::side_effects`].
+pub async fn side_effects(
+    root: PathBuf,
+    paths: Vec<GitPath>,
+    side: Side,
+) -> Result<SideEffects, String> {
+    merge_ops::side_effects(&root, &paths, side).map_err(|error| error.to_string())
+}
+
+/// Which merge tool the repository configures, if any; see
+/// [`pitui_git::desktop::merge_ops::mergetool_config`]. The error stays typed,
+/// since the assistant shows "none configured" apart from a failure to read.
+pub async fn mergetool_config(root: PathBuf) -> Result<MergetoolConfig, MergeError> {
+    merge_ops::mergetool_config(&root)
+}
+
+/// The most the merge editor reads of one version; a file past it is reported
+/// by its size and settled by side or in an external tool.
+pub const MERGE_EDITOR_LIMIT: usize = 1024 * 1024;
+
+/// What the merge editor needs to show one conflicted file: the file as Git
+/// wrote it into the working tree, and the three versions the index holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MergeFileRead {
+    pub result: FileRead,
+    pub ours: FileRead,
+    pub theirs: FileRead,
+    pub base: FileRead,
+}
+
+/// Reads the conflicted file and its versions; see
+/// [`pitui_git::desktop::merge_ops::read_conflict_file`] and
+/// [`pitui_git::desktop::merge_ops::read_version`]. A side with no version, or
+/// a submodule, reads as missing.
+pub async fn read_merge_file(root: PathBuf, conflict: Conflict) -> Result<MergeFileRead, String> {
+    let limit = MERGE_EDITOR_LIMIT;
+    let sentence = |error: MergeError| RefFailure::Merge(error).message();
+    let read = |version: Option<&pitui_git::desktop::Version>| {
+        version
+            .map(|version| merge_ops::read_version(&root, version, limit))
+            .unwrap_or(Ok(FileRead::Missing))
+            .map_err(sentence)
+    };
+    let result = merge_ops::read_conflict_file(&root, &conflict.path, limit).map_err(sentence)?;
+    Ok(MergeFileRead {
+        result,
+        ours: read(conflict.ours.as_ref())?,
+        theirs: read(conflict.theirs.as_ref())?,
+        base: read(conflict.base.as_ref())?,
+    })
 }
 
 /// `stash@{2}: On main: the message` — how the notice names a saved entry.

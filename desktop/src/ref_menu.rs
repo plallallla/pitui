@@ -5,8 +5,8 @@
 //! is an overlay over the whole window at the pointer, closing on a press
 //! anywhere outside it.
 //!
-//! Merging, rebasing and pull requests come with their own packages; the menu
-//! lists a command only once its Git side exists.
+//! Merging and rebasing arrived with theirs; pull requests still wait, and
+//! the menu lists a command only once its Git side exists.
 
 use std::path::PathBuf;
 
@@ -14,7 +14,7 @@ use gpui::{Context, Div, MouseDownEvent, Pixels, Point, Stateful, div, prelude::
 use pitui_core::CommitHash;
 use pitui_git::desktop::ref_ops::Track;
 
-use crate::state::display_path;
+use crate::state::{Session, display_path};
 use crate::sync_dialogs::remote_of;
 use crate::theme;
 use crate::workspace::Workspace;
@@ -94,6 +94,10 @@ pub enum MenuId {
     FastForward,
     /// The push dialog, on this branch alone — or on the tag the menu is about.
     Push,
+    /// The merge dialog, with the ref as the source of the merge.
+    Merge,
+    /// The rebase dialog, with the ref as the one to rebase onto.
+    Rebase,
     /// Delete local branches, or the remote-tracking ref alone.
     Delete,
     NewBranch,
@@ -147,10 +151,29 @@ const CURRENT: &str = "the current branch";
 const ELSEWHERE: &str = "checked out in another worktree";
 const UP_TO_DATE: &str = "up to date";
 const NO_STASHES: &str = "no stashes";
+/// Merging the branch into itself moves nothing, and neither does rebasing
+/// onto it.
+const ALREADY_CURRENT: &str = "already the current branch";
+/// A merge or a rebase would stack on the operation Git has in progress, or
+/// on the unmerged paths one left.
+const IN_PROGRESS: &str = "finish the operation in progress first";
 
 /// The commands for the ref, frequent first; the ones Git would refuse are
-/// listed greyed with the reason, so the menu never hides why.
-pub fn menu_items(target: &MenuTarget) -> Vec<MenuItem> {
+/// listed greyed with the reason, so the menu never hides why. The session
+/// tells whether an operation is in progress, which holds the merge and
+/// rebase rows off whatever the ref.
+pub fn menu_items(target: &MenuTarget, session: Option<&Session>) -> Vec<MenuItem> {
+    commands(
+        target,
+        session
+            .is_some_and(|session| session.ongoing().is_some() || !session.conflicts().is_empty()),
+    )
+}
+
+/// The commands for the ref with whether an operation is in progress or has
+/// left unmerged paths — both a merge and a rebase would stack on it, so the
+/// rows wait for it to finish.
+fn commands(target: &MenuTarget, busy: bool) -> Vec<MenuItem> {
     match &target.kind {
         MenuKind::Local {
             name,
@@ -202,6 +225,17 @@ pub fn menu_items(target: &MenuTarget) -> Vec<MenuItem> {
                 }
             });
             items.push(MenuId::Push.item(format!("Push to {tracking}\u{2026}")));
+            // Merging the branch into itself moves nothing, and neither does
+            // rebasing onto it; an operation in progress holds both off
+            // whatever the ref is.
+            let held = busy || *is_current;
+            let reason = if busy { IN_PROGRESS } else { ALREADY_CURRENT };
+            for (id, label) in [
+                (MenuId::Merge, "Merge into current branch\u{2026}"),
+                (MenuId::Rebase, "Rebase current branch onto this\u{2026}"),
+            ] {
+                items.push(id.item(label).greyed_if(held, reason));
+            }
             items.push(MenuId::NewBranch.item(format!("New branch from {name}\u{2026}")));
             items.push(MenuId::NewTag.item(format!("New tag at {name}\u{2026}")));
             let delete = MenuId::Delete.item("Delete").danger();
@@ -214,6 +248,12 @@ pub fn menu_items(target: &MenuTarget) -> Vec<MenuItem> {
         }
         MenuKind::Remote { name } => vec![
             MenuId::Checkout.item(format!("Checkout {name}")),
+            MenuId::Merge
+                .item("Merge into current branch\u{2026}")
+                .greyed_if(busy, IN_PROGRESS),
+            MenuId::Rebase
+                .item("Rebase current branch onto this\u{2026}")
+                .greyed_if(busy, IN_PROGRESS),
             MenuId::NewBranch.item(format!("New branch from {name}\u{2026}")),
             // Only the local copy that tracks the remote goes; the branch on
             // the remote is another package's command, with its own question.
@@ -222,6 +262,12 @@ pub fn menu_items(target: &MenuTarget) -> Vec<MenuItem> {
         MenuKind::Tag { name } => vec![
             MenuId::TagDetails.item("Tag details\u{2026}"),
             MenuId::Checkout.item(format!("Checkout {name} (detached)")),
+            MenuId::Merge
+                .item("Merge into current branch\u{2026}")
+                .greyed_if(busy, IN_PROGRESS),
+            MenuId::Rebase
+                .item("Rebase current branch onto this\u{2026}")
+                .greyed_if(busy, IN_PROGRESS),
             MenuId::NewBranch.item(format!("New branch from {name}\u{2026}")),
             MenuId::Push.item("Push tag\u{2026}"),
             MenuId::Delete.item("Delete").danger(),
@@ -290,7 +336,7 @@ pub(crate) fn render_ref_menu(
     cx: &Context<Workspace>,
 ) -> Option<Stateful<Div>> {
     let menu = view.ref_menu()?;
-    let items = menu_items(&menu.target);
+    let items = menu_items(&menu.target, view.session(cx));
     let rows: Vec<_> = items
         .iter()
         .enumerate()
@@ -415,7 +461,7 @@ mod tests {
     }
 
     fn ids(target: &MenuTarget) -> Vec<(MenuId, bool)> {
-        menu_items(target)
+        menu_items(target, None)
             .into_iter()
             .map(|item| (item.id, item.enabled()))
             .collect()
@@ -439,18 +485,24 @@ mod tests {
                 // Up to date: nothing for a fast-forward to do.
                 (MenuId::FastForward, false),
                 (MenuId::Push, true),
+                (MenuId::Merge, true),
+                (MenuId::Rebase, true),
                 (MenuId::NewBranch, true),
                 (MenuId::NewTag, true),
                 (MenuId::Delete, true)
             ]
         );
-        let items = menu_items(&target);
+        let items = menu_items(&target, None);
         assert_eq!(items[0].label, "Checkout feature/x");
         assert_eq!(items[4].label, "Fast-forward to origin/feature/x");
         assert_eq!(items[4].reason, Some(UP_TO_DATE));
         assert_eq!(items[5].label, "Push to origin\u{2026}");
-        assert!(items[8].danger);
-        assert_eq!(items[8].reason, None);
+        assert_eq!(items[6].label, "Merge into current branch\u{2026}");
+        assert_eq!(items[7].label, "Rebase current branch onto this\u{2026}");
+        assert_eq!(items[6].reason, None);
+        assert_eq!(items[7].reason, None);
+        assert!(items[10].danger);
+        assert_eq!(items[10].reason, None);
     }
 
     #[test]
@@ -463,7 +515,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            menu_items(&behind)
+            menu_items(&behind, None)
                 .iter()
                 .find(|item| item.id == MenuId::FastForward),
             Some(&MenuId::FastForward.item("Fast-forward to origin/main"))
@@ -480,7 +532,7 @@ mod tests {
             (Track::Gone, "upstream is gone"),
         ] {
             let target = tracked("main", true, Some("refs/remotes/origin/main"), track, None);
-            let item = menu_items(&target)
+            let item = menu_items(&target, None)
                 .into_iter()
                 .find(|item| item.id == MenuId::FastForward)
                 .expect("listed");
@@ -489,7 +541,7 @@ mod tests {
         // Without an upstream there is no UnsetUpstream row, and whatever the
         // session counts, nothing names a branch to fast-forward to.
         let loose = local("main", true, None, None);
-        let items = menu_items(&loose);
+        let items = menu_items(&loose, None);
         assert_eq!(items[3].label, "Fast-forward to origin/main");
         assert_eq!(items[3].reason, Some("no upstream"));
         assert_eq!(items[4].label, "Push to origin\u{2026}");
@@ -504,7 +556,7 @@ mod tests {
                 name: "v1".to_string(),
             },
         };
-        let ids: Vec<MenuId> = menu_items(&target)
+        let ids: Vec<MenuId> = menu_items(&target, None)
             .into_iter()
             .map(|item| item.id)
             .collect();
@@ -513,6 +565,8 @@ mod tests {
             [
                 MenuId::TagDetails,
                 MenuId::Checkout,
+                MenuId::Merge,
+                MenuId::Rebase,
                 MenuId::NewBranch,
                 MenuId::Push,
                 MenuId::Delete
@@ -523,10 +577,15 @@ mod tests {
     #[test]
     fn the_current_branch_is_never_checked_out_or_deleted() {
         let target = local("main", true, None, Some("/repos/kit"));
-        let items = menu_items(&target);
+        let items = menu_items(&target, None);
         assert_eq!(items[0].id, MenuId::Checkout);
         assert_eq!(items[0].reason, Some(CURRENT));
         assert!(!items[0].enabled());
+        // Its own merge and rebase would move nothing.
+        let merge = items.iter().find(|item| item.id == MenuId::Merge);
+        assert_eq!(merge.map(|item| item.reason), Some(Some(ALREADY_CURRENT)));
+        let rebase = items.iter().find(|item| item.id == MenuId::Rebase);
+        assert_eq!(rebase.map(|item| item.reason), Some(Some(ALREADY_CURRENT)));
         // This worktree is where it is checked out: no way to it is offered.
         assert!(!items.iter().any(|item| item.id == MenuId::OpenWorktree));
         assert!(!items.iter().any(|item| item.id == MenuId::UnsetUpstream));
@@ -538,11 +597,15 @@ mod tests {
     #[test]
     fn a_branch_in_another_worktree_offers_that_worktree_instead() {
         let target = local("feature", false, None, Some("/repos/kit-feature"));
-        let items = menu_items(&target);
+        let items = menu_items(&target, None);
         assert!(!items.iter().any(|item| item.id == MenuId::Checkout));
         assert_eq!(items[0].id, MenuId::OpenWorktree);
         assert_eq!(items[0].label, "Open worktree /repos/kit-feature");
         assert!(items[0].enabled());
+        // Merging it in reads the ref, so the row stays on offer even though
+        // the checkout is elsewhere.
+        let merge = items.iter().find(|item| item.id == MenuId::Merge);
+        assert_eq!(merge.map(|item| item.enabled()), Some(true));
         let delete = items.last().expect("delete is last");
         assert_eq!(delete.reason, Some(ELSEWHERE));
     }
@@ -555,7 +618,7 @@ mod tests {
                 name: "origin/main".to_string(),
             },
         };
-        let items = menu_items(&target);
+        let items = menu_items(&target, None);
         assert_eq!(
             items
                 .iter()
@@ -563,12 +626,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "Checkout origin/main",
+                "Merge into current branch\u{2026}",
+                "Rebase current branch onto this\u{2026}",
                 "New branch from origin/main\u{2026}",
                 "Remove tracking ref"
             ]
         );
         assert!(items.iter().all(|item| item.enabled()));
-        assert!(items[2].danger);
+        assert!(items[4].danger);
     }
 
     #[test]
@@ -591,10 +656,13 @@ mod tests {
                 (MenuId::Delete, true)
             ]
         );
-        let items = menu_items(&target);
+        let items = menu_items(&target, None);
         assert_eq!(items[1].label, "Pop");
         assert_eq!(items[5].label, "Delete stash");
         assert!(items[5].danger);
+        // An entry is applied, not merged: no merge or rebase is offered.
+        assert!(!items.iter().any(|item| item.id == MenuId::Merge));
+        assert!(!items.iter().any(|item| item.id == MenuId::Rebase));
     }
 
     #[test]
@@ -618,12 +686,15 @@ mod tests {
                 (MenuId::StashDeleteAll, true)
             ]
         );
-        let items = menu_items(&full);
+        let items = menu_items(&full, None);
         assert_eq!(items[0].label, "Stash All Changes\u{2026}");
         assert_eq!(items[1].label, "Stash Marked Files\u{2026}");
         assert_eq!(items[2].label, "Hide Stashes in History");
         assert_eq!(items[3].label, "Delete All Stashes\u{2026}");
         assert!(items[3].danger);
+        // The list has no ref to name as a source or an onto.
+        assert!(!items.iter().any(|item| item.id == MenuId::Merge));
+        assert!(!items.iter().any(|item| item.id == MenuId::Rebase));
 
         let empty = list(false, false, false, 0);
         assert_eq!(
@@ -635,7 +706,7 @@ mod tests {
                 (MenuId::StashDeleteAll, false)
             ]
         );
-        let items = menu_items(&empty);
+        let items = menu_items(&empty, None);
         assert_eq!(items[0].reason, Some("nothing to stash"));
         assert_eq!(items[1].reason, Some("no files marked"));
         assert_eq!(items[2].reason, Some(NO_STASHES));
@@ -656,10 +727,64 @@ mod tests {
             [
                 (MenuId::TagDetails, true),
                 (MenuId::Checkout, true),
+                (MenuId::Merge, true),
+                (MenuId::Rebase, true),
                 (MenuId::NewBranch, true),
                 (MenuId::Push, true),
                 (MenuId::Delete, true)
             ]
         );
+    }
+
+    #[test]
+    fn an_operation_in_progress_greys_the_merge_and_rebase_of_every_ref() {
+        let remote = MenuTarget {
+            full_ref: "refs/remotes/origin/main".to_string(),
+            kind: MenuKind::Remote {
+                name: "origin/main".to_string(),
+            },
+        };
+        let tag = MenuTarget {
+            full_ref: "refs/tags/v1".to_string(),
+            kind: MenuKind::Tag {
+                name: "v1".to_string(),
+            },
+        };
+        for target in [&remote, &tag] {
+            for id in [MenuId::Merge, MenuId::Rebase] {
+                let item = commands(target, true)
+                    .into_iter()
+                    .find(|item| item.id == id)
+                    .expect("the row is listed");
+                assert_eq!(item.reason, Some(IN_PROGRESS));
+                // Without the operation the same rows are on offer again.
+                let item = menu_items(target, None)
+                    .into_iter()
+                    .find(|item| item.id == id)
+                    .expect("the row is listed");
+                assert_eq!(item.reason, None);
+            }
+        }
+        // A repository open with nothing of its own in flight leaves the rows
+        // on offer too.
+        let session = Session::initial(PathBuf::from("/repo/kit"));
+        let item = menu_items(&remote, Some(&session))
+            .into_iter()
+            .find(|item| item.id == MenuId::Merge)
+            .expect("the row is listed");
+        assert_eq!(item.reason, None);
+        // On the current branch the operation outranks the branch itself as
+        // the reason: the merge would wait for it either way.
+        let current = local("main", true, None, None);
+        let item = commands(&current, true)
+            .into_iter()
+            .find(|item| item.id == MenuId::Merge)
+            .expect("the row is listed");
+        assert_eq!(item.reason, Some(IN_PROGRESS));
+        let item = commands(&current, true)
+            .into_iter()
+            .find(|item| item.id == MenuId::Rebase)
+            .expect("the row is listed");
+        assert_eq!(item.reason, Some(IN_PROGRESS));
     }
 }

@@ -1,6 +1,6 @@
 //! Actions and their key bindings.
 
-use gpui::{App, KeyBinding, NoAction, actions};
+use gpui::{Action, App, KeyBinding, NoAction, actions};
 
 actions!(
     pitui,
@@ -60,7 +60,13 @@ actions!(
         ShowRemotes,
         ShowActivity,
         Commit,
-        CommitAndPush
+        CommitAndPush,
+        MergeSave,
+        MergeNextConflict,
+        MergePrevConflict,
+        MergeTakeOurs,
+        MergeTakeTheirs,
+        MergeTakeBoth
     ]
 );
 
@@ -128,6 +134,21 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("ShowActivity", "cmd-shift-j", "ctrl-shift-j"),
 ];
 
+/// The merge editor's own bindings — ⌘/Ctrl+S saves and resolves,
+/// ⌘/Ctrl+↓ and ⌘/Ctrl+↑ move between conflicts, ⌘/Ctrl+1, -2 and -3 take
+/// ours, theirs or both for the selected conflict — bound under the
+/// `MergeEditor` context only. The keys repeat global ones on purpose: the
+/// deeper context outranks the global save, the hunk step and the parent step
+/// of the same names, and only inside the editor, where they mean the merge.
+const MERGE_EDITOR_BINDINGS: &[(&str, &str, &str)] = &[
+    ("MergeSave", "cmd-s", "ctrl-s"),
+    ("MergeNextConflict", "cmd-down", "ctrl-down"),
+    ("MergePrevConflict", "cmd-up", "ctrl-up"),
+    ("MergeTakeOurs", "cmd-1", "ctrl-1"),
+    ("MergeTakeTheirs", "cmd-2", "ctrl-2"),
+    ("MergeTakeBoth", "cmd-3", "ctrl-3"),
+];
+
 /// The keys of the two contextual commit bindings on this platform: ⌘/Ctrl+Enter
 /// commits, ⌘/Ctrl+⇧Enter commits and pushes. Kept apart from [`BINDINGS`],
 /// as the global ⌘/Ctrl+Enter answers a confirmation.
@@ -141,10 +162,10 @@ fn commit_keys(action: &str) -> &'static str {
     }
 }
 
-/// The keys `action` of [`BINDINGS`] is bound to on this platform; `""` for a
-/// name the table does not hold, which binds nothing.
-fn keys(action: &str) -> &'static str {
-    let found = BINDINGS
+/// The keys `action` of a table is bound to on this platform; `""` for a name
+/// the table does not hold, which binds nothing.
+fn contextual(table: &[(&'static str, &'static str, &'static str)], action: &str) -> &'static str {
+    table
         .iter()
         .find(|(name, ..)| *name == action)
         .map(|(_, macos, other)| {
@@ -153,8 +174,20 @@ fn keys(action: &str) -> &'static str {
             } else {
                 *other
             }
-        });
-    found.unwrap_or("")
+        })
+        .unwrap_or("")
+}
+
+/// The keys `action` of [`BINDINGS`] is bound to on this platform.
+fn keys(action: &str) -> &'static str {
+    contextual(BINDINGS, action)
+}
+
+/// The keys bound to the action under the `MergeEditor` context, and only
+/// when the table holds them: a missing row binds nothing, where an empty
+/// keystroke string would not parse.
+fn bound(keys: &'static str, action: impl Action) -> Option<KeyBinding> {
+    (!keys.is_empty()).then(|| KeyBinding::new(keys, action, Some("MergeEditor")))
 }
 
 /// `cmd` on macOS and `ctrl` elsewhere, bound globally so the workspace root
@@ -230,6 +263,37 @@ pub fn install(cx: &mut App) {
             Some("CommitEditor"),
         ),
     ];
+    // The merge editor's keys are bound where its element carries the
+    // `MergeEditor` context and nowhere else, so they may repeat the global
+    // ones: the deeper context outranks the global save, the hunk step and
+    // the parent step of the same keys, and only inside the editor.
+    bindings.extend(
+        [
+            bound(contextual(MERGE_EDITOR_BINDINGS, "MergeSave"), MergeSave),
+            bound(
+                contextual(MERGE_EDITOR_BINDINGS, "MergeNextConflict"),
+                MergeNextConflict,
+            ),
+            bound(
+                contextual(MERGE_EDITOR_BINDINGS, "MergePrevConflict"),
+                MergePrevConflict,
+            ),
+            bound(
+                contextual(MERGE_EDITOR_BINDINGS, "MergeTakeOurs"),
+                MergeTakeOurs,
+            ),
+            bound(
+                contextual(MERGE_EDITOR_BINDINGS, "MergeTakeTheirs"),
+                MergeTakeTheirs,
+            ),
+            bound(
+                contextual(MERGE_EDITOR_BINDINGS, "MergeTakeBoth"),
+                MergeTakeBoth,
+            ),
+        ]
+        .into_iter()
+        .flatten(),
+    );
     // A text field edits through a key-down listener, but gpui runs the
     // bindings before any listener and a handled action keeps the key from
     // reaching it. Bound to no action inside a field, these keys fall through
@@ -331,9 +395,17 @@ mod tests {
     #[test]
     fn every_palette_action_has_a_shortcut_or_is_reached_without_one() {
         // The two panes the sidebar already lists, the remotes the toolbar's
-        // button opens, and the conflicts the strip's count opens: Fork gives
-        // none of them a key.
-        let global_less = ["AllCommits", "LocalChanges", "ShowRemotes", "ShowConflicts"];
+        // button opens, the conflicts the strip's count opens, and the merge
+        // and rebase dialogs that open from the branch menus as in Fork,
+        // without a key: Fork gives none of them one.
+        let global_less = [
+            "AllCommits",
+            "LocalChanges",
+            "ShowRemotes",
+            "ShowConflicts",
+            "Merge",
+            "Rebase",
+        ];
         for (action, ..) in crate::palette::ACTIONS {
             let listed = global_less.contains(action);
             assert!(
@@ -382,23 +454,74 @@ mod tests {
         }
         assert_eq!(shortcut("Nope"), None);
         assert_eq!(shortcut("AllCommits"), None);
+        // Merge and rebase open from the branch menus without a key.
+        assert_eq!(shortcut("Merge"), None);
+        assert_eq!(shortcut("Rebase"), None);
     }
 
     #[test]
     fn no_two_actions_share_a_shortcut() {
-        for platform in ["macOS", "Windows"] {
-            let mut seen: Vec<&str> = BINDINGS
-                .iter()
-                .map(|(_, macos, other)| if platform == "macOS" { *macos } else { *other })
-                .collect();
-            seen.sort_unstable();
-            let before = seen.len();
-            seen.dedup();
-            assert_eq!(
-                seen.len(),
-                before,
-                "{platform} binds one key to two actions"
-            );
+        // The merge editor's keys repeat some of the global ones on purpose,
+        // its deeper context outranking them there, so the tables are checked
+        // apart.
+        for (table, what) in [
+            (BINDINGS, "action"),
+            (MERGE_EDITOR_BINDINGS, "merge editor action"),
+        ] {
+            for platform in ["macOS", "Windows"] {
+                let mut seen: Vec<&str> = table
+                    .iter()
+                    .map(|(_, macos, other)| if platform == "macOS" { *macos } else { *other })
+                    .collect();
+                seen.sort_unstable();
+                let before = seen.len();
+                seen.dedup();
+                assert_eq!(seen.len(), before, "{platform} binds one key to two {what}");
+            }
         }
+    }
+
+    #[test]
+    fn the_merge_editor_binds_its_own_keys_under_its_context() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(contextual(MERGE_EDITOR_BINDINGS, "MergeSave"), "cmd-s");
+            assert_eq!(
+                contextual(MERGE_EDITOR_BINDINGS, "MergeNextConflict"),
+                "cmd-down"
+            );
+            assert_eq!(
+                contextual(MERGE_EDITOR_BINDINGS, "MergePrevConflict"),
+                "cmd-up"
+            );
+            assert_eq!(contextual(MERGE_EDITOR_BINDINGS, "MergeTakeOurs"), "cmd-1");
+            assert_eq!(
+                contextual(MERGE_EDITOR_BINDINGS, "MergeTakeTheirs"),
+                "cmd-2"
+            );
+            assert_eq!(contextual(MERGE_EDITOR_BINDINGS, "MergeTakeBoth"), "cmd-3");
+        } else {
+            assert_eq!(contextual(MERGE_EDITOR_BINDINGS, "MergeSave"), "ctrl-s");
+            assert_eq!(
+                contextual(MERGE_EDITOR_BINDINGS, "MergeNextConflict"),
+                "ctrl-down"
+            );
+            assert_eq!(
+                contextual(MERGE_EDITOR_BINDINGS, "MergePrevConflict"),
+                "ctrl-up"
+            );
+            assert_eq!(contextual(MERGE_EDITOR_BINDINGS, "MergeTakeOurs"), "ctrl-1");
+            assert_eq!(
+                contextual(MERGE_EDITOR_BINDINGS, "MergeTakeTheirs"),
+                "ctrl-2"
+            );
+            assert_eq!(contextual(MERGE_EDITOR_BINDINGS, "MergeTakeBoth"), "ctrl-3");
+        }
+        // A name the table does not hold binds nothing, and the merge actions
+        // are not among the globals either.
+        assert_eq!(contextual(MERGE_EDITOR_BINDINGS, "StageLines"), "");
+        assert_eq!(keys("MergeSave"), "");
+        // A missing row binds nothing; a held one binds under the context.
+        assert!(bound("", MergeSave).is_none());
+        assert!(bound("cmd-s", MergeSave).is_some());
     }
 }

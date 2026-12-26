@@ -17,6 +17,7 @@ use gpui::{
     UTF16Selection, Window, WindowId as NativeWindowId, div, prelude::*, px, rgb,
 };
 use pitui_core::{CommitHash, GitPath};
+use pitui_git::desktop::merge_ops::{MergeMode, Side};
 use pitui_git::desktop::sync_ops::{PullStrategy, PushError, PushReport};
 use pitui_git::desktop::{
     Action, Refs,
@@ -49,6 +50,8 @@ use crate::keys::{
     SelectNext, SelectPrev, ShowActivity, ShowRemotes, ShowSearch, StageLines, SwapCompareEnds,
     ToggleDetails, ToggleStage, UnfoldAll, UnfoldMerge, UnstageLines,
 };
+use crate::merge_dialogs::{MergeOption, RebaseOption};
+use crate::merge_editor::Choice;
 use crate::palette::{self, Palette, render_palette};
 use crate::patch_dialog;
 use crate::patches::{self, Destination, ExportRequest};
@@ -88,6 +91,8 @@ pub struct Workspace {
     file_filter_focus: FocusHandle,
     ignore_focus: FocusHandle,
     commit_focus: FocusHandle,
+    /// The result column of the merge editor, where the text is edited.
+    merge_focus: FocusHandle,
     /// The filter field of the sidebar's refs.
     ref_filter_focus: FocusHandle,
     /// One handle per field of the search form, in [`SearchField::ALL`] order.
@@ -184,6 +189,11 @@ pub struct Workspace {
     commit_caret_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// First line of the commit message on screen, kept between frames.
     commit_first_line: Rc<Cell<usize>>,
+    /// Where the merge editor's caret was last painted, for the input method.
+    merge_caret_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The left column of the merge editor shows the common ancestor rather
+    /// than our side; a view concern.
+    merge_base: bool,
     /// Whether the Recent menu of the commit pane is open. Purely a view
     /// concern: the messages it lists belong to the session.
     commit_menu_open: bool,
@@ -201,6 +211,9 @@ pub struct Workspace {
     /// Keeps the selected file on screen while the column is stepped through
     /// with the keyboard.
     file_scroll: gpui::UniformListScrollHandle,
+    /// Scrolls the merge editor's lines, and keeps the selected conflict on
+    /// screen.
+    merge_scroll: gpui::UniformListScrollHandle,
     window: WindowId,
     app: Entity<AppState>,
     title: String,
@@ -231,6 +244,7 @@ impl Workspace {
             file_filter_focus: cx.focus_handle(),
             ignore_focus: cx.focus_handle(),
             commit_focus: cx.focus_handle(),
+            merge_focus: cx.focus_handle(),
             ref_filter_focus: cx.focus_handle(),
             search_focus: SearchField::ALL.iter().map(|_| cx.focus_handle()).collect(),
             results_focus: cx.focus_handle(),
@@ -271,12 +285,15 @@ impl Workspace {
             recent_button_bounds: Rc::new(Cell::new(None)),
             commit_caret_bounds: Rc::new(Cell::new(None)),
             commit_first_line: Rc::new(Cell::new(0)),
+            merge_caret_bounds: Rc::new(Cell::new(None)),
+            merge_base: false,
             commit_menu_open: false,
             rendered_diff: None,
             image_bounds: Rc::new(Cell::new(None)),
             image_cache: HashMap::new(),
             image_uploading: HashSet::new(),
             file_scroll: gpui::UniformListScrollHandle::new(),
+            merge_scroll: gpui::UniformListScrollHandle::new(),
             window,
             app,
             title: String::new(),
@@ -322,6 +339,23 @@ impl Workspace {
 
     pub(crate) fn commit_focus(&self) -> FocusHandle {
         self.commit_focus.clone()
+    }
+
+    pub(crate) fn merge_focus(&self) -> FocusHandle {
+        self.merge_focus.clone()
+    }
+
+    pub(crate) fn merge_scroll_handle(&self) -> gpui::UniformListScrollHandle {
+        self.merge_scroll.clone()
+    }
+
+    pub(crate) fn merge_caret_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.merge_caret_bounds.clone()
+    }
+
+    /// Whether the merge editor's left column shows the ancestor.
+    pub(crate) fn merge_base_shown(&self) -> bool {
+        self.merge_base
     }
 
     pub(crate) fn ref_filter_focus(&self) -> FocusHandle {
@@ -2324,6 +2358,14 @@ impl Workspace {
         }
         let window_id = self.window;
         self.with_app(cx, |app, cx| app.escape(window_id, cx));
+        // The merge editor closed under the focus; the file column takes it.
+        if self.merge_focus.is_focused(window)
+            && self
+                .session(cx)
+                .is_none_or(|session| !session.merge_editor_open())
+        {
+            self.files_focus.focus(window, cx);
+        }
     }
 
     // Quick launch -------------------------------------------------------------
@@ -2476,6 +2518,8 @@ impl Workspace {
             "PastePatch" => self.paste_patch(cx),
             "NewBranch" => self.open_new_branch_dialog(window, cx),
             "NewTag" => self.open_new_tag_dialog(window, cx),
+            "Merge" => self.open_merge_dialog(None, window, cx),
+            "Rebase" => self.open_rebase_dialog(None, window, cx),
             "Fetch" => self.fetch(false, cx),
             "FetchAll" => self.fetch(true, cx),
             "Pull" => self.open_pull(window, cx),
@@ -2718,6 +2762,16 @@ impl Workspace {
                     app.open_tag_details(id, &name, cx)
                 });
             }
+            // The ref the menu is about is what the merge brings in or what
+            // the rebase moves onto; the dialog names it and predicts the rest.
+            (_, MenuId::Merge) => {
+                let name = ref_name(&menu.target.kind);
+                self.open_merge_dialog(Some(name), window, cx);
+            }
+            (_, MenuId::Rebase) => {
+                let name = ref_name(&menu.target.kind);
+                self.open_rebase_dialog(Some(name), window, cx);
+            }
             (MenuKind::Stash { oid, .. }, MenuId::StashApply) => {
                 let job = RefJob::StashApply { oid: oid.clone() };
                 self.run_ref_job(job, cx);
@@ -2930,6 +2984,216 @@ impl Workspace {
     pub(crate) fn toggle_stash_option(&mut self, option: StashOption, cx: &mut Context<Self>) {
         let window_id = self.window;
         self.with_app(cx, |app, cx| app.toggle_stash_option(window_id, option, cx));
+    }
+
+    /// Reads what Git predicts for the merge or rebase dialog's answer as it
+    /// stands.
+    pub(crate) fn check_ref_dialog(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.check_ref_dialog(window_id, cx));
+    }
+
+    /// Picks the merge strategy of the merge dialog.
+    pub(crate) fn set_merge_mode(&mut self, mode: MergeMode, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.set_merge_mode(window_id, mode, cx));
+    }
+
+    /// Flips a switch of the merge dialog.
+    pub(crate) fn toggle_merge_option(&mut self, option: MergeOption, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_merge_option(window_id, option, cx));
+    }
+
+    /// Flips a switch of the rebase dialog.
+    pub(crate) fn toggle_rebase_option(&mut self, option: RebaseOption, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.toggle_rebase_option(window_id, option, cx)
+        });
+    }
+
+    /// Opens the merge dialog over the active tab, `source` filled in or
+    /// empty; a dialog already open, an operation in progress or unmerged
+    /// paths keep it from opening.
+    pub(crate) fn open_merge_dialog(
+        &mut self,
+        source: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ref_dialog(window, cx, |app, id, cx| {
+            app.open_merge_dialog(id, source.clone(), cx)
+        });
+    }
+
+    /// Opens the rebase dialog over the active tab, `onto` filled in or empty.
+    pub(crate) fn open_rebase_dialog(
+        &mut self,
+        onto: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ref_dialog(window, cx, |app, id, cx| {
+            app.open_rebase_dialog(id, onto.clone(), cx)
+        });
+    }
+
+    /// Takes `side` for the unmerged `paths`: every file gets that side's
+    /// version and is staged; a file that would be deleted is asked about
+    /// first.
+    pub(crate) fn take_side(&mut self, paths: Vec<GitPath>, side: Side, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.take_side(window_id, paths, side, cx));
+    }
+
+    /// Opens the merge editor over the unmerged `path` and gives it the focus.
+    pub(crate) fn open_merge_editor(
+        &mut self,
+        path: &GitPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window_id = self.window;
+        let opened = self.with_app(cx, |app, cx| {
+            app.open_merge_editor(window_id, path.clone(), cx);
+            app.session(window_id)
+                .and_then(|session| session.merge_editor())
+                .is_some_and(|editor| editor.path() == path)
+        });
+        if opened {
+            self.merge_focus.focus(window, cx);
+        }
+    }
+
+    /// Closes the merge editor; with edits in it, the question whether to
+    /// discard them waits instead. The file column takes the focus back.
+    pub(crate) fn close_merge_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.close_merge_editor(window_id, cx));
+        if !self.merge_focus.is_focused(window)
+            || self
+                .session(cx)
+                .is_none_or(|session| !session.merge_editor_open())
+        {
+            self.files_focus.focus(window, cx);
+        }
+    }
+
+    /// Reads the file the merge editor shows again, as it is on disk now;
+    /// `keep_edit` keeps what the editor holds over it.
+    pub(crate) fn reread_merge_editor(&mut self, keep_edit: bool, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.reread_merge_editor(window_id, keep_edit, cx)
+        });
+    }
+
+    /// Writes and stages the result in the merge editor.
+    pub(crate) fn save_merge_resolution(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.save_merge_resolution(window_id, cx));
+    }
+
+    /// Runs the external merge tool over the unmerged `path`: the GUI tool
+    /// when one is configured, else `merge.tool`. The file is read again when
+    /// the tool returns.
+    pub(crate) fn run_mergetool(&mut self, path: &GitPath, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            let gui = app.session(window_id).is_some_and(Session::mergetool_gui);
+            app.run_mergetool(window_id, path.clone(), gui, cx);
+        });
+    }
+
+    /// Settles the selected conflict of the merge editor with `with`.
+    pub(crate) fn choose_merge_side(&mut self, with: Choice, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.choose_merge_side(window_id, with, cx));
+    }
+
+    /// Settles every conflict of the merge editor with `with`, or none.
+    pub(crate) fn choose_merge_side_all(&mut self, with: Choice, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.choose_merge_side_all(window_id, with, cx));
+    }
+
+    /// Moves the merge editor's selection to the previous or the next conflict
+    /// and keeps it on screen.
+    pub(crate) fn move_merge_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        let line = self.with_app(cx, |app, cx| {
+            app.move_merge_selection(window_id, forward, cx)
+        });
+        if let Some(line) = line {
+            self.merge_scroll
+                .scroll_to_item(line, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    /// Selects the conflict at `line` of the result.
+    pub(crate) fn select_merge_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.select_merge_line(window_id, line, cx));
+    }
+
+    /// Shows both sides beside the result or the result alone.
+    pub(crate) fn toggle_merge_columns(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_merge_columns(window_id, cx));
+    }
+
+    /// Shows the common ancestor or our side in the merge editor's left column.
+    pub(crate) fn toggle_merge_base(&mut self, cx: &mut Context<Self>) {
+        self.merge_base = !self.merge_base;
+        cx.notify();
+    }
+
+    /// Hands the focus to the merge editor's result.
+    pub(crate) fn focus_merge_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.merge_focus.focus(window, cx);
+    }
+
+    /// A key typed while the merge editor's result has the focus, as
+    /// [`Self::commit_key`] does for the message; Escape closes the editor,
+    /// asking about edits in it.
+    pub(crate) fn merge_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.field_key(keystroke, cx) else {
+            return;
+        };
+        let id = self.window;
+        let outcome = self.with_app(cx, |app, cx| app.merge_key(id, key, cx));
+        match &outcome {
+            Outcome::Copied(Some(text)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+            }
+            Outcome::Escape => self.escape(window, cx),
+            _ => {}
+        }
+        // The caret the arrows moved stays on screen; a scroll by hand is left
+        // alone until then.
+        if matches!(outcome, Outcome::Changed)
+            && let Some(line) = self
+                .session(cx)
+                .and_then(|session| session.merge_editor())
+                .map(|editor| editor.editor.position_of(editor.editor.cursor()).0)
+        {
+            self.merge_scroll
+                .scroll_to_item(line, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+        if matches!(outcome, Outcome::Changed) {
+            window.notify_text_input_changed(&self.merge_focus);
+        }
+        if !matches!(outcome, Outcome::Ignored) {
+            cx.stop_propagation();
+        }
     }
 
     /// The answer of the dialog as a job, or the sentence under the fields.
@@ -3255,7 +3519,12 @@ impl Workspace {
             stops.push(self.details_focus.clone());
         }
         if in_changes {
-            stops.push(self.commit_focus.clone());
+            // The merge editor takes the commit pane's place while it is open.
+            if session.is_some_and(|session| session.merge_editor_open()) {
+                stops.push(self.merge_focus.clone());
+            } else {
+                stops.push(self.commit_focus.clone());
+            }
         }
         let current = stops
             .iter()
@@ -4195,24 +4464,37 @@ impl Workspace {
         edit: impl FnOnce(&mut Editor) -> R,
     ) -> Option<R> {
         let id = self.window;
+        let merge = self.merge_focus.is_focused(window);
         let edited = self.with_app(cx, |app, cx| {
             let session = app.window_session_mut(id)?;
-            let edited = edit(session.commit_editor_mut());
+            let edited = if merge {
+                edit(&mut session.merge_editor_mut()?.editor)
+            } else {
+                edit(session.commit_editor_mut())
+            };
             cx.notify();
             Some(edited)
         });
-        if edited.is_some() {
+        if edited.is_some() && !merge {
             let id = self.window;
             self.with_app(cx, |app, _| app.commit_draft_changed(id));
         }
-        window.notify_text_input_changed(&self.commit_focus);
+        // The platform is told about the editor it asked about.
+        window.notify_text_input_changed(if merge {
+            &self.merge_focus
+        } else {
+            &self.commit_focus
+        });
         edited
     }
 
-    /// The commit editor of the active session, while there is one and this
-    /// window's commit editor has the focus — the only case the platform is
+    /// The text editor of the active session that has the focus — the merge
+    /// editor's result or the commit message — the only case the platform is
     /// asking about.
     fn focused_editor<'a>(&self, window: &Window, cx: &'a Context<Self>) -> Option<&'a Editor> {
+        if self.merge_focus.is_focused(window) {
+            return Some(&self.session(cx)?.merge_editor()?.editor);
+        }
         if !self.commit_focus.is_focused(window) {
             return None;
         }
@@ -4321,7 +4603,11 @@ impl EntityInputHandler for Workspace {
     ) -> Option<Bounds<Pixels>> {
         // Where the caret was painted: the candidate window belongs there,
         // whatever range the platform asks about.
-        self.commit_caret_bounds.get()
+        if self.merge_focus.is_focused(_window) {
+            self.merge_caret_bounds.get()
+        } else {
+            self.commit_caret_bounds.get()
+        }
     }
 
     /// Click-to-caret is not part of this: the editor only takes a caret from
@@ -4375,6 +4661,17 @@ fn chars_before_utf16(text: &str, units: usize) -> usize {
         chars += 1;
     }
     chars
+}
+
+/// The name a merge or rebase dialog fills in for the ref a menu is about:
+/// the branch, the remote-tracking branch or the tag, as Git resolves it.
+fn ref_name(kind: &MenuKind) -> String {
+    match kind {
+        MenuKind::Local { name, .. } | MenuKind::Remote { name } | MenuKind::Tag { name } => {
+            name.clone()
+        }
+        _ => String::new(),
+    }
 }
 
 /// What the menu about `full_ref` is to hold, from the session's state: a

@@ -2,12 +2,15 @@
 //! it. The strip says what Git has in progress, in Git's own terms, and offers
 //! only what Git offers for it; a state Pitui does not recognise is read-only
 //! and says so. The assistant lists the unmerged paths with their kinds and
-//! the three versions behind each, and stages the ones the user settled
-//! elsewhere. Nothing here decides anything: the session says what is in
+//! the three versions behind each, opens the merge editor or the external
+//! tool over one, takes a side with Git for it or for every open path, and
+//! stages the ones the user settled elsewhere. Nothing here decides anything: the session says what is in
 //! progress and what may run, and Git's own continue, skip, abort or reset
 //! does the rest.
 
 use gpui::{Context, Div, Stateful, div, prelude::*, px, rgb};
+use pitui_core::GitPath;
+use pitui_git::desktop::merge_ops::Side;
 use pitui_git::desktop::{Action, Conflict, ConflictKind, Ongoing, Operation, Progress, Version};
 
 use crate::details;
@@ -475,7 +478,7 @@ fn detail_pane(session: &Session, cx: &Context<Workspace>) -> Div {
         .child(version_row(&ours, conflict.ours.as_ref()))
         .child(version_row(&theirs, conflict.theirs.as_ref()))
         .children(extra)
-        .child(bottom(conflict, resolved, cx))
+        .child(bottom(session, conflict, resolved, cx))
 }
 
 /// How a side is named in the detail pane: `ours \u{b7} main`, or `ours` when
@@ -537,35 +540,118 @@ fn mode_name(mode: &str) -> &'static str {
     }
 }
 
-/// The end of the detail pane: what to do, and the button doing it.
-fn bottom(conflict: &Conflict, resolved: bool, cx: &Context<Workspace>) -> Div {
-    let button = (!resolved).then(|| {
-        theme::button(
-            "conflict-resolve",
-            "Mark resolved",
-            true,
-            cx.listener(|view, _, _, cx| view.mark_conflict_resolved(cx)),
-        )
-    });
+/// The end of the detail pane: what to do, and the buttons doing it — the
+/// merge editor over the file, a side taken with Git for it or for every open
+/// path at once, the external tool, and the staging of what is on disk.
+fn bottom(session: &Session, conflict: &Conflict, resolved: bool, cx: &Context<Workspace>) -> Div {
+    let path = conflict.path.clone();
+    let unresolved: Vec<GitPath> = session
+        .conflicts()
+        .iter()
+        .map(|open| open.path.clone())
+        .collect();
+    let ours = side_word(
+        session.ongoing().map(|ongoing| ongoing.ours.as_str()),
+        "ours",
+    );
+    let theirs = side_word(
+        session.ongoing().map(|ongoing| ongoing.theirs.as_str()),
+        "theirs",
+    );
     let hint = if resolved {
         "Staged as the working tree holds it. Continue once every path is resolved; the path \
          is listed as open again if Git reports it unmerged once more."
     } else if conflict.binary {
         "A version Git calls binary cannot be settled with markers: take a side with Git, \
-         then mark the path resolved to stage what is on disk."
+         or open the tool configured for it, then mark the path resolved to stage what is on \
+         disk."
     } else {
-        "Settle the file in your editor, or take a side with Git, then mark it resolved to \
-         stage what is on disk. A deleted file is resolved by staging the deletion."
+        "Settle the file in the merge editor; Save & Resolve writes and stages it. A side \
+         taken with Git stages that version; a deleted file is resolved by staging the \
+         deletion."
     };
+    let mut buttons = div().flex_none().flex().flex_row().flex_wrap().gap_2();
+    if !resolved {
+        if !conflict.binary {
+            let open = path.clone();
+            buttons = buttons.child(theme::button(
+                "conflict-editor",
+                "Open editor",
+                true,
+                cx.listener(move |view, _, window, cx| view.open_merge_editor(&open, window, cx)),
+            ));
+        }
+        let (ours_path, theirs_path, tool_path) = (path.clone(), path.clone(), path);
+        buttons = buttons
+            .child(theme::button(
+                "conflict-take-ours",
+                format!("Take {ours}"),
+                false,
+                cx.listener(move |view, _, _, cx| {
+                    view.take_side(vec![ours_path.clone()], Side::Ours, cx)
+                }),
+            ))
+            .child(theme::button(
+                "conflict-take-theirs",
+                format!("Take {theirs}"),
+                false,
+                cx.listener(move |view, _, _, cx| {
+                    view.take_side(vec![theirs_path.clone()], Side::Theirs, cx)
+                }),
+            ));
+        // The whole side at once asks first when a file would be deleted.
+        if unresolved.len() > 1 {
+            let (ours_paths, theirs_paths) = (unresolved.clone(), unresolved.clone());
+            buttons = buttons
+                .child(theme::button(
+                    "conflict-all-ours",
+                    format!("All {ours}\u{2026}"),
+                    false,
+                    cx.listener(move |view, _, _, cx| {
+                        view.take_side(ours_paths.clone(), Side::Ours, cx)
+                    }),
+                ))
+                .child(theme::button(
+                    "conflict-all-theirs",
+                    format!("All {theirs}\u{2026}"),
+                    false,
+                    cx.listener(move |view, _, _, cx| {
+                        view.take_side(theirs_paths.clone(), Side::Theirs, cx)
+                    }),
+                ));
+        }
+        if let Some(tool) = session.mergetool_name() {
+            buttons = buttons.child(theme::button(
+                "conflict-mergetool",
+                format!("Open in {tool}"),
+                false,
+                cx.listener(move |view, _, _, cx| view.run_mergetool(&tool_path, cx)),
+            ));
+        }
+        buttons = buttons.child(theme::button(
+            "conflict-resolve",
+            "Mark resolved",
+            conflict.binary,
+            cx.listener(|view, _, _, cx| view.mark_conflict_resolved(cx)),
+        ));
+    }
     div()
         .flex_none()
         .mt_2()
         .flex()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .child(theme::hint(hint).flex_1().min_w(px(0.0)))
-        .children(button)
+        .flex_col()
+        .gap_2()
+        .child(theme::hint(hint))
+        .child(buttons)
+}
+
+/// How a button names a side: the operation's name for it, or the `fallback`
+/// when Git names nothing, as a stash conflict does.
+fn side_word(name: Option<&str>, fallback: &str) -> String {
+    match name {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => fallback.to_string(),
+    }
 }
 
 /// What the kind of a conflict means, in a sentence.

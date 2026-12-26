@@ -11,10 +11,12 @@
 //! shows when Git refuses.
 
 use pitui_core::{CommitHash, GitPath};
-use pitui_git::desktop::ref_ops::{
-    Changes, Deletion, Start, SwitchTarget, TagDetails, Track, Which,
+use pitui_git::desktop::{
+    merge_ops::{MergeRequest, RebaseRequest, Side},
+    ref_ops::{Changes, Deletion, Start, SwitchTarget, TagDetails, Track, Which},
 };
 
+use crate::merge_dialogs::{MergeDraft, RebaseDraft};
 use crate::state::plural;
 use crate::text_input::TextInput;
 
@@ -112,6 +114,13 @@ pub enum RefDialog {
         oids: Vec<CommitHash>,
         error: Option<String>,
     },
+    /// Merging a branch, a tag or a commit into the current branch: the source
+    /// named first, the strategy, and what Git predicts for it; see
+    /// [`crate::merge_dialogs`].
+    Merge(MergeDraft),
+    /// Rebasing the current branch onto a commit: what Git would replay and
+    /// where it would stop.
+    Rebase(RebaseDraft),
 }
 
 /// Why a stash dialog refuses to answer: the two options cannot both hold.
@@ -193,6 +202,40 @@ pub enum RefJob {
     StashRename {
         oid: CommitHash,
         message: String,
+    },
+    /// Merges `source` into `branch` as the request says; Git resolves the
+    /// source again by name. A merge that stops on conflicts leaves them to
+    /// the operation strip.
+    Merge {
+        request: MergeRequest,
+        source: String,
+        /// The branch merged into, as the notice names it.
+        branch: String,
+    },
+    /// Rebases `branch` onto `onto` as the request says.
+    Rebase {
+        request: RebaseRequest,
+        onto: String,
+        branch: String,
+    },
+    /// Settles each unmerged path with `side`'s version — deleting the paths
+    /// that side has no version of — and stages the result.
+    TakeSide {
+        paths: Vec<GitPath>,
+        side: Side,
+    },
+    /// Writes the edited result of one conflicted file and stages it; refused
+    /// when the file on disk is no longer `expected`.
+    SaveResolution {
+        path: GitPath,
+        bytes: Vec<u8>,
+        expected: Vec<u8>,
+    },
+    /// Runs the user's configured merge tool on one file; the repository says
+    /// what it did.
+    Mergetool {
+        path: GitPath,
+        gui: bool,
     },
 }
 
@@ -429,6 +472,12 @@ pub fn deletion_report(deleted: &[Deletion], what: &str) -> (Option<String>, Opt
     (notice, failure)
 }
 
+/// The first line of a message, without Git's `error:` prefix and its final
+/// full stop; what a sentence that goes on to say where quotes.
+pub fn first_sentence(message: &str) -> String {
+    first_line(message)
+}
+
 /// The first line of a message, without Git's `error:` prefix.
 fn first_line(message: &str) -> String {
     message
@@ -540,6 +589,8 @@ impl RefDialog {
                 })
             }
             Self::DeleteStashes { oids, .. } => Some(Ok(RefJob::StashDrop { oids: oids.clone() })),
+            Self::Merge(draft) => Some(draft.job()),
+            Self::Rebase(draft) => Some(draft.job()),
         }
     }
 
@@ -556,6 +607,8 @@ impl RefDialog {
             | Self::StashSave { error, .. }
             | Self::StashRename { error, .. }
             | Self::DeleteStashes { error, .. } => error.as_deref(),
+            Self::Merge(draft) => draft.error.as_deref(),
+            Self::Rebase(draft) => draft.error.as_deref(),
             Self::TagDetails { details, .. } => match details {
                 Some(Err(error)) => Some(error),
                 _ => None,
@@ -576,6 +629,8 @@ impl RefDialog {
             | Self::StashSave { error: at, .. }
             | Self::StashRename { error: at, .. }
             | Self::DeleteStashes { error: at, .. } => *at = error,
+            Self::Merge(draft) => draft.error = error,
+            Self::Rebase(draft) => draft.error = error,
             Self::TagDetails { details, .. } => {
                 if let Some(error) = error {
                     *details = Some(Err(error));

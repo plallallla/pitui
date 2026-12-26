@@ -56,6 +56,16 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
         "Branches and tags to a remote, with what Git would do first",
     ),
     (
+        "Merge",
+        "Merge…",
+        "Merge a branch, tag or commit into the current branch",
+    ),
+    (
+        "Rebase",
+        "Rebase…",
+        "Rebase the current branch onto a branch, tag or commit",
+    ),
+    (
         "Clone",
         "Clone Repository…",
         "Clone a URL into a new directory",
@@ -154,15 +164,19 @@ impl Palette {
 
 /// One item per action of [`ACTIONS`], with the keys it is bound to on this
 /// platform. "Reopen Closed Tab" is offered only while a closed tab waits in
-/// some window: an action that would do nothing is not listed.
+/// some window, "Conflicts…" only while unmerged paths wait, and the merge
+/// and rebase dialogs only with a repository open and no operation in
+/// progress: an action that would do nothing is not listed.
 pub(crate) fn action_items(app: &AppState, window: WindowId) -> Vec<LaunchItem> {
-    let conflicts = app
-        .session(window)
-        .is_some_and(|session| session.conflict_rows() > 0);
+    let session = app.session(window);
+    let conflicts = session.is_some_and(|session| session.conflict_rows() > 0);
+    let idle = session
+        .is_some_and(|session| session.ongoing().is_none() && session.conflicts().is_empty());
     ACTIONS
         .iter()
         .filter(|(name, ..)| *name != "ReopenTab" || app.can_reopen())
         .filter(|(name, ..)| *name != "ShowConflicts" || conflicts)
+        .filter(|(name, ..)| !matches!(*name, "Merge" | "Rebase") || idle)
         .map(|(name, label, detail)| LaunchItem {
             id: LaunchId::Action(name),
             label: (*label).to_owned(),
@@ -488,6 +502,10 @@ mod tests {
             !names.contains(&"QuickLaunch"),
             "the palette is not an item of its own"
         );
+        // The dialogs arrived with the merge package; both are filtered out
+        // while an operation is in progress.
+        assert!(names.contains(&"Merge"), "the merge dialog is listed");
+        assert!(names.contains(&"Rebase"), "the rebase dialog is listed");
     }
 
     #[test]

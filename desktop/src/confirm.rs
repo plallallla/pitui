@@ -1,8 +1,9 @@
 //! What a destructive operation asks before it runs.
 //!
-//! A discard, a restore, and the skip or abort of an operation in progress
-//! throw away work that no reference holds, so the client shows what is about
-//! to happen and waits.
+//! A discard, a restore, the skip or abort of an operation in progress, a
+//! side taken whole, and the close of the merge editor all throw away work
+//! that no reference holds, so the client shows what is about to happen and
+//! waits.
 //! Everything a dialog needs is decided here, as plain data: the title, the
 //! lines it lists, the word on its confirming button, and whether the button
 //! should look dangerous. Nothing here runs Git, and cancelling is the default
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::discard::RestoreTarget;
+use pitui_git::desktop::merge_ops::Side;
 
 use crate::state::{display_path, plural};
 
@@ -46,6 +48,18 @@ pub enum ConfirmKind {
         operation: String,
         consequence: String,
     },
+    /// Every unmerged path in `paths` takes `side`'s version whole and is
+    /// staged; `deleted` lists those the side has no version of, which are
+    /// deleted, and `unsaved` the file the merge editor holds edits to, which
+    /// go with the side taken.
+    ResolveSide {
+        side: Side,
+        paths: Vec<GitPath>,
+        deleted: Vec<GitPath>,
+        unsaved: Option<GitPath>,
+    },
+    /// The merge editor closes without writing what was typed into `path`.
+    DiscardMergeEdit { path: GitPath },
 }
 
 /// One line of the dialog: a path, what will happen to it, or a sentence.
@@ -90,6 +104,11 @@ impl Confirmation {
         Self { kind, backup }
     }
 
+    /// What the user is asked to agree to.
+    pub fn kind(&self) -> &ConfirmKind {
+        &self.kind
+    }
+
     /// The title of the dialog: what would happen, and to how much.
     pub fn title(&self) -> String {
         match &self.kind {
@@ -124,6 +143,17 @@ impl Confirmation {
             ConfirmKind::Skip { target, .. } => format!("Skip {target}?"),
             ConfirmKind::Abort { operation, .. } => {
                 format!("Abort the {operation}?")
+            }
+            ConfirmKind::ResolveSide { side, paths, .. } => {
+                format!(
+                    "Take {} for {} path{}?",
+                    side.name(),
+                    paths.len(),
+                    plural(paths.len())
+                )
+            }
+            ConfirmKind::DiscardMergeEdit { path } => {
+                format!("Discard the edits to {path}?")
             }
         }
     }
@@ -165,6 +195,37 @@ impl Confirmation {
                     Line::Note(NOTHING_SAVED.to_string()),
                 ]
             }
+            ConfirmKind::ResolveSide {
+                side,
+                deleted,
+                unsaved,
+                ..
+            } => {
+                let mut lines: Vec<Line> = deleted
+                    .iter()
+                    .map(|path| Line::Path(path.clone()))
+                    .collect();
+                if !deleted.is_empty() {
+                    lines.push(Line::Note(format!(
+                        "{} has no version of the{}: {} deleted.",
+                        capitalize(side.name()),
+                        if deleted.len() == 1 { "m" } else { "se" },
+                        if deleted.len() == 1 {
+                            "it is"
+                        } else {
+                            "they are"
+                        }
+                    )));
+                }
+                if let Some(path) = unsaved {
+                    lines.push(Line::Note(format!(
+                        "Unsaved edits to {path} in the merge editor are discarded."
+                    )));
+                }
+                lines.extend(self.notes());
+                lines
+            }
+            ConfirmKind::DiscardMergeEdit { .. } => self.notes(),
         }
     }
 
@@ -200,6 +261,11 @@ impl Confirmation {
             ConfirmKind::RestoreFiles { .. } => "Restore",
             ConfirmKind::Skip { .. } => "Skip",
             ConfirmKind::Abort { .. } => "Abort",
+            ConfirmKind::ResolveSide { side, .. } => match side {
+                Side::Ours => "Take ours",
+                Side::Theirs => "Take theirs",
+            },
+            ConfirmKind::DiscardMergeEdit { .. } => "Discard",
         }
     }
 
@@ -230,14 +296,27 @@ impl Confirmation {
     /// Whether the operation throws content away, which the renderer colours as
     /// a danger.
     pub fn is_discard(&self) -> bool {
-        matches!(
-            self.kind,
+        match &self.kind {
             ConfirmKind::DiscardLines { .. }
-                | ConfirmKind::DiscardFiles { .. }
-                | ConfirmKind::Skip { .. }
-                | ConfirmKind::Abort { .. }
-        )
+            | ConfirmKind::DiscardFiles { .. }
+            | ConfirmKind::Skip { .. }
+            | ConfirmKind::Abort { .. }
+            | ConfirmKind::DiscardMergeEdit { .. } => true,
+            ConfirmKind::ResolveSide {
+                deleted, unsaved, ..
+            } => !deleted.is_empty() || unsaved.is_some(),
+            ConfirmKind::RestoreFiles { .. } => false,
+        }
     }
+}
+
+/// `word` with its first letter in upper case.
+fn capitalize(word: &str) -> String {
+    let mut text = word.to_string();
+    if let Some(first) = text.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    text
 }
 
 /// What the target of a restore writes.
@@ -558,5 +637,68 @@ mod tests {
             "Restore 1 path from 1a2b3c4d?",
             "the title stays"
         );
+    }
+
+    #[test]
+    fn taking_a_side_lists_what_it_deletes_and_what_it_throws_away() {
+        let plain = Confirmation::new(
+            ConfirmKind::ResolveSide {
+                side: Side::Theirs,
+                paths: vec![git_path("a.txt")],
+                deleted: Vec::new(),
+                unsaved: None,
+            },
+            None,
+        );
+        assert_eq!(plain.title(), "Take theirs for 1 path?");
+        assert_eq!(plain.confirm_label(), "Take theirs");
+        assert!(!plain.is_discard());
+        assert_eq!(plain.lines(), [Line::Note(NOTHING_SAVED.to_string())]);
+        assert_eq!(
+            plain.kind(),
+            &ConfirmKind::ResolveSide {
+                side: Side::Theirs,
+                paths: vec![git_path("a.txt")],
+                deleted: Vec::new(),
+                unsaved: None,
+            }
+        );
+
+        let deleting = Confirmation::new(
+            ConfirmKind::ResolveSide {
+                side: Side::Ours,
+                paths: vec![git_path("a.txt"), git_path("src/b.rs"), git_path("c.txt")],
+                deleted: vec![git_path("src/b.rs"), git_path("c.txt")],
+                unsaved: Some(git_path("a.txt")),
+            },
+            None,
+        );
+        assert_eq!(deleting.title(), "Take ours for 3 paths?");
+        assert!(deleting.is_discard());
+        assert_eq!(
+            deleting.lines(),
+            [
+                Line::Path(git_path("src/b.rs")),
+                Line::Path(git_path("c.txt")),
+                Line::Note("Ours has no version of these: they are deleted.".to_string()),
+                Line::Note("Unsaved edits to a.txt in the merge editor are discarded.".to_string()),
+                Line::Note(NOTHING_SAVED.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn closing_the_merge_editor_asks_about_the_edits() {
+        let confirm = Confirmation::new(
+            ConfirmKind::DiscardMergeEdit {
+                path: git_path("src/a.rs"),
+            },
+            None,
+        );
+        assert_eq!(confirm.title(), "Discard the edits to src/a.rs?");
+        assert_eq!(confirm.confirm_label(), "Discard");
+        assert!(confirm.is_discard());
+        assert_eq!(confirm.lines(), [Line::Note(NOTHING_SAVED.to_string())]);
+        assert_eq!(confirm.restore_target(), None);
     }
 }

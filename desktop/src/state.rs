@@ -15,6 +15,9 @@ use pitui_core::{
     visible_position, visible_rows,
 };
 use pitui_git::GitFailure;
+use pitui_git::desktop::merge_ops::{
+    MergeError, MergeMode, MergePreview, MergetoolConfig, RebasePreview, Side, SideEffects,
+};
 use pitui_git::desktop::patch_io::{ImportMode, PatchPreview};
 use pitui_git::desktop::{
     Action, ActionError, ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead,
@@ -29,10 +32,13 @@ use pitui_git::desktop::{
 
 use crate::commit_editor::Editor;
 use crate::confirm::{ConfirmKind, Confirmation};
+use crate::conflict_editor::ConflictEditor;
 use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
 use crate::file_tree::{FileEntry, FileGroup, FileTree};
-use crate::git_io::{RefFailure, WriteFailure, WriteOutcome};
+use crate::git_io::{MergeFileRead, RefFailure, WriteFailure, WriteOutcome};
 use crate::image_state::{CompositeParts, ImageLoad, ImageMode, ImageRequest, ImageView, Layers};
+use crate::merge_dialogs::{MergeDraft, MergeOption, RebaseDraft, RebaseOption};
+use crate::merge_editor::Choice;
 use crate::patches::{ExportRequest, PatchImport};
 use crate::ref_actions::{
     RefDialog, RefField, RefJob, RefOutcome, StashOption, folder_suggestions, switch_label,
@@ -620,6 +626,11 @@ pub struct Session {
     resolved: Vec<Conflict>,
     /// The conflict assistant over the local changes.
     assistant: Assistant,
+    /// The merge editor over one unmerged file, while one is open.
+    merge_editor: Option<ConflictEditor>,
+    /// Which external merge tool the repository configures, as the last load
+    /// with unmerged paths read it; `None` until then.
+    mergetool: Option<Result<MergetoolConfig, MergeError>>,
 }
 
 impl Session {
@@ -702,6 +713,8 @@ impl Session {
             conflicts: Vec::new(),
             resolved: Vec::new(),
             assistant: Assistant::default(),
+            merge_editor: None,
+            mergetool: None,
         }
     }
 
@@ -791,6 +804,8 @@ impl Session {
         self.conflicts.clear();
         self.resolved.clear();
         self.assistant = Assistant::default();
+        self.merge_editor = None;
+        self.mergetool = None;
         self.selection = Selection::default();
         self.selection_fingerprint = None;
         self.selection_row = None;
@@ -3176,15 +3191,15 @@ impl Session {
         self.confirm.as_ref()
     }
 
-    /// Runs the job the dialog asked about and closes it; `false` when no
-    /// dialog waits.
-    pub fn confirm_pending(&mut self) -> bool {
-        let Some(job) = self.pending.take() else {
-            return false;
-        };
-        self.confirm = None;
-        self.enqueue_write(job);
-        true
+    /// Runs the job the dialog asked about and closes it, giving back what
+    /// it asked about: the host runs what is no write job — taking a side,
+    /// closing the merge editor — from the kind. `None` when no dialog waits.
+    pub fn confirm_pending(&mut self) -> Option<ConfirmKind> {
+        let confirm = self.confirm.take()?;
+        if let Some(job) = self.pending.take() {
+            self.enqueue_write(job);
+        }
+        Some(confirm.kind().clone())
     }
 
     /// Closes the dialog and forgets the job it asked about; `false` when no
@@ -3372,6 +3387,42 @@ impl Session {
         true
     }
 
+    /// Opens the merge question with `source` in the field, empty to name
+    /// one; `false` while another question waits, Git is busy, or Git has an
+    /// operation in progress, which a merge is refused beside.
+    pub fn open_merge_dialog(&mut self, source: Option<String>) -> bool {
+        if !self.ref_dialog_free() || !self.merge_rebase_allowed() {
+            return false;
+        }
+        let branch = self.current_branch().map(str::to_string);
+        self.ref_dialog = Some(RefDialog::Merge(MergeDraft::new(
+            branch,
+            source,
+            self.tracked_change_count(),
+        )));
+        true
+    }
+
+    /// Opens the rebase question onto `onto`, empty to name one.
+    pub fn open_rebase_dialog(&mut self, onto: Option<String>) -> bool {
+        if !self.ref_dialog_free() || !self.merge_rebase_allowed() {
+            return false;
+        }
+        let branch = self.current_branch().map(str::to_string);
+        self.ref_dialog = Some(RefDialog::Rebase(RebaseDraft::new(
+            branch,
+            onto,
+            self.tracked_change_count(),
+        )));
+        true
+    }
+
+    /// Whether a merge or a rebase may start: nothing in progress, in a state
+    /// Pitui recognises, and no unmerged path left over.
+    fn merge_rebase_allowed(&self) -> bool {
+        matches!(self.progress, Progress::None) && self.conflicts.is_empty()
+    }
+
     /// Opens the rename question with the current name in the field.
     pub fn open_rename_branch(&mut self, old: &str) -> bool {
         if !self.ref_dialog_free() {
@@ -3533,10 +3584,13 @@ impl Session {
                 | RefDialog::NewTag { name, .. },
                 RefField::Name,
             ) => Some(name),
+            (RefDialog::Merge(MergeDraft { source, .. }), RefField::Name) => Some(source),
+            (RefDialog::Rebase(RebaseDraft { onto, .. }), RefField::Name) => Some(onto),
             (
                 RefDialog::NewTag { message, .. }
                 | RefDialog::StashSave { message, .. }
-                | RefDialog::StashRename { message, .. },
+                | RefDialog::StashRename { message, .. }
+                | RefDialog::Merge(MergeDraft { message, .. }),
                 RefField::Message,
             ) => Some(message),
             _ => None,
@@ -3552,10 +3606,13 @@ impl Session {
                 | RefDialog::NewTag { name, .. },
                 RefField::Name,
             ) => Some(name),
+            (RefDialog::Merge(MergeDraft { source, .. }), RefField::Name) => Some(source),
+            (RefDialog::Rebase(RebaseDraft { onto, .. }), RefField::Name) => Some(onto),
             (
                 RefDialog::NewTag { message, .. }
                 | RefDialog::StashSave { message, .. }
-                | RefDialog::StashRename { message, .. },
+                | RefDialog::StashRename { message, .. }
+                | RefDialog::Merge(MergeDraft { message, .. }),
                 RefField::Message,
             ) => Some(message),
             _ => None,
@@ -3628,6 +3685,110 @@ impl Session {
                     *keep_index = false;
                 }
             }
+        }
+        *error = None;
+        true
+    }
+
+    /// What Git predicted for the merge dialog's source `source`; `false`
+    /// when the dialog is closed or its source moved on, so the prediction is
+    /// dropped for the one read next.
+    pub fn set_merge_preview(
+        &mut self,
+        source: &str,
+        preview: Result<MergePreview, String>,
+    ) -> bool {
+        let Some(RefDialog::Merge(MergeDraft {
+            source: field,
+            preview: at,
+            previewed,
+            ..
+        })) = &mut self.ref_dialog
+        else {
+            return false;
+        };
+        if field.text().trim() != source {
+            return false;
+        }
+        *at = Some(preview);
+        *previewed = Some(source.to_string());
+        true
+    }
+
+    /// What Git predicted for the rebase dialog's `onto`; `false` when the
+    /// dialog is closed or its target moved on.
+    pub fn set_rebase_preview(
+        &mut self,
+        onto: &str,
+        preview: Result<RebasePreview, String>,
+    ) -> bool {
+        let Some(RefDialog::Rebase(RebaseDraft {
+            onto: field,
+            preview: at,
+            previewed,
+            ..
+        })) = &mut self.ref_dialog
+        else {
+            return false;
+        };
+        if field.text().trim() != onto {
+            return false;
+        }
+        *at = Some(preview);
+        *previewed = Some(onto.to_string());
+        true
+    }
+
+    /// Picks the merge strategy `mode`; `false` when the merge dialog is not
+    /// open or already says so.
+    pub fn set_merge_mode(&mut self, mode: MergeMode) -> bool {
+        let Some(RefDialog::Merge(MergeDraft {
+            mode: at, error, ..
+        })) = &mut self.ref_dialog
+        else {
+            return false;
+        };
+        if *at == mode {
+            return false;
+        }
+        *at = mode;
+        *error = None;
+        true
+    }
+
+    /// Flips a switch of the merge dialog; `false` when it is not open.
+    pub fn toggle_merge_option(&mut self, option: MergeOption) -> bool {
+        let Some(RefDialog::Merge(MergeDraft {
+            allow_unrelated,
+            autostash,
+            error,
+            ..
+        })) = &mut self.ref_dialog
+        else {
+            return false;
+        };
+        match option {
+            MergeOption::Autostash => *autostash = !*autostash,
+            MergeOption::AllowUnrelated => *allow_unrelated = !*allow_unrelated,
+        }
+        *error = None;
+        true
+    }
+
+    /// Flips a switch of the rebase dialog; `false` when it is not open.
+    pub fn toggle_rebase_option(&mut self, option: RebaseOption) -> bool {
+        let Some(RefDialog::Rebase(RebaseDraft {
+            autostash,
+            update_refs,
+            error,
+            ..
+        })) = &mut self.ref_dialog
+        else {
+            return false;
+        };
+        match option {
+            RebaseOption::Autostash => *autostash = !*autostash,
+            RebaseOption::UpdateRefs => *update_refs = !*update_refs,
         }
         *error = None;
         true
@@ -3720,15 +3881,58 @@ impl Session {
             return false;
         }
         self.ref_in_flight = None;
-        match result {
-            Ok(outcome) => {
+        match (job, result) {
+            // The file is the result and staged: the editor on it is done.
+            (RefJob::SaveResolution { path, .. }, Ok(outcome)) => {
+                if self
+                    .merge_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.conflict.path == *path)
+                {
+                    self.merge_editor = None;
+                }
                 self.ref_dialog = None;
                 self.write_notice = Some(outcome.message);
                 if outcome.warning.is_some() {
                     self.write_failure = outcome.warning;
                 }
             }
-            Err(failure) => {
+            // The editor stays open: the sentence under it says why nothing
+            // was written, and a file that changed on disk is read again first.
+            (RefJob::SaveResolution { .. }, Err(failure)) => {
+                let Some(editor) = self.merge_editor.as_mut() else {
+                    self.ref_dialog = None;
+                    self.write_failure = Some(sanitize_failure(&failure.message()));
+                    return true;
+                };
+                match &failure {
+                    RefFailure::Merge(MergeError::Changed(_)) => editor.disk_changed(),
+                    _ => editor.failed(sanitize_failure(&failure.message())),
+                }
+            }
+            // A side taken over the file the editor shows replaced it.
+            (RefJob::TakeSide { paths, .. }, Ok(outcome)) => {
+                if self
+                    .merge_editor
+                    .as_ref()
+                    .is_some_and(|editor| paths.contains(&editor.conflict.path))
+                {
+                    self.merge_editor = None;
+                }
+                self.ref_dialog = None;
+                self.write_notice = Some(outcome.message);
+                if outcome.warning.is_some() {
+                    self.write_failure = outcome.warning;
+                }
+            }
+            (_, Ok(outcome)) => {
+                self.ref_dialog = None;
+                self.write_notice = Some(outcome.message);
+                if outcome.warning.is_some() {
+                    self.write_failure = outcome.warning;
+                }
+            }
+            (_, Err(failure)) => {
                 let message = sanitize_failure(&failure.message());
                 match &mut self.ref_dialog {
                     Some(dialog) if dialog.job().is_some() => dialog.set_error(Some(message)),
@@ -3808,8 +4012,18 @@ impl Session {
         // A path unmerged again is no longer resolved.
         self.resolved
             .retain(|done| !conflicts.iter().any(|new| new.path == done.path));
+        // The end of an operation, another step of it, or one that started:
+        // Git rewrote the working tree, so the file the editor showed is not
+        // what it was, saved or not. Unmerged paths without an operation are
+        // read again on every refresh and stay as they are.
+        let replaced = !same
+            && (matches!(self.progress, Progress::Running(_))
+                || matches!(progress, Progress::Running(_)));
         self.conflicts = conflicts;
         self.progress = progress;
+        if replaced {
+            self.merge_editor = None;
+        }
         if self.conflicts.is_empty() && self.resolved.is_empty() {
             self.assistant = Assistant::default();
         } else if let Some(row) = self.assistant.selected
@@ -3891,10 +4105,19 @@ impl Session {
                 ActionRequest::Confirm
             }
             Action::Abort => {
+                let mut consequence = abort_consequence(&ongoing);
+                if let Some(editor) = &self.merge_editor
+                    && editor.dirty()
+                {
+                    consequence.push_str(&format!(
+                        " Unsaved edits to {} in the merge editor are lost.",
+                        editor.conflict.path
+                    ));
+                }
                 self.open_confirm(
                     ConfirmKind::Abort {
                         operation: ongoing.operation.noun().to_string(),
-                        consequence: abort_consequence(&ongoing),
+                        consequence,
                     },
                     Some(WriteJob::Ongoing(action)),
                 );
@@ -3994,6 +4217,254 @@ impl Session {
             return false;
         };
         self.enqueue_unless_empty(WriteRequest::Stage(vec![conflict.path.clone()]))
+    }
+
+    // The merge editor --------------------------------------------------------
+    // One unmerged file at a time: the result as Git wrote it and as the person
+    // edits it, the sides beside it, and the conflicts read from the text. The
+    // save is a ref job, so it never runs beside a write; the editor closes
+    // when the file is settled or the operation ends.
+
+    /// The merge editor, while one is open.
+    pub fn merge_editor(&self) -> Option<&ConflictEditor> {
+        self.merge_editor.as_ref()
+    }
+
+    /// The merge editor for the input method, while one is open.
+    pub fn merge_editor_mut(&mut self) -> Option<&mut ConflictEditor> {
+        self.merge_editor.as_mut()
+    }
+
+    /// Whether the merge editor is on screen.
+    pub fn merge_editor_open(&self) -> bool {
+        self.merge_editor.is_some()
+    }
+
+    /// The tool the external tool button would run: `merge.guitool` when set,
+    /// else `merge.tool`; `None` while not read, none is, or Git could not say
+    /// (see [`Self::set_mergetool_config`]).
+    pub fn mergetool_name(&self) -> Option<&str> {
+        match self.mergetool.as_ref()? {
+            Ok(config) => config.gui.as_deref().or(config.tool.as_deref()),
+            Err(_) => None,
+        }
+    }
+
+    /// Whether the external tool button asks for the GUI tool, which falls back
+    /// to `merge.tool` as Git's `--gui` does.
+    pub fn mergetool_gui(&self) -> bool {
+        matches!(
+            self.mergetool,
+            Some(Ok(MergetoolConfig { gui: Some(_), .. }))
+        )
+    }
+
+    /// What reading the configuration said; see [`Self::mergetool`].
+    pub fn set_mergetool_config(&mut self, config: Result<MergetoolConfig, MergeError>) {
+        self.mergetool = Some(config);
+    }
+
+    /// Opens the merge editor over the unmerged `path`, the sides named as the
+    /// operation in progress has them; `false` when the path is not unmerged
+    /// or already open, or the editor holds unsaved edits to another file,
+    /// which are asked about by [`Self::close_merge_editor`] first.
+    pub fn open_merge_editor(&mut self, path: &GitPath) -> bool {
+        if let Some(editor) = &self.merge_editor
+            && (editor.conflict.path == *path || editor.dirty())
+        {
+            return false;
+        }
+        let Some(conflict) = self
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.path == *path)
+        else {
+            return false;
+        };
+        let (ours, theirs) = match self.ongoing() {
+            Some(ongoing) => (ongoing.ours.clone(), ongoing.theirs.clone()),
+            None => ("HEAD".to_string(), "the stash".to_string()),
+        };
+        self.merge_editor = Some(ConflictEditor::opening(conflict.clone(), ours, theirs));
+        true
+    }
+
+    /// Closes the merge editor; `false` when none is open, or when it holds
+    /// edits that were not saved — then the question whether to discard them
+    /// waits instead.
+    pub fn close_merge_editor(&mut self) -> bool {
+        let Some(editor) = &self.merge_editor else {
+            return false;
+        };
+        if editor.dirty() && !editor.saving {
+            let path = editor.conflict.path.clone();
+            self.open_confirm(ConfirmKind::DiscardMergeEdit { path }, None);
+            return false;
+        }
+        self.merge_editor = None;
+        true
+    }
+
+    /// Closes the merge editor whatever it holds.
+    pub fn close_merge_editor_forced(&mut self) -> bool {
+        self.merge_editor.take().is_some()
+    }
+
+    /// Applies a key to the result; [`crate::text_input::Outcome::Ignored`]
+    /// when no editor is open.
+    pub fn merge_editor_key(&mut self, key: Key) -> crate::text_input::Outcome {
+        self.merge_editor
+            .as_mut()
+            .map_or(crate::text_input::Outcome::Ignored, |editor| {
+                editor.editor.key(key)
+            })
+    }
+
+    /// Settles the selected conflict with `with`; `false` when no editor is
+    /// open or the choice cannot settle it.
+    pub fn choose_merge_side(&mut self, with: Choice) -> bool {
+        self.merge_editor
+            .as_mut()
+            .is_some_and(|editor| editor.choose(with))
+    }
+
+    /// Settles every conflict with `with`, or none.
+    pub fn choose_merge_side_all(&mut self, with: Choice) -> bool {
+        self.merge_editor
+            .as_mut()
+            .is_some_and(|editor| editor.choose_all(with))
+    }
+
+    /// Moves the editor's selection to the previous or the next conflict.
+    pub fn move_merge_selection(&mut self, forward: bool) -> bool {
+        self.merge_editor
+            .as_mut()
+            .is_some_and(|editor| editor.move_selection(forward))
+    }
+
+    /// Selects the conflict at `line` of the result.
+    pub fn select_merge_line(&mut self, line: usize) -> bool {
+        self.merge_editor
+            .as_mut()
+            .is_some_and(|editor| editor.select_line(line))
+    }
+
+    /// Shows both sides beside the result rather than the result alone.
+    pub fn toggle_merge_columns(&mut self) -> bool {
+        let Some(editor) = self.merge_editor.as_mut() else {
+            return false;
+        };
+        editor.three_column = !editor.three_column;
+        true
+    }
+
+    /// Queues the save of the result, which writes and stages the file;
+    /// `false` while a marker is left, the file is not editable here, a save
+    /// is on its way, Git is busy or a question waits.
+    pub fn save_merge_resolution(&mut self) -> bool {
+        let Some(job) = self
+            .merge_editor
+            .as_ref()
+            .and_then(ConflictEditor::save_job)
+        else {
+            return false;
+        };
+        if !self.queue_ref_job(job) {
+            return false;
+        }
+        if let Some(editor) = self.merge_editor.as_mut() {
+            editor.saving = true;
+        }
+        true
+    }
+
+    /// Queues the external merge tool Git is configured with for `path`;
+    /// `false` when the editor holds edits to it — the tool reads the file on
+    /// disk, not the editor — or Git is busy.
+    pub fn run_mergetool(&mut self, path: &GitPath, gui: bool) -> bool {
+        if self
+            .merge_editor
+            .as_ref()
+            .is_some_and(|editor| editor.conflict.path == *path && editor.dirty())
+        {
+            return false;
+        }
+        self.queue_ref_job(RefJob::Mergetool {
+            path: path.clone(),
+            gui,
+        })
+    }
+
+    /// Why the read of the open file failed: the editor shows the sentence
+    /// and offers nothing to edit. `false` when no editor is open on `path`.
+    pub fn merge_editor_failed(&mut self, path: &GitPath, sentence: String) -> bool {
+        let Some(editor) = self
+            .merge_editor
+            .as_mut()
+            .filter(|editor| editor.conflict.path == *path)
+        else {
+            return false;
+        };
+        editor.read = Some(Err(sanitize_failure(&sentence)));
+        true
+    }
+
+    /// What reading the open file brought: the result, the bytes it was read
+    /// as, and the sides; with `keep_edit` what was typed stays over the file
+    /// on disk. `false` when no editor is open on `path`.
+    pub fn merge_editor_loaded(
+        &mut self,
+        path: &GitPath,
+        read: &MergeFileRead,
+        keep_edit: bool,
+    ) -> bool {
+        let Some(editor) = self
+            .merge_editor
+            .as_mut()
+            .filter(|editor| editor.conflict.path == *path)
+        else {
+            return false;
+        };
+        editor.reread(read, keep_edit);
+        true
+    }
+
+    /// Takes `side` for the unmerged paths `effects` was read for: every file
+    /// gets that side's version and is staged. The job runs at once unless a
+    /// file would be deleted or the merge editor holds edits to one of them;
+    /// then the question waits. `false` when nothing would be done, Git is
+    /// busy or a question waits.
+    pub fn take_side(&mut self, side: Side, effects: SideEffects) -> bool {
+        let unsaved = self
+            .merge_editor
+            .as_ref()
+            .filter(|editor| editor.dirty())
+            .map(|editor| editor.conflict.path.clone())
+            .filter(|path| effects.updated.contains(path) || effects.deleted.contains(path));
+        if effects.updated.is_empty() && effects.deleted.is_empty() {
+            return false;
+        }
+        // The skipped paths go along, so the report says of each why nothing
+        // was done to it.
+        let mut paths = effects.updated.clone();
+        paths.extend(effects.deleted.iter().cloned());
+        paths.extend(effects.skipped.iter().map(|(path, _)| path.clone()));
+        if effects.deleted.is_empty() && unsaved.is_none() {
+            return self.queue_ref_job(RefJob::TakeSide { paths, side });
+        }
+        if self.ref_busy() || self.confirm.is_some() {
+            return false;
+        }
+        self.open_confirm(
+            ConfirmKind::ResolveSide {
+                side,
+                paths,
+                deleted: effects.deleted.clone(),
+                unsaved,
+            },
+            None,
+        );
+        true
     }
 
     /// Whether the Ignore menu over the local changes column is open.
@@ -4244,12 +4715,24 @@ impl Session {
     /// and a later context never refills what the user cleared. And an amend
     /// ends by itself once `HEAD` is another commit than the one it was entered
     /// against: the draft from before comes back rather than rewriting a commit
-    /// the user never chose.
+    /// the user never chose. A merge that squashed offers its message the
+    /// same way, once per squash: Git opens it for the commit, and a later
+    /// context never refills what the user cleared.
     pub fn apply_commit_context(&mut self, context: CommitContext) {
         if self.commit.commit_context.is_none()
             && let Some(template) = context.template.as_deref()
         {
             self.set_commit_draft(template);
+        }
+        if let Some(squash) = context.squash_message.as_deref()
+            && self
+                .commit
+                .commit_context
+                .as_ref()
+                .and_then(|before| before.squash_message.as_deref())
+                != Some(squash)
+        {
+            self.set_commit_draft(squash);
         }
         if self.commit.amend
             && context.head.as_ref().map(|head| &head.oid) != self.commit.amend_target.as_ref()
@@ -9882,7 +10365,7 @@ mod tests {
             "Discard 2 lines of src/unstaged.rs?"
         );
         assert_eq!(session.selection_count(), 1, "the choice is not the hunk's");
-        assert!(session.confirm_pending());
+        assert!(session.confirm_pending().is_some());
         let job = session.begin_write().expect("the job");
         let WriteJob::Lines {
             request,
@@ -9979,9 +10462,9 @@ mod tests {
         // Confirm queues the job with its backup directory and leaves the
         // choice to the outcome.
         assert!(session.discard_lines(Some(backup.clone())));
-        assert!(session.confirm_pending());
+        assert!(session.confirm_pending().is_some());
         assert!(session.confirm().is_none());
-        assert!(!session.confirm_pending(), "asked once");
+        assert!(session.confirm_pending().is_none(), "asked once");
         assert_eq!(session.selection_count(), 2, "kept until Git answered");
         let job = session.begin_write().expect("the job");
         let WriteJob::Lines {
@@ -10019,7 +10502,7 @@ mod tests {
         );
         assert!(confirm.is_discard());
         assert_eq!(confirm.confirm_label(), "Discard");
-        assert!(session.confirm_pending());
+        assert!(session.confirm_pending().is_some());
         let job = session.begin_write().expect("the job");
         let WriteJob::Discard { request, backup } = &job else {
             panic!("a discard job: {job:?}");
@@ -10077,7 +10560,7 @@ mod tests {
             session.confirm().unwrap().restore_target(),
             Some(RestoreTarget::Both)
         );
-        assert!(session.confirm_pending());
+        assert!(session.confirm_pending().is_some());
         let job = session.begin_write().expect("the job");
         let WriteJob::Restore { request, .. } = &job else {
             panic!("a restore job: {job:?}");
@@ -10160,6 +10643,7 @@ mod tests {
                 key_configured: false,
             },
             template: None,
+            squash_message: None,
             identity_missing: None,
             amend_published: false,
             staged_paths: staged,
@@ -10428,6 +10912,47 @@ mod tests {
         assert_eq!(session.commit_draft(), Some("From disk"));
         assert!(!session.set_commit_draft("Later"));
         assert_eq!(session.commit_editor().text(), "From disk");
+    }
+
+    #[test]
+    fn a_squashed_merge_offers_its_message_once_per_squash() {
+        let mut squash = context(Some(("a", "Old\n")), 2);
+        squash.squash_message = Some("Squashed commit of the following:\n\n* topic\n".into());
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        session.apply_commit_context(squash.clone());
+        assert_eq!(
+            session.commit_editor().text(),
+            "Squashed commit of the following:\n\n* topic\n"
+        );
+
+        // The same squash again does not refill what the user cleared...
+        type_message(&mut session, "");
+        session.apply_commit_context(squash.clone());
+        assert_eq!(session.commit_editor().text(), "");
+
+        // ...nor overwrite a message.
+        type_message(&mut session, "Mine");
+        session.apply_commit_context(squash.clone());
+        assert_eq!(session.commit_editor().text(), "Mine");
+
+        // Another squash later is offered again.
+        let mut later = context(Some(("b", "Old\n")), 1);
+        later.squash_message = Some("Squashed commit of the following:\n\n* other\n".into());
+        session.apply_commit_context(later);
+        assert_eq!(
+            session.commit_editor().text(),
+            "Mine",
+            "a message is never replaced"
+        );
+        type_message(&mut session, "");
+        session.apply_commit_context(context(Some(("c", "Old\n")), 1));
+        let mut again = context(Some(("d", "Old\n")), 1);
+        again.squash_message = Some("Squashed commit of the following:\n\n* third\n".into());
+        session.apply_commit_context(again);
+        assert_eq!(
+            session.commit_editor().text(),
+            "Squashed commit of the following:\n\n* third\n"
+        );
     }
 
     #[test]
@@ -11514,7 +12039,7 @@ mod tests {
                     .to_string()
             )
         );
-        assert!(session.confirm_pending());
+        assert!(session.confirm_pending().is_some());
         assert_eq!(
             session.begin_write(),
             Some(WriteJob::Ongoing(Action::Abort))
@@ -11762,5 +12287,659 @@ mod tests {
             Some("Git has no skip for a merge"),
             "Git's own words, as the failure prints them"
         );
+    }
+
+    // The merge and rebase dialogs, the merge editor and the sides -----------
+
+    /// What reading the open file brings: `result` on disk, the sides beside it.
+    fn merge_file_read(result: &str) -> MergeFileRead {
+        let present = |text: &str| {
+            pitui_git::desktop::merge_ops::FileRead::Present(
+                pitui_git::desktop::merge_ops::ConflictFile {
+                    bytes: text.as_bytes().to_vec(),
+                    size: text.len() as u64,
+                },
+            )
+        };
+        MergeFileRead {
+            result: present(result),
+            ours: present("ours\n"),
+            theirs: present("theirs\n"),
+            base: pitui_git::desktop::merge_ops::FileRead::Missing,
+        }
+    }
+
+    /// A merge of one file in progress, with the editor on it holding `result`.
+    fn loaded_merge_editor(path: &str, result: &str) -> Session {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::UpToDate, None)],
+            Vec::new(),
+        );
+        session.apply_progress(running(merge_of(&[path])), vec![conflict(path)]);
+        assert!(session.open_merge_editor(&GitPath::from(path)));
+        assert!(session.merge_editor_loaded(&GitPath::from(path), &merge_file_read(result), false));
+        session
+    }
+
+    #[test]
+    fn merge_dialog_opening_follows_the_operation_and_one_question_at_a_time() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::UpToDate, None)],
+            Vec::new(),
+        );
+        assert!(session.open_merge_dialog(Some("topic".to_string())));
+        let Some(RefDialog::Merge(draft)) = session.ref_dialog() else {
+            panic!("the merge question");
+        };
+        assert_eq!(draft.source_name(), "topic");
+        assert_eq!(draft.branch.as_deref(), Some("main"));
+        assert!(
+            !session.open_rebase_dialog(Some("main".to_string())),
+            "one question"
+        );
+        assert!(session.cancel_ref_dialog());
+
+        assert!(session.open_rebase_dialog(Some("main".to_string())));
+        let Some(RefDialog::Rebase(draft)) = session.ref_dialog() else {
+            panic!("the rebase question");
+        };
+        assert_eq!(draft.onto_name(), "main");
+        assert_eq!(draft.branch, "main");
+        assert!(!session.open_merge_dialog(None), "one question");
+        assert!(session.cancel_ref_dialog());
+
+        // A merge in progress refuses both, and so do unmerged paths alone.
+        session.apply_progress(running(merge_of(&["a.txt"])), vec![conflict("a.txt")]);
+        assert!(!session.open_merge_dialog(Some("topic".to_string())));
+        assert!(!session.open_rebase_dialog(Some("main".to_string())));
+        session.apply_progress(Progress::None, vec![conflict("a.txt")]);
+        assert!(!session.open_merge_dialog(Some("topic".to_string())));
+        assert!(!session.open_rebase_dialog(Some("main".to_string())));
+        session.apply_progress(Progress::None, Vec::new());
+        assert!(session.open_merge_dialog(Some("topic".to_string())));
+        assert!(session.cancel_ref_dialog());
+        assert!(session.open_rebase_dialog(Some("main".to_string())));
+        assert!(session.cancel_ref_dialog());
+
+        // A state Pitui does not recognise is read-only.
+        session.apply_progress(
+            Progress::Unrecognized {
+                detail: "odd state".to_string(),
+            },
+            Vec::new(),
+        );
+        assert!(!session.open_merge_dialog(Some("topic".to_string())));
+        assert!(!session.open_rebase_dialog(Some("main".to_string())));
+    }
+
+    #[test]
+    fn merge_dialog_keeps_only_the_prediction_of_the_name_typed_now() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::UpToDate, None)],
+            Vec::new(),
+        );
+        assert!(session.open_merge_dialog(Some("topic".to_string())));
+        let predicted = MergePreview {
+            source: "topic".to_string(),
+            preview: pitui_git::desktop::merge_ops::Preview::UpToDate,
+            ahead: 1,
+            behind: 2,
+            unknown: None,
+        };
+        // An answer for another source is a stale answer: dropped.
+        assert!(!session.set_merge_preview("other", Ok(predicted.clone())));
+        let Some(RefDialog::Merge(draft)) = session.ref_dialog() else {
+            panic!("the merge question");
+        };
+        assert!(draft.preview.is_none() && draft.previewed.is_none());
+        assert!(draft.stale());
+        assert!(session.set_merge_preview("topic", Ok(predicted)));
+        let Some(RefDialog::Merge(draft)) = session.ref_dialog() else {
+            panic!("the merge question");
+        };
+        assert!(matches!(draft.preview, Some(Ok(_))));
+        assert_eq!(draft.previewed.as_deref(), Some("topic"));
+        assert!(!draft.stale());
+
+        assert!(session.cancel_ref_dialog());
+        assert!(session.open_rebase_dialog(Some("main".to_string())));
+        let replayed = RebasePreview {
+            onto: "main".to_string(),
+            onto_short: "main".to_string(),
+            branch: "main".to_string(),
+            commits: Vec::new(),
+            up_to_date: true,
+        };
+        assert!(!session.set_rebase_preview("other", Ok(replayed.clone())));
+        let Some(RefDialog::Rebase(draft)) = session.ref_dialog() else {
+            panic!("the rebase question");
+        };
+        assert!(draft.preview.is_none() && draft.previewed.is_none());
+        assert!(session.set_rebase_preview("main", Ok(replayed)));
+        let Some(RefDialog::Rebase(draft)) = session.ref_dialog() else {
+            panic!("the rebase question");
+        };
+        assert!(matches!(draft.preview, Some(Ok(_))));
+        assert_eq!(draft.previewed.as_deref(), Some("main"));
+        assert!(!draft.stale());
+    }
+
+    #[test]
+    fn merge_dialog_switches_flip_only_while_their_dialog_is_open() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::UpToDate, None)],
+            Vec::new(),
+        );
+        assert!(
+            !session.toggle_merge_option(MergeOption::Autostash),
+            "no dialog"
+        );
+        assert!(
+            !session.toggle_rebase_option(RebaseOption::Autostash),
+            "no dialog"
+        );
+        assert!(session.open_merge_dialog(Some("topic".to_string())));
+        assert!(
+            !session.toggle_rebase_option(RebaseOption::Autostash),
+            "the rebase dialog is not the one open"
+        );
+        assert!(session.toggle_merge_option(MergeOption::Autostash));
+        assert!(session.toggle_merge_option(MergeOption::AllowUnrelated));
+        assert!(session.toggle_merge_option(MergeOption::Autostash));
+        let Some(RefDialog::Merge(draft)) = session.ref_dialog() else {
+            panic!("the merge question");
+        };
+        assert!(!draft.autostash && draft.allow_unrelated);
+        assert!(session.cancel_ref_dialog());
+
+        assert!(session.open_rebase_dialog(Some("main".to_string())));
+        assert!(
+            !session.toggle_merge_option(MergeOption::Autostash),
+            "the merge dialog is not the one open"
+        );
+        assert!(session.toggle_rebase_option(RebaseOption::UpdateRefs));
+        assert!(session.toggle_rebase_option(RebaseOption::Autostash));
+        let Some(RefDialog::Rebase(draft)) = session.ref_dialog() else {
+            panic!("the rebase question");
+        };
+        assert!(draft.update_refs && draft.autostash);
+        assert!(session.toggle_rebase_option(RebaseOption::UpdateRefs));
+        assert!(session.toggle_rebase_option(RebaseOption::Autostash));
+        let Some(RefDialog::Rebase(draft)) = session.ref_dialog() else {
+            panic!("the rebase question");
+        };
+        assert!(!draft.update_refs && !draft.autostash);
+    }
+
+    #[test]
+    fn merge_take_side_queues_at_once_and_asks_before_a_file_is_deleted() {
+        use pitui_git::desktop::merge_ops::Side;
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::UpToDate, None)],
+            Vec::new(),
+        );
+        session.apply_progress(
+            running(merge_of(&["a.txt", "gone.txt"])),
+            vec![conflict("a.txt"), conflict("gone.txt")],
+        );
+        // No file would be deleted: the job queues and no question waits.
+        assert!(session.take_side(
+            Side::Ours,
+            SideEffects {
+                updated: vec![GitPath::from("a.txt")],
+                deleted: Vec::new(),
+                skipped: Vec::new(),
+            }
+        ));
+        assert!(session.confirm_pending().is_none());
+        let job = session.begin_ref().expect("the side is taken");
+        assert_eq!(
+            job,
+            RefJob::TakeSide {
+                paths: vec![GitPath::from("a.txt")],
+                side: Side::Ours,
+            }
+        );
+        assert!(session.finish_ref(&job, Ok(RefOutcome::done("Took ours on a.txt."))));
+
+        // A deletion asks first, and the job waits behind the answer.
+        assert!(session.take_side(
+            Side::Theirs,
+            SideEffects {
+                updated: vec![GitPath::from("a.txt")],
+                deleted: vec![GitPath::from("gone.txt")],
+                skipped: Vec::new(),
+            }
+        ));
+        assert!(!session.ref_busy(), "the job waits behind the question");
+        assert!(session.begin_ref().is_none());
+        let kind = session
+            .confirm_pending()
+            .expect("the question about the deletion");
+        assert!(matches!(&kind, ConfirmKind::ResolveSide { .. }));
+        let ConfirmKind::ResolveSide {
+            side,
+            paths,
+            deleted,
+            unsaved,
+        } = kind
+        else {
+            unreachable!("the question about taking a side")
+        };
+        assert_eq!(side, Side::Theirs);
+        assert_eq!(deleted, vec![GitPath::from("gone.txt")]);
+        assert_eq!(unsaved, None);
+        assert_eq!(
+            paths,
+            vec![GitPath::from("a.txt"), GitPath::from("gone.txt")]
+        );
+        // The answer runs the side the kind names, as a ref job.
+        assert!(session.queue_ref_job(RefJob::TakeSide { paths, side }));
+        assert_eq!(
+            session.begin_ref(),
+            Some(RefJob::TakeSide {
+                paths: vec![GitPath::from("a.txt"), GitPath::from("gone.txt")],
+                side: Side::Theirs,
+            })
+        );
+    }
+
+    #[test]
+    fn merge_save_resolution_lands_as_the_notice_and_closes_the_editor() {
+        let mut session = loaded_merge_editor("a.txt", "resolved\n");
+        let editor = session.merge_editor().expect("open");
+        assert!(editor.can_save(), "read as text, no marker left");
+        assert!(session.save_merge_resolution());
+        let job = session.begin_ref().expect("the save runs");
+        let RefJob::SaveResolution {
+            path,
+            bytes,
+            expected,
+        } = job
+        else {
+            panic!("the save of the resolution");
+        };
+        assert_eq!(path, GitPath::from("a.txt"));
+        assert_eq!(bytes, "resolved\n".as_bytes().to_vec());
+        assert_eq!(expected, bytes);
+        assert!(session.finish_ref(
+            &RefJob::SaveResolution {
+                path,
+                bytes,
+                expected,
+            },
+            Ok(RefOutcome::done("Staged a.txt."))
+        ));
+        assert!(
+            !session.merge_editor_open(),
+            "the file is staged, the editor is done"
+        );
+        assert_eq!(
+            session.take_write_notice().as_deref(),
+            Some("Staged a.txt.")
+        );
+        assert!(!session.ref_busy());
+    }
+
+    #[test]
+    fn merge_save_failure_keeps_the_editor_and_says_why_nothing_was_written() {
+        // A file that changed on disk: nothing was written, the edit is kept.
+        let mut session = loaded_merge_editor("a.txt", "resolved\n");
+        assert!(session.save_merge_resolution());
+        let job = session.begin_ref().expect("the save runs");
+        assert!(session.finish_ref(
+            &job,
+            Err(RefFailure::Merge(MergeError::Changed(GitPath::from(
+                "a.txt"
+            ))))
+        ));
+        let editor = session.merge_editor().expect("the editor stays");
+        assert!(editor.changed);
+        assert!(!editor.saving);
+        assert!(
+            editor
+                .failure
+                .as_deref()
+                .unwrap()
+                .contains("changed on disk"),
+            "{:?}",
+            editor.failure
+        );
+
+        // Any other refusal: the sentence under the editor, the text untouched.
+        let mut session = loaded_merge_editor("a.txt", "resolved\n");
+        assert!(session.save_merge_resolution());
+        let job = session.begin_ref().expect("the save runs");
+        assert!(session.finish_ref(
+            &job,
+            Err(RefFailure::Git(GitFailure::new(
+                "git apply --cached",
+                "fatal: no such path",
+            )))
+        ));
+        let editor = session.merge_editor().expect("the editor stays");
+        assert!(!editor.changed);
+        assert_eq!(editor.failure.as_deref(), Some("fatal: no such path"));
+        assert!(session.write_failure().is_none(), "the editor says it");
+    }
+
+    #[test]
+    fn merge_taking_a_side_closes_the_editor_on_the_paths_taken_and_reports() {
+        let mut session = loaded_merge_editor("a.txt", "resolved\n");
+        assert!(session.merge_editor_open());
+        assert!(session.queue_ref_job(RefJob::TakeSide {
+            paths: vec![GitPath::from("a.txt")],
+            side: pitui_git::desktop::merge_ops::Side::Ours,
+        }));
+        let job = session.begin_ref().expect("the side runs");
+        assert!(session.finish_ref(&job, Ok(RefOutcome::done("Took ours on a.txt."))));
+        assert!(
+            !session.merge_editor_open(),
+            "the file it showed was replaced by the side taken"
+        );
+        assert_eq!(
+            session.take_write_notice().as_deref(),
+            Some("Took ours on a.txt.")
+        );
+    }
+
+    #[test]
+    fn merge_closing_a_dirty_editor_asks_and_the_answer_discards_it() {
+        let mut session = loaded_merge_editor("a.txt", "resolved\n");
+        assert!(
+            session.close_merge_editor(),
+            "nothing typed, it just closes"
+        );
+        assert!(!session.merge_editor_open());
+        assert!(!session.close_merge_editor(), "none is open");
+
+        let mut session = loaded_merge_editor("a.txt", "resolved\n");
+        assert!(session.merge_editor_mut().unwrap().editor.insert("x"));
+        assert!(
+            !session.close_merge_editor(),
+            "the edits are asked about first"
+        );
+        assert!(session.merge_editor_open());
+        let Some(ConfirmKind::DiscardMergeEdit { path }) = session.confirm_pending() else {
+            panic!("the question about the edits");
+        };
+        assert_eq!(path, GitPath::from("a.txt"));
+        // The answer to the question closes the editor for good.
+        assert!(session.close_merge_editor_forced());
+        assert!(!session.merge_editor_open());
+    }
+
+    #[test]
+    fn merge_editor_goes_with_every_change_of_operation_and_stays_through_a_refresh() {
+        let mut session = loaded_merge_editor("a.txt", "resolved\n");
+        assert!(session.merge_editor_open());
+        // The same merge, one conflict fewer: the editor keeps its file.
+        session.apply_progress(running(merge_of(&["a.txt"])), vec![conflict("a.txt")]);
+        assert!(session.merge_editor_open());
+        // Another operation took over while the path stayed unmerged: Git
+        // rewrote the file, and the sides are not the ones the editor names.
+        session.apply_progress(
+            running(Ongoing {
+                operation: rebase_of(Some((2, 4)), 2),
+                conflicts: vec![conflict("a.txt")],
+                ours: "main".to_string(),
+                theirs: "feature".to_string(),
+            }),
+            vec![conflict("a.txt")],
+        );
+        assert!(!session.merge_editor_open());
+        assert!(session.open_merge_editor(&GitPath::from("a.txt")));
+        // The next step of that rebase: the file was written again.
+        session.apply_progress(
+            running(Ongoing {
+                operation: rebase_of(Some((3, 4)), 1),
+                conflicts: vec![conflict("a.txt")],
+                ours: "main".to_string(),
+                theirs: "feature".to_string(),
+            }),
+            vec![conflict("a.txt")],
+        );
+        assert!(!session.merge_editor_open());
+        // The rebase ended: the file it showed is not what it was.
+        session.apply_progress(Progress::None, vec![conflict("a.txt")]);
+        assert!(!session.merge_editor_open());
+        // Unmerged paths without an operation are read again on every refresh:
+        // the editor on them stays open.
+        assert!(session.open_merge_editor(&GitPath::from("a.txt")));
+        session.apply_progress(Progress::None, vec![conflict("a.txt")]);
+        assert!(session.merge_editor_open());
+        // An operation that starts rewrites the file and renames the sides.
+        session.apply_progress(running(merge_of(&["a.txt"])), vec![conflict("a.txt")]);
+        assert!(!session.merge_editor_open());
+        assert!(session.open_merge_editor(&GitPath::from("a.txt")));
+        session.apply_progress(Progress::None, Vec::new());
+        assert!(!session.merge_editor_open());
+    }
+
+    #[test]
+    fn merge_abort_names_what_the_abort_undoes_and_its_unsaved_edits() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::UpToDate, None)],
+            Vec::new(),
+        );
+        session.apply_progress(running(merge_of(&["a.txt"])), vec![conflict("a.txt")]);
+        assert_eq!(
+            session.request_ongoing(Action::Abort),
+            ActionRequest::Confirm
+        );
+        let confirm = session.confirm().cloned().expect("the question");
+        assert_eq!(confirm.title(), "Abort the merge?");
+        assert!(confirm.is_discard());
+        assert_eq!(
+            confirm.lines()[0],
+            crate::confirm::Line::Note(
+                "The merge of d90e123 Add parser is undone: the branch goes back to the commit \
+                 before it, the index loses what the merge staged, and every resolution made \
+                 in the working tree is discarded."
+                    .to_string()
+            )
+        );
+        assert!(
+            !confirm.lines().iter().any(|line| matches!(
+                line,
+                crate::confirm::Line::Note(note) if note.contains("restored")
+            )),
+            "the abort restores nothing"
+        );
+        assert!(session.cancel_confirm());
+
+        // Unsaved edits in the merge editor are named in the same sentence.
+        assert!(session.open_merge_editor(&GitPath::from("a.txt")));
+        assert!(session.merge_editor_mut().unwrap().editor.insert("x"));
+        assert_eq!(
+            session.request_ongoing(Action::Abort),
+            ActionRequest::Confirm
+        );
+        let confirm = session.confirm().cloned().expect("the question again");
+        let ConfirmKind::Abort { consequence, .. } = confirm.kind() else {
+            unreachable!("the abort question again")
+        };
+        assert!(
+            consequence.ends_with(" Unsaved edits to a.txt in the merge editor are lost."),
+            "{consequence}"
+        );
+    }
+
+    #[test]
+    fn merge_editor_names_the_sides_from_the_operation_or_the_stash() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::UpToDate, None)],
+            Vec::new(),
+        );
+        session.apply_progress(
+            running(merge_of(&["a.txt", "b.txt"])),
+            vec![conflict("a.txt"), conflict("b.txt")],
+        );
+        assert!(session.open_merge_editor(&GitPath::from("a.txt")));
+        let editor = session.merge_editor().expect("open");
+        assert_eq!(editor.ours_label, "main");
+        assert_eq!(editor.theirs_label, "feature");
+        assert!(
+            !session.open_merge_editor(&GitPath::from("a.txt")),
+            "already open"
+        );
+        assert!(session.merge_editor_mut().unwrap().editor.insert("x"));
+        assert!(
+            !session.open_merge_editor(&GitPath::from("b.txt")),
+            "the edit to a.txt is asked about first"
+        );
+        session.close_merge_editor_forced();
+
+        // Without an operation the sides are HEAD and the stash.
+        session.apply_progress(Progress::None, vec![conflict("a.txt")]);
+        assert!(session.open_merge_editor(&GitPath::from("a.txt")));
+        let editor = session.merge_editor().expect("open again");
+        assert_eq!(editor.ours_label, "HEAD");
+        assert_eq!(editor.theirs_label, "the stash");
+        session.close_merge_editor_forced();
+        assert!(
+            !session.open_merge_editor(&GitPath::from("src/other.rs")),
+            "the path is not unmerged"
+        );
+    }
+
+    #[test]
+    fn merge_mergetool_configuration_says_which_tool_the_button_runs() {
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        assert_eq!(session.mergetool_name(), None, "not read yet");
+        assert!(!session.mergetool_gui());
+        session.set_mergetool_config(Ok(MergetoolConfig {
+            gui: None,
+            tool: Some("opendiff".to_string()),
+        }));
+        assert_eq!(session.mergetool_name(), Some("opendiff"));
+        assert!(!session.mergetool_gui());
+        session.set_mergetool_config(Ok(MergetoolConfig {
+            gui: Some("sourcetree".to_string()),
+            tool: Some("opendiff".to_string()),
+        }));
+        assert_eq!(
+            session.mergetool_name(),
+            Some("sourcetree"),
+            "the GUI tool wins"
+        );
+        assert!(session.mergetool_gui());
+        session.set_mergetool_config(Err(MergeError::NotConfigured(
+            "set merge.tool to a tool Git knows".to_string(),
+        )));
+        assert_eq!(session.mergetool_name(), None);
+        assert!(!session.mergetool_gui());
+    }
+
+    #[test]
+    fn merge_running_the_external_tool_skips_a_dirty_editor_and_queues_a_clean_one() {
+        let path = GitPath::from("a.txt");
+        let mut session = loaded_merge_editor("a.txt", "resolved\n");
+        assert!(session.run_mergetool(&path, true), "the editor is clean");
+        assert_eq!(
+            session.begin_ref(),
+            Some(RefJob::Mergetool {
+                path: path.clone(),
+                gui: true,
+            })
+        );
+        assert!(session.finish_ref(
+            &RefJob::Mergetool {
+                path: path.clone(),
+                gui: true,
+            },
+            Ok(RefOutcome::done("opendiff ran on a.txt."))
+        ));
+        assert!(
+            session.merge_editor_open(),
+            "the tool's read replaces the view"
+        );
+        assert!(session.merge_editor_mut().unwrap().editor.insert("x"));
+        assert!(
+            !session.run_mergetool(&path, true),
+            "the edit would be lost"
+        );
+        assert!(!session.ref_busy(), "nothing was queued");
+    }
+
+    #[test]
+    fn merge_side_choice_settles_conflicts_and_leaves_no_marker() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::UpToDate, None)],
+            Vec::new(),
+        );
+        session.apply_progress(running(merge_of(&["a.txt"])), vec![conflict("a.txt")]);
+        assert!(
+            !session.choose_merge_side(Choice::Ours),
+            "no editor is open"
+        );
+        assert!(session.open_merge_editor(&GitPath::from("a.txt")));
+        assert!(session.merge_editor_loaded(
+            &GitPath::from("a.txt"),
+            &merge_file_read("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\ntail\n"),
+            false
+        ));
+        assert!(session.choose_merge_side(Choice::Ours));
+        let editor = session.merge_editor().expect("open");
+        assert!(!editor.has_markers());
+        assert_eq!(editor.text(), "ours\ntail\n");
+        assert!(editor.dirty());
+
+        // Every conflict at once, or none.
+        assert!(session.merge_editor_loaded(
+            &GitPath::from("a.txt"),
+            &merge_file_read(
+                "<<<<<<< a\n1\n=======\n2\n>>>>>>> b\nmid\n<<<<<<< a\n3\n=======\n4\n>>>>>>> b\n"
+            ),
+            false
+        ));
+        assert!(session.choose_merge_side_all(Choice::Both));
+        assert_eq!(
+            session.merge_editor().expect("open").text(),
+            "1\n2\nmid\n3\n4\n"
+        );
+    }
+
+    #[test]
+    fn merge_selection_moves_over_the_conflicts_and_lands_on_the_line() {
+        let mut session = ref_loaded(
+            vec![branch_state("main", Track::UpToDate, None)],
+            Vec::new(),
+        );
+        session.apply_progress(running(merge_of(&["a.txt"])), vec![conflict("a.txt")]);
+        assert!(session.open_merge_editor(&GitPath::from("a.txt")));
+        assert!(session.merge_editor_loaded(
+            &GitPath::from("a.txt"),
+            &merge_file_read("resolved\n"),
+            false
+        ));
+        assert!(
+            !session.move_merge_selection(true),
+            "no conflict to move to"
+        );
+        assert!(session.merge_editor_loaded(
+            &GitPath::from("a.txt"),
+            &merge_file_read(
+                "<<<<<<< a\n1\n=======\n2\n>>>>>>> b\nmid\n<<<<<<< a\n3\n=======\n4\n>>>>>>> b\n"
+            ),
+            false
+        ));
+        assert!(session.move_merge_selection(true), "wraps from the first");
+        assert_eq!(
+            session.merge_editor().expect("open").selected_line(),
+            Some(6),
+            "the second conflict"
+        );
+        assert!(session.move_merge_selection(true));
+        assert_eq!(
+            session.merge_editor().expect("open").selected,
+            0,
+            "wrapped back to the first"
+        );
+        assert!(session.select_merge_line(1));
+        assert_eq!(session.merge_editor().expect("open").selected, 0);
+        assert!(session.select_merge_line(7));
+        assert_eq!(session.merge_editor().expect("open").selected, 1);
+        assert!(!session.select_merge_line(5), "between the conflicts");
     }
 }

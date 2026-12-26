@@ -555,8 +555,9 @@ fn placeholder() -> Div {
 }
 
 /// The 1px caret bar, laid inline between the spans; a canvas inside it records
-/// where the platform should put the input method's candidates.
-fn caret(bounds: Rc<Cell<Option<Bounds<Pixels>>>>) -> Div {
+/// where the platform should put the input method's candidates. The merge
+/// editor's result column draws the same caret at the same line height.
+pub(crate) fn caret(bounds: Rc<Cell<Option<Bounds<Pixels>>>>) -> Div {
     div()
         .flex_none()
         .relative()
@@ -689,16 +690,16 @@ fn divider() -> Div {
 
 /// One span of a line: a run of text that is selected, marked, both or neither.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Segment {
-    text: String,
-    selected: bool,
-    marked: bool,
+pub(crate) struct Segment {
+    pub(crate) text: String,
+    pub(crate) selected: bool,
+    pub(crate) marked: bool,
 }
 
 /// `range` of `text` — one line of the editor, without its line break — split
 /// at every edge of the selection and of the marked range that falls inside it.
 /// Empty pieces are left out, so the spans of a line concatenate to the line.
-fn segments(
+pub(crate) fn segments(
     text: &str,
     range: Range<usize>,
     selection: Option<(usize, usize)>,

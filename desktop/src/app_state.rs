@@ -18,9 +18,10 @@ use gpui::{
 };
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
+use pitui_git::desktop::merge_ops::{MergeMode, Side};
 use pitui_git::desktop::patch_io::{Exported, ImportMode, PatchError};
 use pitui_git::desktop::{
-    Action, CommitContext, CommitError, CommitReport, DiffEnd, HistoryPage,
+    Action, CommitContext, CommitError, CommitReport, Conflict, DiffEnd, HistoryPage,
     discard::RestoreTarget,
     discovery::Repository,
     ref_ops::{Changes, Start, SwitchTarget, Which},
@@ -30,6 +31,7 @@ use pitui_git::desktop::{
 
 use crate::activity::{ActivityId, ActivityLog};
 use crate::activity_jobs::{SyncJob, SyncLanded, SyncRequest};
+use crate::confirm::ConfirmKind;
 use crate::diff_state::{DiffOptions, DiffTarget, PatchRequest};
 use crate::diff_view::DiffScrolls;
 use crate::drafts::{self, Drafts};
@@ -39,8 +41,10 @@ use crate::image_io;
 use crate::image_state::{CompositeParts, ImageMode, ImageRequest};
 use crate::manager::Manager;
 use crate::manager_window::ManagerWindow;
+use crate::merge_dialogs::{MergeOption, RebaseOption};
+use crate::merge_editor::Choice;
 use crate::patches::{self, Destination, ExportRequest};
-use crate::ref_actions::{RefField, RefJob, RefOutcome, StashOption};
+use crate::ref_actions::{RefDialog, RefField, RefJob, RefOutcome, StashOption};
 use crate::search_state::{SEARCH_LIMIT, SearchEdit, SearchField, SearchRequest};
 use crate::settings::Settings;
 use crate::state::{
@@ -791,13 +795,17 @@ impl AppState {
             Outcome::Applied { replaced } => {
                 // Before anything reads the blocker: a commit queued while the
                 // writes ran must not start under an operation in progress.
-                if let Some(session) = self.session_mut(tab) {
+                let unmerged = self.session_mut(tab).is_some_and(|session| {
                     session.apply_progress(progress, conflicts);
                     if listed && let Some(problem) = stash_problem {
                         session.set_notice(Some(format!(
                             "The history is shown without its stashes: {problem}"
                         )));
                     }
+                    !session.conflicts().is_empty()
+                });
+                if unmerged {
+                    self.read_mergetool_config(tab, cx);
                 }
                 self.apply_commit_context(tab, context);
                 self.run_queued_commit(tab, cx);
@@ -1890,14 +1898,25 @@ impl AppState {
             return;
         };
         let mut moved = false;
-        if session.cancel_ref_dialog()
+        let closed = session.cancel_ref_dialog()
             || session.cancel_confirm()
             || session.close_patch_import()
             || session.set_patch_menu_open(false)
             || session.set_ignore_open(false)
             || session.set_file_filter_open(false)
-            || session.set_find_open(false)
-            || session.close_assistant()
+            || session.set_find_open(false);
+        if closed {
+            cx.notify();
+            return;
+        }
+        // The merge editor closes before the assistant under it does; with edits
+        // in it, the question whether to discard them waits instead.
+        if session.merge_editor_open() {
+            _ = session.close_merge_editor();
+            cx.notify();
+            return;
+        }
+        if session.close_assistant()
             || session.clear_compare()
             || session.set_previewing(false)
             || session.clear_selection()
@@ -2717,9 +2736,45 @@ impl AppState {
     }
 
     /// Runs the destructive operation the dialog asks about, and starts the
-    /// queue it joins.
+    /// queue it joins. Taking a side is a ref job and closing the merge editor
+    /// is the session's own; both are run here from what was agreed to.
     pub(crate) fn confirm_pending(&mut self, window: WindowId, cx: &mut Context<Self>) {
-        self.run_write_action(window, Session::confirm_pending, cx);
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(kind) = session.confirm_pending() else {
+            return;
+        };
+        let mut refs = false;
+        match &kind {
+            ConfirmKind::ResolveSide { side, paths, .. } => {
+                refs = true;
+                let job = RefJob::TakeSide {
+                    paths: paths.clone(),
+                    side: *side,
+                };
+                if !session.queue_ref_job(job) {
+                    session.set_write_failure(
+                        "Git is still busy with the last change; take the side again once it \
+                         settled."
+                            .to_string(),
+                    );
+                    refs = false;
+                }
+            }
+            ConfirmKind::DiscardMergeEdit { .. } => {
+                session.close_merge_editor_forced();
+            }
+            _ => {}
+        }
+        self.pump_writes(tab, cx);
+        if refs {
+            self.run_ref_job_in(tab, cx);
+        }
+        cx.notify();
     }
 
     /// Closes the dialog without running what it asks about.
@@ -3060,9 +3115,14 @@ impl AppState {
         }
     }
 
-    /// Shows the conflict assistant over the local changes of the active tab.
+    /// Shows the conflict assistant over the local changes of the active tab,
+    /// and reads again which external merge tool the repository configures: the
+    /// configuration may have changed since the last load.
     pub(crate) fn open_conflict_assistant(&mut self, window: WindowId, cx: &mut Context<Self>) {
         self.run_session_action(window, Session::open_assistant, cx);
+        if let Some(tab) = self.active_tab(window) {
+            self.read_mergetool_config(tab, cx);
+        }
     }
 
     /// Hides the conflict assistant of the active tab; the operation in
@@ -3131,11 +3191,27 @@ impl AppState {
         outcome: Result<RefOutcome, RefFailure>,
         cx: &mut Context<Self>,
     ) {
+        // The external tool had the file the merge editor shows: what it left
+        // is read back before anything else, while the index still knows the
+        // path's versions.
+        let reread = match &job {
+            RefJob::Mergetool { path, .. } => self.session_mut(tab).and_then(|session| {
+                let open = session
+                    .merge_editor()
+                    .is_some_and(|editor| editor.conflict.path == *path);
+                open.then(|| session.merge_editor().map(|editor| editor.conflict.clone()))
+                    .flatten()
+            }),
+            _ => None,
+        };
         if !self
             .session_mut(tab)
             .is_some_and(|session| session.finish_ref(&job, outcome))
         {
             return;
+        }
+        if let Some(conflict) = reread {
+            self.read_merge_file_in(tab, conflict.path.clone(), conflict, false, cx);
         }
         let landed = self
             .session_mut(tab)
@@ -3460,6 +3536,430 @@ impl AppState {
         }
     }
 
+    // Merges and rebases ------------------------------------------------------
+    // The dialog asks for a prediction of exactly what it will ask Git to do;
+    // the prediction is read in the background for the source as typed, and
+    // one that lands for a source typed since is dropped.
+
+    /// Opens the merge question, with `source` named or empty.
+    pub(crate) fn open_merge_dialog(
+        &mut self,
+        window: WindowId,
+        source: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let source = source.filter(|source| !source.is_empty());
+        if !self.open_ref_dialog(window, |session| session.open_merge_dialog(source), cx) {
+            return false;
+        }
+        if let Some(tab) = self.active_tab(window) {
+            self.predict_in(tab, cx);
+        }
+        true
+    }
+
+    /// Opens the rebase question onto `onto`, named or empty.
+    pub(crate) fn open_rebase_dialog(
+        &mut self,
+        window: WindowId,
+        onto: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let onto = onto.filter(|onto| !onto.is_empty());
+        if !self.open_ref_dialog(window, |session| session.open_rebase_dialog(onto), cx) {
+            return false;
+        }
+        if let Some(tab) = self.active_tab(window) {
+            self.predict_in(tab, cx);
+        }
+        true
+    }
+
+    /// Reads Git's prediction for the merge or rebase dialog's answer as it
+    /// stands; nothing is read for an empty source.
+    pub(crate) fn check_ref_dialog(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        self.predict_in(tab, cx);
+    }
+
+    /// The prediction for the dialog of `tab`, when its source names something.
+    fn predict_in(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(tab) else {
+            return;
+        };
+        let Some(root) = session.root().map(|root| root.to_path_buf()) else {
+            return;
+        };
+        match session.ref_dialog() {
+            Some(RefDialog::Merge(draft)) => {
+                let source = draft.source_name().to_string();
+                if source.is_empty() {
+                    return;
+                }
+                let task = cx.background_spawn(git_io::merge_preview(root, draft.request()));
+                cx.spawn(async move |this, cx| {
+                    let preview = task.await;
+                    _ = this.update(cx, |app, cx| {
+                        if app
+                            .session_mut(tab)
+                            .is_some_and(|session| session.set_merge_preview(&source, preview))
+                        {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            Some(RefDialog::Rebase(draft)) => {
+                let onto = draft.onto_name().to_string();
+                if onto.is_empty() {
+                    return;
+                }
+                let task = cx.background_spawn(git_io::rebase_preview(root, draft.request()));
+                cx.spawn(async move |this, cx| {
+                    let preview = task.await;
+                    _ = this.update(cx, |app, cx| {
+                        if app
+                            .session_mut(tab)
+                            .is_some_and(|session| session.set_rebase_preview(&onto, preview))
+                        {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            _ => {}
+        }
+    }
+
+    /// Picks the merge strategy.
+    pub(crate) fn set_merge_mode(
+        &mut self,
+        window: WindowId,
+        mode: MergeMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_merge_mode(mode))
+        {
+            self.predict_in(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Flips a switch of the merge dialog, and reads the prediction again,
+    /// since the switches are part of what is predicted.
+    pub(crate) fn toggle_merge_option(
+        &mut self,
+        window: WindowId,
+        option: MergeOption,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.toggle_merge_option(option))
+        {
+            self.predict_in(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Flips a switch of the rebase dialog.
+    pub(crate) fn toggle_rebase_option(
+        &mut self,
+        window: WindowId,
+        option: RebaseOption,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.toggle_rebase_option(option))
+        {
+            self.predict_in(tab, cx);
+            cx.notify();
+        }
+    }
+
+    // Conflicts: sides, the merge editor, the external tool ------------------
+
+    /// Takes `side` for the unmerged `paths`. What that would do is read
+    /// first, so a file that would be deleted is asked about before anything
+    /// goes; the reasons of paths nothing would be done to are the banner's.
+    pub(crate) fn take_side(
+        &mut self,
+        window: WindowId,
+        paths: Vec<GitPath>,
+        side: Side,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::side_effects(root, paths, side));
+        cx.spawn(async move |this, cx| {
+            let effects = task.await;
+            _ = this.update(cx, |app, cx| {
+                let Some(session) = app.session_mut(tab) else {
+                    return;
+                };
+                match effects {
+                    Ok(effects) => {
+                        let asked = session.take_side(side, effects.clone());
+                        if !asked {
+                            let reasons: Vec<String> = effects
+                                .skipped
+                                .iter()
+                                .map(|(path, reason)| format!("{path} {reason}"))
+                                .collect();
+                            if !reasons.is_empty() {
+                                session.set_write_failure(format!(
+                                    "Nothing to take: {}.",
+                                    reasons.join("; ")
+                                ));
+                            }
+                        }
+                        if asked {
+                            app.run_ref_job_in(tab, cx);
+                        }
+                    }
+                    Err(message) => session.set_write_failure(message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reads which external merge tool the repository configures, for the
+    /// assistant's button: only the tool Git would run is offered.
+    fn read_mergetool_config(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::mergetool_config(root));
+        cx.spawn(async move |this, cx| {
+            let config = task.await;
+            _ = this.update(cx, |app, cx| {
+                if let Some(session) = app.session_mut(tab) {
+                    session.set_mergetool_config(config);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the merge editor over the unmerged `path` and reads the file and
+    /// its sides.
+    pub(crate) fn open_merge_editor(
+        &mut self,
+        window: WindowId,
+        path: GitPath,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(conflict) = self.session_mut(tab).and_then(|session| {
+            session
+                .open_merge_editor(&path)
+                .then(|| session.merge_editor().map(|editor| editor.conflict.clone()))
+                .flatten()
+        }) else {
+            return;
+        };
+        cx.notify();
+        self.read_merge_file_in(tab, path, conflict, false, cx);
+        self.read_mergetool_config(tab, cx);
+    }
+
+    /// Reads the file the merge editor shows, as it is on disk now, with its
+    /// sides; `keep_edit` keeps what the editor holds over the file.
+    pub(crate) fn reread_merge_editor(
+        &mut self,
+        window: WindowId,
+        keep_edit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let Some(conflict) = self
+            .session_mut(tab)
+            .and_then(|session| session.merge_editor().map(|editor| editor.conflict.clone()))
+        else {
+            return;
+        };
+        self.read_merge_file_in(tab, conflict.path.clone(), conflict, keep_edit, cx);
+    }
+
+    /// Spawns the read of `conflict` for the merge editor of `tab`.
+    fn read_merge_file_in(
+        &mut self,
+        tab: TabId,
+        path: GitPath,
+        conflict: Conflict,
+        keep_edit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::read_merge_file(root, conflict));
+        cx.spawn(async move |this, cx| {
+            let read = task.await;
+            _ = this.update(cx, |app, cx| {
+                let Some(session) = app.session_mut(tab) else {
+                    return;
+                };
+                match read {
+                    Ok(read) => {
+                        if session.merge_editor_loaded(&path, &read, keep_edit) {
+                            cx.notify();
+                        }
+                    }
+                    Err(message) => {
+                        session.merge_editor_failed(&path, message);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Closes the merge editor of the active tab; with edits in it the question
+    /// whether to discard them waits instead, and `false` comes back.
+    pub(crate) fn close_merge_editor(&mut self, window: WindowId, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.active_tab(window) else {
+            return false;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return false;
+        };
+        let closed = session.close_merge_editor();
+        if closed || session.confirm().is_some() {
+            cx.notify();
+        }
+        closed
+    }
+
+    /// Settles the selected conflict of the merge editor with `with`.
+    pub(crate) fn choose_merge_side(
+        &mut self,
+        window: WindowId,
+        with: Choice,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.choose_merge_side(with), cx);
+    }
+
+    /// Settles every conflict of the merge editor with `with`, or none.
+    pub(crate) fn choose_merge_side_all(
+        &mut self,
+        window: WindowId,
+        with: Choice,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.choose_merge_side_all(with), cx);
+    }
+
+    /// Moves the merge editor's selection to the previous or the next conflict;
+    /// the line it starts on, for the view to scroll to.
+    pub(crate) fn move_merge_selection(
+        &mut self,
+        window: WindowId,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let tab = self.active_tab(window)?;
+        let session = self.session_mut(tab)?;
+        if !session.move_merge_selection(forward) {
+            return None;
+        }
+        let line = session
+            .merge_editor()
+            .and_then(|editor| editor.selected_line());
+        cx.notify();
+        line
+    }
+
+    /// Selects the conflict at `line` of the merge editor's result.
+    pub(crate) fn select_merge_line(
+        &mut self,
+        window: WindowId,
+        line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.select_merge_line(line), cx);
+    }
+
+    /// Shows both sides beside the result of the merge editor, or the result
+    /// alone.
+    pub(crate) fn toggle_merge_columns(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_session_action(window, Session::toggle_merge_columns, cx);
+    }
+
+    /// Writes and stages the result in the merge editor.
+    pub(crate) fn save_merge_resolution(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.save_merge_resolution())
+        {
+            self.run_ref_job_in(tab, cx);
+        }
+    }
+
+    /// Runs the external merge tool Git is configured with over the file the
+    /// merge editor shows; the file is read again when the tool returns (see
+    /// [`Self::finish_ref`]), since what it left is the result whatever its
+    /// exit code said.
+    pub(crate) fn run_mergetool(
+        &mut self,
+        window: WindowId,
+        path: GitPath,
+        gui: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.run_mergetool(&path, gui))
+        {
+            self.run_ref_job_in(tab, cx);
+        }
+    }
+
     /// Completes the name field to the folder `folder`.
     pub(crate) fn complete_ref_folder(
         &mut self,
@@ -3496,6 +3996,16 @@ impl AppState {
         if edit != RefEdit::Ignored {
             if edit == RefEdit::Submitted {
                 self.run_ref_job_in(tab, cx);
+            } else if edit == RefEdit::Changed
+                && which == RefField::Name
+                && matches!(
+                    session.ref_dialog(),
+                    Some(RefDialog::Merge(_)) | Some(RefDialog::Rebase(_))
+                )
+            {
+                // The source of a merge or a rebase changed: Git's prediction
+                // is read again for what it says now.
+                self.predict_in(tab, cx);
             }
             cx.notify();
         }
@@ -3673,6 +4183,33 @@ impl AppState {
             self.save_draft(tab);
         }
         if changed || outcome != EditOutcome::Ignored {
+            cx.notify();
+        }
+        outcome
+    }
+
+    /// A key in the merge editor's result: the editor takes it, and the line
+    /// the caret ends on selects the conflict it sits in.
+    pub(crate) fn merge_key(
+        &mut self,
+        window: WindowId,
+        key: Key,
+        cx: &mut Context<Self>,
+    ) -> EditOutcome {
+        let Some(tab) = self.active_tab(window) else {
+            return EditOutcome::Ignored;
+        };
+        let Some(session) = self.session_mut(tab) else {
+            return EditOutcome::Ignored;
+        };
+        let outcome = session.merge_editor_key(key);
+        if !matches!(outcome, EditOutcome::Ignored) {
+            let line = session
+                .merge_editor()
+                .map(|editor| editor.editor.position_of(editor.editor.cursor()).0);
+            if let Some(line) = line {
+                session.select_merge_line(line);
+            }
             cx.notify();
         }
         outcome

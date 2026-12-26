@@ -10,6 +10,7 @@ use gpui::{ClickEvent, Context, Div, Stateful, Window, canvas, div, prelude::*, 
 use crate::commit_pane;
 use crate::details;
 use crate::ignore_menu;
+use crate::merge_view;
 use crate::operation_bar;
 use crate::patch_menu;
 use crate::state::{ChangeGroup, Session};
@@ -30,26 +31,32 @@ pub(crate) fn render_changes(
 ) -> Div {
     let listed = session.files();
     let body = div().flex_1().min_h(px(0.0)).relative().flex().flex_col();
-    let body = if listed.is_empty() {
-        body.child(clean_message())
+    // The merge editor takes the whole body while it is open: the file it
+    // edits is the one to look at, and nothing is committed meanwhile.
+    let body = if session.merge_editor_open() {
+        body.child(merge_view::render_merge_editor(view, session, cx))
     } else {
-        // Ignored files can be the only thing listed: the viewer still shows,
-        // with a line saying that the working tree itself is clean.
-        body.when(session.working_tree_count() == 0, |this| {
-            this.child(
-                theme::hint("Working tree clean")
-                    .flex_none()
-                    .px_2()
-                    .py_1p5(),
-            )
-        })
-        .child(viewer::render_viewer(view, session, window, cx))
-    };
-    // The assistant takes the place of the viewer and the commit pane while
-    // it is open: nothing is committed until every path is resolved.
-    let body = match operation_bar::render_conflict_assistant(session, cx) {
-        Some(assistant) => body.child(assistant),
-        None => body.child(commit_pane::render_commit_pane(view, session, window, cx)),
+        let body = if listed.is_empty() {
+            body.child(clean_message())
+        } else {
+            // Ignored files can be the only thing listed: the viewer still shows,
+            // with a line saying that the working tree itself is clean.
+            body.when(session.working_tree_count() == 0, |this| {
+                this.child(
+                    theme::hint("Working tree clean")
+                        .flex_none()
+                        .px_2()
+                        .py_1p5(),
+                )
+            })
+            .child(viewer::render_viewer(view, session, window, cx))
+        };
+        // The assistant takes the place of the viewer and the commit pane while
+        // it is open: nothing is committed until every path is resolved.
+        match operation_bar::render_conflict_assistant(session, cx) {
+            Some(assistant) => body.child(assistant),
+            None => body.child(commit_pane::render_commit_pane(view, session, window, cx)),
+        }
     };
     div()
         .flex_1()

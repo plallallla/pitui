@@ -1,7 +1,8 @@
 //! The dialogs about refs, drawn over everything: switching with local
 //! changes, naming a new branch or tag, renaming, deleting, choosing an
-//! upstream, what a tag says about itself, and the stashes: saving, renaming
-//! and deleting. Nothing here decides anything
+//! upstream, what a tag says about itself, the stashes — saving, renaming and
+//! deleting — and merging and rebasing, whose bodies are in
+//! [`crate::merge_dialog`]. Nothing here decides anything
 //! — the model in [`crate::ref_actions`] holds the answers so far and the
 //! job they describe, and the buttons report to the workspace. Esc cancels;
 //! Enter submits what the focused field's dialog has.
@@ -156,6 +157,20 @@ fn panel(
             true,
             true,
         ),
+        RefDialog::Merge(draft) => (
+            draft.title(),
+            crate::merge_dialog::merge_body(draft, view, window, cx).into_any_element(),
+            "Merge".to_string(),
+            false,
+            true,
+        ),
+        RefDialog::Rebase(draft) => (
+            draft.title(),
+            crate::merge_dialog::rebase_body(draft, view, window, cx).into_any_element(),
+            "Rebase".to_string(),
+            false,
+            true,
+        ),
     };
     let ready = !busy && (!has_job || matches!(dialog.job(), Some(Ok(_))));
     div()
@@ -213,7 +228,7 @@ fn error_line(error: &str) -> Div {
         .child(error.to_string())
 }
 
-fn note(text: impl Into<String>) -> Div {
+pub(crate) fn note(text: impl Into<String>) -> Div {
     div()
         .flex_none()
         .px(px(16.0))
@@ -272,14 +287,87 @@ fn option_row(
 }
 
 /// A switch that stands on its own; a tick when on, an empty box when off.
-fn check_row(
+pub(crate) fn check_row(
     id: &'static str,
     chosen: bool,
     label: &'static str,
-    detail: &'static str,
+    detail: &str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     choice_row(id, chosen, "\u{2611}", "\u{2610}", label, detail, on_click)
+}
+
+/// One of several ways, named in one line; the chosen one is marked with a
+/// dot, and what it does is said beside the list.
+pub(crate) fn radio_row(
+    id: &'static str,
+    chosen: bool,
+    label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py(px(3.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(if chosen {
+                    theme::accent()
+                } else {
+                    theme::text_faint()
+                })
+                .child(if chosen { "\u{25cf}" } else { "\u{25cb}" }),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(theme::text())
+                .child(label),
+        )
+}
+
+/// The folders of the existing branches one step below what the name field
+/// holds, as chips that complete the name; nothing when there are none.
+pub(crate) fn folders_row(folders: &[String], cx: &Context<Workspace>) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_1()
+        .children(folders.iter().enumerate().map(|(index, folder)| {
+            let label = folder.clone();
+            div()
+                .id(("ref-folder", index))
+                .px_1()
+                .py(px(2.0))
+                .rounded(px(3.0))
+                .bg(theme::chip())
+                .text_size(px(10.5))
+                .line_height(px(14.0))
+                .text_color(theme::text_muted())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()))
+                .on_click(cx.listener({
+                    let label = label.clone();
+                    move |view: &mut Workspace, _, window, cx| {
+                        view.complete_ref_folder(&label, window, cx)
+                    }
+                }))
+                .child(label)
+        }))
 }
 
 fn choice_row(
@@ -288,7 +376,7 @@ fn choice_row(
     on: &'static str,
     off: &'static str,
     label: &'static str,
-    detail: &'static str,
+    detail: &str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     div()
@@ -334,7 +422,7 @@ fn choice_row(
                         .text_size(px(10.5))
                         .line_height(px(14.0))
                         .text_color(theme::text_faint())
-                        .child(detail),
+                        .child(detail.to_string()),
                 ),
         )
 }
@@ -368,32 +456,7 @@ fn branch_body(
         ));
     let folders = view.folder_suggestions(cx);
     if !folders.is_empty() {
-        body = body.child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap_1()
-                .children(folders.into_iter().enumerate().map(|(index, folder)| {
-                    let label = folder.clone();
-                    div()
-                        .id(("ref-folder", index))
-                        .px_1()
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .bg(theme::chip())
-                        .text_size(px(10.5))
-                        .line_height(px(14.0))
-                        .text_color(theme::text_muted())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::hover()))
-                        .on_click(cx.listener(move |view: &mut Workspace, _, window, cx| {
-                            view.complete_ref_folder(&folder, window, cx)
-                        }))
-                        .child(label)
-                })),
-        );
+        body = body.child(folders_row(&folders, cx));
     }
     if can_track {
         body = body.child(option_row(
@@ -751,7 +814,7 @@ fn details_body(details: &Option<Result<TagDetails, String>>) -> Div {
 }
 
 /// A text field of the dialog, with the focus of its own.
-fn field(
+pub(crate) fn field(
     view: &Workspace,
     window: &Window,
     cx: &Context<Workspace>,
@@ -795,6 +858,17 @@ fn answers(
         .gap(px(8.0))
         .child(theme::hint("esc cancels"))
         .child(div().flex_1())
+        .children(
+            matches!(dialog, RefDialog::Merge(_) | RefDialog::Rebase(_)).then(|| {
+                action_button(
+                    "ref-check",
+                    "Check".to_string(),
+                    !busy && crate::merge_dialog::check_ready(dialog),
+                    false,
+                    cx.listener(|view: &mut Workspace, _, _, cx| view.check_ref_dialog(cx)),
+                )
+            }),
+        )
         .child(theme::button(
             "ref-cancel",
             "Cancel",
