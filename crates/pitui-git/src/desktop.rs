@@ -19,6 +19,7 @@
 //! cherry-picks and reverts; [`reset_ops`] resets with a backup ref; and
 //! [`reflog_ops`] reads where `HEAD` has been.
 
+pub mod bisect_ops;
 pub mod blob;
 pub mod commit;
 pub mod discard;
@@ -39,6 +40,7 @@ pub mod select;
 pub mod stash_ops;
 pub mod summary;
 pub mod sync_ops;
+pub mod todo_ops;
 pub mod writes;
 
 pub use commit::{
@@ -939,6 +941,17 @@ fn git_command(cwd: &Path, args: &[OsString]) -> Command {
     command
 }
 
+/// Like [`git_command`], with `env` set on top of it: an editor a caller
+/// supplies goes here, because the `GIT_EDITOR` above names one and a
+/// `-c core.editor` would be ignored beneath it.
+fn git_command_with_env(cwd: &Path, args: &[OsString], env: &[(&str, &OsStr)]) -> Command {
+    let mut command = git_command(cwd, args);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+}
+
 /// Ends a Git process started by [`git_command`] that is still running, with
 /// everything it started, and waits for it. On Windows the `git` on the `PATH`
 /// is usually a launcher that runs the real Git as its child: ending only the
@@ -974,7 +987,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_accepting(cwd, args, Accept::Codes(expected_exit_codes), input)
+    run_git_accepting(cwd, args, Accept::Codes(expected_exit_codes), input, &[])
 }
 
 /// Like [`run_git`] for a command whose exit status is not the answer.
@@ -990,7 +1003,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_accepting(cwd, args, Accept::Any, input)
+    run_git_accepting(cwd, args, Accept::Any, input, &[])
 }
 
 /// Which exit statuses count as Git having answered.
@@ -999,11 +1012,29 @@ enum Accept<'a> {
     Any,
 }
 
+/// Like [`run_git_any`] with environment variables set for the Git process:
+/// the editors an interactive rebase runs — `GIT_SEQUENCE_EDITOR` for its todo
+/// and `GIT_EDITOR` for the messages it rewrites — are helper scripts the
+/// caller wrote, and the latter has to override the `GIT_EDITOR` above.
+pub(super) fn run_git_with_env_any<I, S>(
+    cwd: &Path,
+    args: I,
+    input: &[u8],
+    env: &[(&str, &OsStr)],
+) -> Result<Output, GitFailure>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_accepting(cwd, args, Accept::Any, input, env)
+}
+
 fn run_git_accepting<I, S>(
     cwd: &Path,
     args: I,
     accept: Accept<'_>,
     input: &[u8],
+    env: &[(&str, &OsStr)],
 ) -> Result<Output, GitFailure>
 where
     I: IntoIterator<Item = S>,
@@ -1013,7 +1044,7 @@ where
         .into_iter()
         .map(|argument| argument.as_ref().to_os_string())
         .collect::<Vec<_>>();
-    let mut command = git_command(cwd, &args);
+    let mut command = git_command_with_env(cwd, &args, env);
     command.stdin(if input.is_empty() {
         Stdio::null()
     } else {
