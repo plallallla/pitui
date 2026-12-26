@@ -14,7 +14,10 @@
 //! has in progress — a merge, a rebase, a cherry-pick, a revert, `git am` or
 //! a bisect started anywhere — and continues, skips or aborts it on request.
 //! [`remote_ops`] lists, tests, adds and removes remotes and runs fetch,
-//! clone and prune; [`sync_ops`] pushes, pulls and fast-forwards.
+//! clone and prune; [`sync_ops`] pushes, pulls and fast-forwards;
+//! [`merge_ops`] merges and rebases and settles conflicts; [`pick_ops`]
+//! cherry-picks and reverts; [`reset_ops`] resets with a backup ref; and
+//! [`reflog_ops`] reads where `HEAD` has been.
 
 pub mod blob;
 pub mod commit;
@@ -25,8 +28,11 @@ pub mod merge_ops;
 pub mod ongoing;
 pub mod patch;
 pub mod patch_io;
+pub mod pick_ops;
 pub mod ref_ops;
+pub mod reflog_ops;
 pub mod remote_ops;
+pub mod reset_ops;
 pub mod scan;
 pub mod search;
 pub mod select;
