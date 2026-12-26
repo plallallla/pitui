@@ -7,9 +7,9 @@
 use std::path::Path;
 
 use pitui_core::{CommitHash, GitPath};
-use pitui_git::desktop::PatchOptions;
 use pitui_git::desktop::patch_io::{ImportMode, MAX_PATCH_IO_BYTES, PatchPreview};
 use pitui_git::desktop::select::LineSelection;
+use pitui_git::desktop::{PatchOptions, Stash};
 
 use crate::diff_state::DiffTarget;
 
@@ -38,6 +38,10 @@ pub enum ExportRequest {
     Commit { oid: CommitHash, subject: String },
     /// The commits after `base` up to `tip`, as `git format-patch` writes them.
     Range { base: CommitHash, tip: CommitHash },
+    /// What a stash entry holds against the commit it was saved on, binary
+    /// changes included and the untracked files it took along when it has
+    /// any; a plain diff, since the entry is no commit of any branch.
+    Stash { stash: Stash, untracked: bool },
 }
 
 /// Where an exported patch goes.
@@ -151,7 +155,20 @@ pub fn suggested_name(request: &ExportRequest, root: &Path) -> String {
         }
         ExportRequest::Commit { subject, .. } => format!("0001-{}.patch", slug(subject)),
         ExportRequest::Range { base, tip } => format!("{}-{}.patch", base.short(), tip.short()),
+        ExportRequest::Stash { stash, .. } => {
+            format!(
+                "stash-{}-{}.patch",
+                stash.oid.short(),
+                slug(first_line(&stash.subject))
+            )
+        }
     }
+}
+
+/// The first line of `text`, trimmed; a stash subject is one line of the
+/// reflog, whatever the message beneath it says.
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or("").trim()
 }
 
 /// The last segment of a repository path.
@@ -325,6 +342,26 @@ mod tests {
                 root
             ),
             "01234567-89abcdef.patch"
+        );
+        let stash = Stash {
+            oid: oid("0123456789abcdef0123456789abcdef01234567"),
+            index: 0,
+            selector: "stash@{0}".to_string(),
+            subject: "On main: lexer: fix EOF\n\nand the body".to_string(),
+            when: "2026-12-20 10:00:00 +0000".to_string(),
+            base: oid("89abcdef0123456789abcdef0123456789abcdef"),
+            index_commit: None,
+            untracked_commit: None,
+        };
+        assert_eq!(
+            suggested_name(
+                &ExportRequest::Stash {
+                    stash,
+                    untracked: false
+                },
+                root
+            ),
+            "stash-01234567-On-main-lexer-fix-EOF.patch"
         );
     }
 

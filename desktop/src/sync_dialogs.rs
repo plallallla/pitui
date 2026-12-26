@@ -1703,6 +1703,7 @@ mod tests {
                 state("old", Some("refs/remotes/origin/gone"), Track::Gone),
             ],
             stash: None,
+            stashes: Vec::new(),
             user_email: None,
         };
         let listed = candidates(&refs, None);

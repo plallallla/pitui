@@ -1,5 +1,6 @@
 //! Left rail: pane navigation, the first-parent switch and the ref tree with
-//! its sections, folder groups, branches and tags, under a filter field.
+//! its sections, folder groups, branches, tags and stash entries, under a
+//! filter field.
 //!
 //! [`crate::ref_tree::RefTree`] decides which rows exist and in what order;
 //! this module only draws them. Clicking a ref locates its tip in the history,
@@ -15,7 +16,7 @@ use gpui::{
     Pixels, Stateful, Window, div, prelude::*, px,
 };
 use pitui_core::{Branch, BranchKind, CommitHash, Tag};
-use pitui_git::desktop::ref_ops::Track;
+use pitui_git::desktop::{Stash, ref_ops::Track};
 
 use crate::ref_actions::count_text;
 use crate::ref_tree::{RefRow, Section, Sort};
@@ -302,7 +303,7 @@ fn collect_rows(session: &Session, items: &mut Vec<AnyElement>, cx: &Context<Wor
     let branches = session.branches();
     let tags = session.tags();
     let tree = session.ref_tree();
-    let rows = tree.rows(branches, tags);
+    let rows = tree.rows_with_stashes(branches, tags, session.stashes());
     if rows.is_empty() {
         let hint = if tree.filter().is_empty() {
             "No refs yet"
@@ -348,6 +349,11 @@ fn collect_rows(session: &Session, items: &mut Vec<AnyElement>, cx: &Context<Wor
                     items.push(
                         leaf_row(session, Leaf::tag(tag, &groups), *depth, cx).into_any_element(),
                     );
+                }
+            }
+            RefRow::Stash { index } => {
+                if let Some(stash) = session.stashes().get(*index) {
+                    items.push(stash_row(stash, cx).into_any_element());
                 }
             }
         }
@@ -626,6 +632,81 @@ fn leaf_row(session: &Session, leaf: Leaf<'_>, depth: usize, cx: &Context<Worksp
                 }
             }),
         ))
+}
+
+/// One stash entry: its subject, and `stash@{N}` as the person knows it. A
+/// single click locates the entry's commit in the history; a right click
+/// (Control-click on macOS) locates it and opens the menu of what can be done
+/// with the entry. Unlike a leaf there is nothing to pin or to scope: the
+/// entries are never grouped or sorted, and their place in the list is their
+/// history, so the row is one click target and carries the listeners itself.
+fn stash_row(stash: &Stash, cx: &Context<Workspace>) -> Stateful<Div> {
+    let click_tip = stash.oid.clone();
+    let click_label = stash.selector.clone();
+    let menu_oid = stash.oid.clone();
+    let menu_tip = stash.oid.clone();
+    let menu_label = stash.selector.clone();
+    let control_oid = stash.oid.clone();
+    let control_tip = stash.oid.clone();
+    let control_label = stash.selector.clone();
+    div()
+        .id(format!("stash/{}", stash.oid.0))
+        .h(px(22.0))
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .pl(leaf_indent(0))
+        .pr_1()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+            view.locate_commit(&click_tip, &click_label, cx)
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |view: &mut Workspace, event: &MouseDownEvent, _, cx| {
+                view.locate_commit(&menu_tip, &menu_label, cx);
+                view.open_stash_menu(&menu_oid, event.position, cx);
+            }),
+        )
+        .when(cfg!(target_os = "macos"), |this| {
+            this.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view: &mut Workspace, event: &MouseDownEvent, _, cx| {
+                    if event.modifiers.control {
+                        view.locate_commit(&control_tip, &control_label, cx);
+                        view.open_stash_menu(&control_oid, event.position, cx);
+                    }
+                }),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(9.0))
+                .text_color(theme::warning())
+                .child("\u{25c6}"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(theme::text())
+                .child(stash.subject.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(10.5))
+                .text_color(theme::text_faint())
+                .child(stash.selector.clone()),
+        )
 }
 
 /// The bullet before a leaf: a dot for a branch (accent while it is checked

@@ -40,7 +40,7 @@ use crate::image_state::{CompositeParts, ImageMode, ImageRequest};
 use crate::manager::Manager;
 use crate::manager_window::ManagerWindow;
 use crate::patches::{self, Destination, ExportRequest};
-use crate::ref_actions::{RefField, RefJob, RefOutcome};
+use crate::ref_actions::{RefField, RefJob, RefOutcome, StashOption};
 use crate::search_state::{SEARCH_LIMIT, SearchEdit, SearchField, SearchRequest};
 use crate::settings::Settings;
 use crate::state::{
@@ -773,7 +773,19 @@ impl AppState {
             context,
             progress,
             conflicts,
+            stashes,
         } = loaded;
+        // The list lands before the history it shapes; a failure to read it
+        // costs the list alone, and the snapshot that landed says so.
+        let stash_problem = stashes
+            .as_ref()
+            .err()
+            .filter(|_| snapshot.is_ok())
+            .map(|error| error.to_string());
+        let stashes = stashes.unwrap_or_default();
+        let listed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_stashes(generation, stashes));
         match self.windows.apply_snapshot(tab, generation, snapshot) {
             Outcome::Stale => {}
             Outcome::Applied { replaced } => {
@@ -781,6 +793,11 @@ impl AppState {
                 // writes ran must not start under an operation in progress.
                 if let Some(session) = self.session_mut(tab) {
                     session.apply_progress(progress, conflicts);
+                    if listed && let Some(problem) = stash_problem {
+                        session.set_notice(Some(format!(
+                            "The history is shown without its stashes: {problem}"
+                        )));
+                    }
                 }
                 self.apply_commit_context(tab, context);
                 self.run_queued_commit(tab, cx);
@@ -3209,6 +3226,79 @@ impl AppState {
         true
     }
 
+    /// Asks what a new stash is to hold: the whole working tree, or the
+    /// files `paths` alone.
+    pub(crate) fn open_stash_save(
+        &mut self,
+        window: WindowId,
+        paths: Option<Vec<GitPath>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ref_dialog(window, |session| session.open_stash_save(paths), cx)
+    }
+
+    /// Asks the new message of the stash entry `oid`.
+    pub(crate) fn open_stash_rename(
+        &mut self,
+        window: WindowId,
+        oid: &CommitHash,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ref_dialog(window, |session| session.open_stash_rename(oid), cx)
+    }
+
+    /// Asks whether to delete the stash entries `oids`.
+    pub(crate) fn open_delete_stashes(
+        &mut self,
+        window: WindowId,
+        oids: Vec<CommitHash>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ref_dialog(window, |session| session.open_delete_stashes(oids), cx)
+    }
+
+    /// Hides or shows the stash entries in the history and asks for the
+    /// history again, since the list was shaped as it landed.
+    pub(crate) fn toggle_show_stashes(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let changed = self
+            .session_mut(tab)
+            .is_some_and(|session| session.set_show_stashes(!session.show_stashes()));
+        if changed {
+            self.load(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Copies or saves the patch of the stash entry `oid`, untracked files
+    /// included when the entry holds any.
+    pub(crate) fn export_stash(
+        &mut self,
+        window: WindowId,
+        oid: &CommitHash,
+        destination: Destination,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(stash) = self
+            .session(window)
+            .and_then(|session| session.stash(oid).cloned())
+        else {
+            return false;
+        };
+        self.export_patch(
+            window,
+            ExportRequest::Stash {
+                untracked: stash.untracked_commit.is_some(),
+                stash,
+            },
+            destination,
+            cx,
+        );
+        true
+    }
+
     /// Asks the new name of the local branch `old`.
     pub(crate) fn open_rename_branch(
         &mut self,
@@ -3340,6 +3430,24 @@ impl AppState {
     }
 
     /// Flips whether the new branch tracks the remote branch it starts from.
+    /// Flips a switch of the stash save dialog.
+    pub(crate) fn toggle_stash_option(
+        &mut self,
+        window: WindowId,
+        option: StashOption,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.toggle_stash_option(option))
+        {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn toggle_ref_branch_track(&mut self, window: WindowId, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab(window) else {
             return;

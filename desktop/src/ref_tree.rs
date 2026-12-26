@@ -7,6 +7,7 @@
 use std::{cmp::Ordering, collections::HashSet};
 
 use pitui_core::{Branch, BranchKind, Tag};
+use pitui_git::desktop::Stash;
 
 /// One section of the rail, in the order it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +17,8 @@ pub enum Section {
     Local,
     Remote,
     Tags,
+    /// The stash entries, newest first as Git lists them and never sorted.
+    Stashes,
 }
 
 impl Section {
@@ -26,6 +29,7 @@ impl Section {
             Self::Local => "LOCAL",
             Self::Remote => "REMOTE",
             Self::Tags => "TAGS",
+            Self::Stashes => "STASHES",
         }
     }
 }
@@ -63,6 +67,9 @@ pub enum RefRow {
     Branch { index: usize, depth: usize },
     /// A tag; `index` points into the `tags` slice given to [`RefTree::rows`].
     Tag { index: usize, depth: usize },
+    /// A stash entry; `index` points into the `stashes` slice given to
+    /// [`RefTree::rows_with_stashes`].
+    Stash { index: usize },
 }
 
 /// Sidebar ref tree state: what is expanded, pinned, how it is sorted and
@@ -188,6 +195,18 @@ impl RefTree {
     /// show. Pinned refs are listed once, in their own section, and a filter
     /// keeps the matches plus the groups above them.
     pub fn rows(&self, branches: &[Branch], tags: &[Tag]) -> Vec<RefRow> {
+        self.rows_with_stashes(branches, tags, &[])
+    }
+
+    /// [`Self::rows`] with the stash entries below the tags, in Git's order:
+    /// the newest first whatever the sort, since an entry's place in the list
+    /// is its history. A filter keeps the entries whose subject holds it.
+    pub fn rows_with_stashes(
+        &self,
+        branches: &[Branch],
+        tags: &[Tag],
+        stashes: &[Stash],
+    ) -> Vec<RefRow> {
         let needle = self.filter.to_lowercase();
         let filtering = !needle.is_empty();
         let mut pinned = Vec::new();
@@ -227,6 +246,18 @@ impl RefTree {
         self.section(Section::Local, local, filtering, &mut rows);
         self.section(Section::Remote, remote, filtering, &mut rows);
         self.section(Section::Tags, tagged, filtering, &mut rows);
+        let stashed: Vec<usize> = stashes
+            .iter()
+            .enumerate()
+            .filter(|(_, stash)| {
+                needle.is_empty() || stash.subject.to_lowercase().contains(&needle)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if !stashed.is_empty() {
+            rows.push(RefRow::Section(Section::Stashes));
+            rows.extend(stashed.into_iter().map(|index| RefRow::Stash { index }));
+        }
         rows
     }
 
@@ -453,8 +484,84 @@ mod tests {
                 ),
                 RefRow::Branch { index, depth } => format!("branch#{index} depth={depth}"),
                 RefRow::Tag { index, depth } => format!("tag#{index} depth={depth}"),
+                RefRow::Stash { index } => format!("stash#{index}"),
             })
             .collect()
+    }
+
+    fn stash(index: usize, subject: &str) -> Stash {
+        Stash {
+            oid: CommitHash(HASH.to_string()),
+            index,
+            selector: format!("stash@{{{index}}}"),
+            subject: subject.to_string(),
+            when: "2026-12-05T10:00:00+00:00".to_string(),
+            base: CommitHash(HASH.to_string()),
+            index_commit: None,
+            untracked_commit: None,
+        }
+    }
+
+    #[test]
+    fn stashes_follow_the_tags_in_gits_order_and_never_sorted() {
+        let tags = [tag("v1", "2026-12-03T10:00:00+00:00")];
+        let stashes = [
+            stash(0, "WIP on main: 0123 init"),
+            stash(1, "On main: parser fix"),
+        ];
+        let mut tree = RefTree::default();
+        let listed = "
+            #TAGS
+            tag#0 depth=0
+            #STASHES
+            stash#0
+            stash#1";
+        assert_outline(&tree.rows_with_stashes(&[], &tags, &stashes), listed);
+        tree.set_sort(Sort::Recent);
+        assert_outline(&tree.rows_with_stashes(&[], &tags, &stashes), listed);
+        assert_eq!(
+            Section::Stashes.label(),
+            "STASHES",
+            "the caption names the section"
+        );
+    }
+
+    #[test]
+    fn no_stashes_no_section_and_the_plain_call_lists_none() {
+        let tags = [tag("v1", "2026-12-03T10:00:00+00:00")];
+        assert_outline(
+            &RefTree::default().rows_with_stashes(&[], &tags, &[]),
+            "
+            #TAGS
+            tag#0 depth=0",
+        );
+        assert_outline(
+            &RefTree::default().rows(&[], &tags),
+            "#TAGS\n            tag#0 depth=0",
+        );
+        assert!(
+            RefTree::default()
+                .rows_with_stashes(&[], &[], &[])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_filter_narrows_stashes_by_subject_and_keeps_their_indices() {
+        let stashes = [
+            stash(0, "WIP on main: 0123 init"),
+            stash(1, "On main: parser fix"),
+            stash(2, "WIP on parser: 4567 lexer"),
+        ];
+        let mut tree = RefTree::default();
+        tree.set_filter("PARSER");
+        assert_outline(
+            &tree.rows_with_stashes(&[], &[], &stashes),
+            "
+            #STASHES
+            stash#1
+            stash#2",
+        );
     }
 
     /// Compares `rows` with a hand-written outline. The expected lines carry

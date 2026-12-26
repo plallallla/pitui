@@ -7,7 +7,10 @@
 //! nothing else, the second commits the index with the message the user
 //! finished, the third moves refs and the worktree as the session queued it.
 
-use std::{fmt, path::PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
@@ -23,9 +26,12 @@ use pitui_git::desktop::{
     discard,
     discovery::Repository,
     ongoing,
-    ref_ops::{self, RefError, Restore, SwitchError, TagDetails},
+    ref_ops::{self, Deletion, RefError, Restore, SwitchError, TagDetails},
     search::{SearchError, SearchOutcome, SearchQuery},
     select,
+    stash_ops::{
+        self, ApplyOutcome, Deletion as StashDeletion, SaveOutcome, Stash, StashError, StashOptions,
+    },
 };
 
 /// Why a selection of lines was not applied, as [`WriteFailure::Selection`]
@@ -39,7 +45,7 @@ use pitui_git::desktop::patch as patches;
 use crate::diff_state::PatchRequest;
 use crate::patches::ExportRequest;
 use crate::ref_actions::{RefJob, RefOutcome, start_label};
-use crate::state::{LoadRequest, PageRequest, WriteJob};
+use crate::state::{LoadRequest, PageRequest, WriteJob, plural};
 
 /// Resolves the repository and worktree identity of `cwd`; see
 /// [`pitui_git::desktop::discovery::discover`].
@@ -251,6 +257,9 @@ pub enum RefFailure {
     /// A fast-forward Git could not make: a diverged upstream, one that is
     /// gone, or local changes in the way.
     FastForward(FastForwardError),
+    /// A stash Git would not save to, apply or drop: an entry that is gone,
+    /// options that disagree, or a patch too large to export.
+    Stash(StashError),
     Git(GitFailure),
 }
 
@@ -260,6 +269,8 @@ impl RefFailure {
     pub fn message(&self) -> String {
         match self {
             Self::Ref(RefError::Git(failure)) | Self::Git(failure) => failure.stderr.clone(),
+            Self::Stash(StashError::Git(failure)) => failure.stderr.clone(),
+            Self::Stash(error) => error.to_string(),
             Self::Ref(error) => error.to_string(),
             Self::FastForward(FastForwardError::Git(failure)) => failure.stderr.clone(),
             Self::FastForward(error) => error.to_string(),
@@ -285,6 +296,7 @@ impl fmt::Display for RefFailure {
             Self::Ref(error) => write!(formatter, "{error}"),
             Self::Switch(error) => write!(formatter, "{error}"),
             Self::FastForward(error) => write!(formatter, "{error}"),
+            Self::Stash(error) => write!(formatter, "{error}"),
             Self::Git(failure) => write!(formatter, "{failure}"),
         }
     }
@@ -313,6 +325,12 @@ impl From<SwitchError> for RefFailure {
 impl From<GitFailure> for RefFailure {
     fn from(failure: GitFailure) -> Self {
         Self::Git(failure)
+    }
+}
+
+impl From<StashError> for RefFailure {
+    fn from(error: StashError) -> Self {
+        Self::Stash(error)
     }
 }
 
@@ -403,6 +421,150 @@ pub async fn run_ref(root: PathBuf, job: RefJob) -> Result<RefOutcome, RefFailur
                 }
             }))
         }
+        RefJob::StashSave {
+            message,
+            untracked,
+            keep_index,
+            staged_only,
+            paths,
+        } => {
+            let options = StashOptions {
+                message: message.clone(),
+                untracked: *untracked,
+                keep_index: *keep_index,
+                staged_only: *staged_only,
+            };
+            Ok(match stash_ops::save(&root, paths.as_deref(), &options)? {
+                SaveOutcome::Saved(stash) => {
+                    RefOutcome::done(format!("Saved {}.", stash_line(&stash)))
+                }
+                SaveOutcome::NothingToSave => {
+                    RefOutcome::done("Nothing to stash: no changes match.".to_string())
+                }
+            })
+        }
+        RefJob::StashApply { oid } => {
+            let label = stash_label(&root, oid)?;
+            let outcome = stash_ops::apply(&root, oid, true)?;
+            Ok(applied(&label, outcome, false))
+        }
+        RefJob::StashPop { oid } => {
+            let label = stash_label(&root, oid)?;
+            let report = stash_ops::pop(&root, oid, true)?;
+            Ok(applied(&label, report.outcome, report.dropped))
+        }
+        RefJob::StashDrop { oids } => {
+            let labels = stash_labels(&root, oids);
+            let deleted: Vec<Deletion> = stash_ops::drop(&root, oids)?
+                .into_iter()
+                .zip(labels)
+                .map(|(deletion, label)| Deletion {
+                    name: label,
+                    result: match deletion {
+                        StashDeletion::Dropped => Ok(()),
+                        StashDeletion::Missing => Err("no longer in the stash list".to_string()),
+                        StashDeletion::Failed(reason) => Err(reason),
+                    },
+                })
+                .collect();
+            let gone: Vec<&str> = deleted
+                .iter()
+                .filter(|deletion| deletion.result.is_ok())
+                .map(|deletion| deletion.name.as_str())
+                .collect();
+            let kept: Vec<String> = deleted
+                .iter()
+                .filter_map(|deletion| {
+                    deletion
+                        .result
+                        .as_ref()
+                        .err()
+                        .map(|reason| format!("{}: {reason}", deletion.name))
+                })
+                .collect();
+            Ok(RefOutcome {
+                message: match gone.len() {
+                    0 => "Nothing to delete.".to_string(),
+                    1 => format!("Deleted {}.", gone[0]),
+                    count => format!("Deleted {count} stash{}.", plural(count)),
+                },
+                warning: (!kept.is_empty())
+                    .then(|| format!("Not deleted \u{2014} {}.", kept.join(" "))),
+                deleted: Some(deleted),
+            })
+        }
+        RefJob::StashRename { oid, message } => {
+            let stash = stash_ops::rename(&root, oid, message)?;
+            Ok(RefOutcome::done(format!(
+                "Renamed the stash to \u{201c}{message}\u{201d}; it is now {}.",
+                stash.selector
+            )))
+        }
+    }
+}
+
+/// `stash@{2}: On main: the message` — how the notice names a saved entry.
+fn stash_line(stash: &Stash) -> String {
+    format!("{}: {}", stash.selector, stash.subject)
+}
+
+/// The selector an entry has now, read from the list rather than remembered,
+/// for the sentence that says what applying it did.
+fn stash_label(root: &Path, oid: &CommitHash) -> Result<String, StashError> {
+    Ok(stash_ops::list(root)?
+        .into_iter()
+        .find(|stash| &stash.oid == oid)
+        .map(|stash| stash.selector)
+        .unwrap_or_else(|| format!("stash {}", oid.short())))
+}
+
+/// A name for every entry of `oids` in their order: the selector the list
+/// gives it now, or the commit id of one the list no longer holds.
+fn stash_labels(root: &Path, oids: &[CommitHash]) -> Vec<String> {
+    let listed = stash_ops::list(root).unwrap_or_default();
+    oids.iter()
+        .map(|oid| {
+            listed
+                .iter()
+                .find(|stash| &stash.oid == oid)
+                .map(|stash| stash.selector.clone())
+                .unwrap_or_else(|| format!("stash {}", oid.short()))
+        })
+        .collect()
+}
+
+/// The outcome of putting an entry back, as the notice and the banner say it:
+/// a clean apply, one that dropped the entry, or a conflict that kept it.
+fn applied(label: &str, outcome: ApplyOutcome, dropped: bool) -> RefOutcome {
+    let what = if dropped { "Popped" } else { "Applied" };
+    match outcome {
+        ApplyOutcome::Applied => RefOutcome::done(format!("{what} {label}.")),
+        ApplyOutcome::Conflict { paths } => RefOutcome {
+            message: format!("{what} {label} with conflicts; the stash was kept."),
+            warning: Some(format!(
+                "Conflicts in {} file{}: {}",
+                paths.len(),
+                plural(paths.len()),
+                paths
+                    .iter()
+                    .map(|path| path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            deleted: None,
+        },
+        ApplyOutcome::WouldOverwrite { paths } => RefOutcome {
+            message: format!("{label} was not applied; the stash was kept."),
+            warning: Some(format!(
+                "Local changes would be overwritten: {}",
+                paths
+                    .iter()
+                    .map(|path| path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            deleted: None,
+        },
     }
 }
 
@@ -453,6 +615,9 @@ pub async fn export(root: PathBuf, request: ExportRequest) -> Result<Exported, P
                 tip: tip.clone(),
             },
         ),
+        ExportRequest::Stash { stash, untracked } => {
+            patch_io::export_stash(&root, stash, *untracked)
+        }
     }
 }
 
@@ -476,6 +641,9 @@ pub struct Loaded {
     pub context: Option<Result<CommitContext, GitFailure>>,
     pub progress: Progress,
     pub conflicts: Vec<Conflict>,
+    /// The stash entries of the worktree, as the sidebar lists them; `Err`
+    /// when the snapshot failed or Git could not list them.
+    pub stashes: Result<Vec<Stash>, StashError>,
 }
 
 /// [`load`] followed by the commit context of the worktree the snapshot named
@@ -487,9 +655,10 @@ pub struct Loaded {
 /// so a repository reached through a symlink is asked once.
 pub async fn load_with_context(request: LoadRequest) -> Loaded {
     let snapshot = load(request).await;
-    let (context, progress, conflicts) = match &snapshot {
+    let (context, progress, conflicts, stashes) = match &snapshot {
         Ok(snapshot) => {
             let root = &snapshot.root;
+            let stashes = stash_ops::list(root);
             let progress = ongoing::probe(root).unwrap_or(Progress::None);
             let conflicts = match &progress {
                 Progress::Running(ongoing) => ongoing.conflicts.clone(),
@@ -502,16 +671,24 @@ pub async fn load_with_context(request: LoadRequest) -> Loaded {
                 Some(commit_context(root.clone()).await),
                 progress,
                 conflicts,
+                stashes,
             )
         }
-        Err(_) => (None, Progress::None, Vec::new()),
+        Err(_) => (None, Progress::None, Vec::new(), Err(no_repository())),
     };
     Loaded {
         snapshot,
         context,
         progress,
         conflicts,
+        stashes,
     }
+}
+
+/// The failure of a stash listing asked of a directory that is no repository;
+/// the snapshot's own failure is the one shown.
+fn no_repository() -> StashError {
+    StashError::Options("no repository to list the stashes of".to_string())
 }
 
 /// Everything the commit editor shows or refuses on, read from the worktree at

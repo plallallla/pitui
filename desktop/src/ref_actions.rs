@@ -1,15 +1,16 @@
 //! What the client asks before it moves a ref or the worktree, as plain data:
 //! the dialogs about branches and tags — switching with local changes, naming
-//! a new branch or tag, renaming, deleting, choosing an upstream — the job
-//! each answer becomes, and the sentences the results read as. Nothing here
-//! runs Git; [`crate::git_io::run_ref`] does, and its answer comes back
-//! through [`crate::state::Session::finish_ref`].
+//! a new branch or tag, renaming, deleting, choosing an upstream — and about
+//! stashes — saving, renaming, deleting — the job each answer becomes, and
+//! the sentences the results read as. Nothing here runs Git;
+//! [`crate::git_io::run_ref`] does, and its answer comes back through
+//! [`crate::state::Session::finish_ref`].
 //!
 //! The name checks here catch what a user can fix while typing; Git's own
 //! `check-ref-format` is the final judge and its sentence is what a dialog
 //! shows when Git refuses.
 
-use pitui_core::CommitHash;
+use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::ref_ops::{
     Changes, Deletion, Start, SwitchTarget, TagDetails, Track, Which,
 };
@@ -81,6 +82,47 @@ pub enum RefDialog {
         name: String,
         details: Option<Result<TagDetails, String>>,
     },
+    /// Saving the working tree to a new stash: a message of its own, whether
+    /// untracked files go in, whether the index keeps what it holds, or only
+    /// what is staged. `paths` is `Some` for a partial stash of those files
+    /// alone; the rest of the working tree stays as it is.
+    StashSave {
+        message: TextInput,
+        untracked: bool,
+        keep_index: bool,
+        staged_only: bool,
+        paths: Option<Vec<GitPath>>,
+        error: Option<String>,
+    },
+    /// A stash entry's new message. Git lists an entry by the reflog line
+    /// that holds it, and the only way to write one is to store the entry
+    /// again: it comes back with the same content under a new commit id, at
+    /// the top of the list.
+    StashRename {
+        oid: CommitHash,
+        /// The entry as the dialog's title names it, `stash@{2}`.
+        label: String,
+        message: TextInput,
+        error: Option<String>,
+    },
+    /// Stash entries to delete, each with its own outcome once Git answered.
+    DeleteStashes {
+        /// The entries as the dialog names them: `stash@{2}` and its subject.
+        labels: Vec<String>,
+        oids: Vec<CommitHash>,
+        error: Option<String>,
+    },
+}
+
+/// Why a stash dialog refuses to answer: the two options cannot both hold.
+pub(crate) const STASH_OPTIONS_CLASH: &str = "Staged only and keep index disagree; pick one.";
+
+/// A switch of the stash save dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StashOption {
+    Untracked,
+    KeepIndex,
+    StagedOnly,
 }
 
 /// One ref operation, queued until Git can run it alone. Names are the user's
@@ -124,6 +166,33 @@ pub enum RefJob {
     /// diverged or the upstream is gone.
     FastForward {
         branch: String,
+    },
+    /// Saves the working tree — or `paths` alone — to a new stash entry.
+    StashSave {
+        message: Option<String>,
+        untracked: bool,
+        keep_index: bool,
+        staged_only: bool,
+        paths: Option<Vec<GitPath>>,
+    },
+    /// Puts a stash entry back by its commit id; the staged state is restored
+    /// with it, and a conflict keeps the entry.
+    StashApply {
+        oid: CommitHash,
+    },
+    /// [`Self::StashApply`] followed by dropping the entry, only when Git
+    /// applied it cleanly.
+    StashPop {
+        oid: CommitHash,
+    },
+    /// Deletes each entry by its commit id, each with its own outcome.
+    StashDrop {
+        oids: Vec<CommitHash>,
+    },
+    /// Stores the entry again under a new message and drops the old line.
+    StashRename {
+        oid: CommitHash,
+        message: String,
     },
 }
 
@@ -440,6 +509,37 @@ impl RefDialog {
                 })
             }
             Self::TagDetails { .. } => None,
+            Self::StashSave {
+                message,
+                untracked,
+                keep_index,
+                staged_only,
+                paths,
+                ..
+            } => Some(match (*staged_only && *keep_index, paths.as_deref()) {
+                (true, _) => Err(STASH_OPTIONS_CLASH.to_string()),
+                (_, Some(&[])) => Err("No files chosen.".to_string()),
+                (_, paths) => Ok(RefJob::StashSave {
+                    message: Some(message.text().trim().to_string())
+                        .filter(|message| !message.is_empty()),
+                    untracked: *untracked,
+                    keep_index: *keep_index,
+                    staged_only: *staged_only,
+                    paths: paths.map(|paths| paths.to_vec()),
+                }),
+            }),
+            Self::StashRename { oid, message, .. } => {
+                let message = message.text().trim().to_string();
+                Some(if message.is_empty() {
+                    Err("Say what the stash holds.".to_string())
+                } else {
+                    Ok(RefJob::StashRename {
+                        oid: oid.clone(),
+                        message,
+                    })
+                })
+            }
+            Self::DeleteStashes { oids, .. } => Some(Ok(RefJob::StashDrop { oids: oids.clone() })),
         }
     }
 
@@ -452,7 +552,10 @@ impl RefDialog {
             | Self::DeleteBranches { error, .. }
             | Self::DeleteTags { error, .. }
             | Self::NewTag { error, .. }
-            | Self::SetUpstream { error, .. } => error.as_deref(),
+            | Self::SetUpstream { error, .. }
+            | Self::StashSave { error, .. }
+            | Self::StashRename { error, .. }
+            | Self::DeleteStashes { error, .. } => error.as_deref(),
             Self::TagDetails { details, .. } => match details {
                 Some(Err(error)) => Some(error),
                 _ => None,
@@ -469,7 +572,10 @@ impl RefDialog {
             | Self::DeleteBranches { error: at, .. }
             | Self::DeleteTags { error: at, .. }
             | Self::NewTag { error: at, .. }
-            | Self::SetUpstream { error: at, .. } => *at = error,
+            | Self::SetUpstream { error: at, .. }
+            | Self::StashSave { error: at, .. }
+            | Self::StashRename { error: at, .. }
+            | Self::DeleteStashes { error: at, .. } => *at = error,
             Self::TagDetails { details, .. } => {
                 if let Some(error) = error {
                     *details = Some(Err(error));
@@ -857,5 +963,126 @@ mod tests {
         assert_eq!(dialog.error(), Some("Taken."));
         dialog.set_error(None);
         assert_eq!(dialog.error(), None);
+    }
+
+    fn stash_save(
+        message: &str,
+        untracked: bool,
+        keep_index: bool,
+        staged_only: bool,
+        paths: Option<Vec<GitPath>>,
+    ) -> RefDialog {
+        RefDialog::StashSave {
+            message: typed(message),
+            untracked,
+            keep_index,
+            staged_only,
+            paths,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_stash_save_becomes_a_job_with_its_options_and_a_trimmed_message() {
+        let paths = Some(vec![GitPath::from_bytes("a.txt".as_bytes())]);
+        let dialog = stash_save("  WIP: parser  ", true, false, false, paths.clone());
+        assert_eq!(
+            dialog.job(),
+            Some(Ok(RefJob::StashSave {
+                message: Some("WIP: parser".to_string()),
+                untracked: true,
+                keep_index: false,
+                staged_only: false,
+                paths,
+            }))
+        );
+        let whole = stash_save("", false, true, false, None);
+        assert_eq!(
+            whole.job(),
+            Some(Ok(RefJob::StashSave {
+                message: None,
+                untracked: false,
+                keep_index: true,
+                staged_only: false,
+                paths: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_stash_save_refuses_what_git_would_refuse_before_it_runs() {
+        let clash = stash_save("", false, true, true, None);
+        assert_eq!(clash.job(), Some(Err(STASH_OPTIONS_CLASH.to_string())));
+        let nothing = stash_save("", false, false, false, Some(Vec::new()));
+        assert_eq!(nothing.job(), Some(Err("No files chosen.".to_string())));
+    }
+
+    #[test]
+    fn a_stash_rename_needs_a_message_and_a_deletion_drops_every_oid() {
+        let rename = RefDialog::StashRename {
+            oid: oid(),
+            label: "stash@{1}".to_string(),
+            message: typed("   "),
+            error: None,
+        };
+        assert_eq!(
+            rename.job(),
+            Some(Err("Say what the stash holds.".to_string()))
+        );
+        let RefDialog::StashRename {
+            oid: entry,
+            label,
+            error,
+            ..
+        } = rename
+        else {
+            unreachable!("built above")
+        };
+        let rename = RefDialog::StashRename {
+            oid: entry,
+            label,
+            error,
+            message: typed(" lexer fix "),
+        };
+        assert_eq!(
+            rename.job(),
+            Some(Ok(RefJob::StashRename {
+                oid: oid(),
+                message: "lexer fix".to_string(),
+            }))
+        );
+        let deletion = RefDialog::DeleteStashes {
+            labels: vec!["stash@{0}: On main: a".to_string()],
+            oids: vec![oid()],
+            error: None,
+        };
+        assert_eq!(
+            deletion.job(),
+            Some(Ok(RefJob::StashDrop { oids: vec![oid()] }))
+        );
+    }
+
+    #[test]
+    fn stash_dialogs_keep_their_errors_like_the_others() {
+        let mut save = stash_save("", false, false, false, None);
+        assert_eq!(save.error(), None);
+        save.set_error(Some("Git refused.".to_string()));
+        assert_eq!(save.error(), Some("Git refused."));
+        let mut rename = RefDialog::StashRename {
+            oid: oid(),
+            label: "stash@{0}".to_string(),
+            message: typed("x"),
+            error: None,
+        };
+        rename.set_error(Some("No.".to_string()));
+        assert_eq!(rename.error(), Some("No."));
+        let mut deletion = RefDialog::DeleteStashes {
+            labels: Vec::new(),
+            oids: vec![oid()],
+            error: Some("Gone.".to_string()),
+        };
+        assert_eq!(deletion.error(), Some("Gone."));
+        deletion.set_error(None);
+        assert_eq!(deletion.error(), None);
     }
 }

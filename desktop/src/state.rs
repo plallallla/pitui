@@ -20,7 +20,7 @@ use pitui_git::desktop::{
     Action, ActionError, ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead,
     CommitReport, CommitRequest, Comparison, Conflict, Details, DiffEnd, HistoryPage, HistoryRow,
     IgnoreRule, Ongoing, Operation, PatchOptions, PatchText, Progress, SigningConfig, Snapshot,
-    StatusOptions, UntrackedMode, WriteRequest,
+    Stash, StatusOptions, UntrackedMode, WriteRequest,
     discard::{DiscardRequest, RestoreRequest, RestoreTarget},
     ref_ops::{BranchState, Changes, Start, SwitchTarget, TagDetails, Which},
     search::SearchOutcome,
@@ -35,7 +35,8 @@ use crate::git_io::{RefFailure, WriteFailure, WriteOutcome};
 use crate::image_state::{CompositeParts, ImageLoad, ImageMode, ImageRequest, ImageView, Layers};
 use crate::patches::{ExportRequest, PatchImport};
 use crate::ref_actions::{
-    RefDialog, RefField, RefJob, RefOutcome, folder_suggestions, switch_label, switch_target,
+    RefDialog, RefField, RefJob, RefOutcome, StashOption, folder_suggestions, switch_label,
+    switch_target,
 };
 use crate::ref_tree::RefTree;
 use crate::search_state::{SearchEdit, SearchRequest, SearchState};
@@ -583,6 +584,17 @@ pub struct Session {
     graph: Vec<GraphRow>,
     /// Sidebar ref tree: pinning, grouping and narrowing of this repository.
     ref_tree: RefTree,
+    /// The stash entries as the last load listed them, newest first. The
+    /// history is shaped by them before it is drawn ([`shape_stash_rows`]),
+    /// and every stash action names an entry by its commit id, never by the
+    /// place it had when the user chose it.
+    stashes: Vec<Stash>,
+    /// Whether the stash entries are drawn in the history. A choice about
+    /// this repository, kept for as long as the tab has it open.
+    show_stashes: bool,
+    /// Rows Git has walked so far, before the stash shaping removed any: the
+    /// next page starts here, in Git's count rather than in the list's.
+    walked: usize,
     /// The commit search pane: its form, the hits and the one selected.
     search: SearchState,
     /// The commit the notice offers to make the starting point of the history:
@@ -677,6 +689,9 @@ impl Session {
             frontier: Frontier::new(),
             graph: Vec::new(),
             ref_tree: RefTree::default(),
+            stashes: Vec::new(),
+            show_stashes: true,
+            walked: 0,
             search: SearchState::default(),
             scope_offer: None,
             commit: CommitState::default(),
@@ -766,6 +781,11 @@ impl Session {
         self.ref_dialog = None;
         self.ref_pending = None;
         self.ref_in_flight = None;
+        // The stash list was that repository's, and whether its entries were
+        // drawn is its choice too.
+        self.stashes.clear();
+        self.walked = 0;
+        self.show_stashes = true;
         // What Git had in progress was that worktree's.
         self.progress = Progress::None;
         self.conflicts.clear();
@@ -812,7 +832,9 @@ impl Session {
         }
         self.loading = false;
         match outcome {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                self.walked = snapshot.history.len();
+                shape_stash_rows(&mut snapshot.history, &self.stashes, self.show_stashes);
                 let replaced = self
                     .loaded
                     .as_ref()
@@ -880,7 +902,7 @@ impl Session {
             generation: self.generation,
             tips: self.tips.clone(),
             first_parent: self.first_parent,
-            skip: self.history().len(),
+            skip: self.walked,
             limit: HISTORY_PAGE,
         };
         self.page_request = Some(request.clone());
@@ -903,7 +925,9 @@ impl Session {
             return Outcome::Stale;
         };
         match outcome {
-            Ok(page) => {
+            Ok(mut page) => {
+                let raw = page.rows.len();
+                shape_stash_rows(&mut page.rows, &self.stashes, self.show_stashes);
                 let known: HashSet<&CommitHash> =
                     loaded.history.iter().map(|row| &row.oid).collect();
                 let mut shifted = false;
@@ -922,6 +946,7 @@ impl Session {
                 let loaded = self.loaded.as_mut().expect("checked above");
                 loaded.history.extend(fresh);
                 loaded.has_more = page.has_more;
+                self.walked += raw;
                 if shifted {
                     self.notice = Some(
                         "Refs moved while more history was loading; refresh to reload the list."
@@ -951,6 +976,65 @@ impl Session {
 
     pub fn ref_tree_mut(&mut self) -> &mut RefTree {
         &mut self.ref_tree
+    }
+
+    // Stashes ------------------------------------------------------------------
+
+    /// The stash entries as the last load listed them, newest first.
+    pub fn stashes(&self) -> &[Stash] {
+        &self.stashes
+    }
+
+    /// The entry Git saved as commit `oid`, when the list still holds it.
+    pub fn stash(&self, oid: &CommitHash) -> Option<&Stash> {
+        self.stashes.iter().find(|stash| &stash.oid == oid)
+    }
+
+    /// Whether the history row of commit `oid` is a stash entry, drawn with
+    /// the stash mark and acting on that entry.
+    pub fn is_stash_row(&self, oid: &CommitHash) -> bool {
+        self.stash(oid).is_some()
+    }
+
+    /// Whether the stash entries are drawn in the history.
+    pub fn show_stashes(&self) -> bool {
+        self.show_stashes
+    }
+
+    /// Hides or shows the stash entries in the history; `false` when that is
+    /// what it already did. The rows were dropped as the list was shaped, so
+    /// the caller asks for the history again for the change to show.
+    pub fn set_show_stashes(&mut self, show: bool) -> bool {
+        if self.show_stashes == show {
+            return false;
+        }
+        self.show_stashes = show;
+        true
+    }
+
+    /// Records the stash entries of the load about to land, so the history it
+    /// brings is shaped by them; `false` for a load that is no longer the one
+    /// on screen, whose entries are dropped with it.
+    pub fn set_stashes(&mut self, generation: Generation, stashes: Vec<Stash>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.stashes = stashes;
+        true
+    }
+
+    /// The paths of the files the next write acts on — the marked ones, or
+    /// the selected file — for a stash of those files alone, a rename at both
+    /// of its ends; `None` when there is nothing to stash that way.
+    pub fn stash_paths(&self) -> Option<Vec<GitPath>> {
+        let mut seen = HashSet::new();
+        let paths: Vec<GitPath> = self
+            .write_targets()
+            .into_iter()
+            .flat_map(|(_, path, old_path)| old_path.into_iter().chain(Some(path)))
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+        (!paths.is_empty()).then_some(paths)
     }
 
     // Ref filter ---------------------------------------------------------------
@@ -1010,7 +1094,9 @@ impl Session {
                     .tags()
                     .get(index)
                     .map(|tag| (tag.target.clone(), tag.name.clone())),
-                crate::ref_tree::RefRow::Section(_) | crate::ref_tree::RefRow::Group { .. } => None,
+                crate::ref_tree::RefRow::Section(_)
+                | crate::ref_tree::RefRow::Group { .. }
+                | crate::ref_tree::RefRow::Stash { .. } => None,
             })
     }
 
@@ -2602,6 +2688,15 @@ impl Session {
                     .is_empty())
     }
 
+    /// Whether a stash of the marked or selected files has a tracked change to
+    /// hold, and the question about it may open now; untracked files alone are
+    /// left to the Stash menu, whose question asks about them.
+    pub fn can_stash_selected(&self) -> bool {
+        self.may_act_on_lines()
+            && (!self.write_paths(&[ChangeGroup::Unstaged]).is_empty()
+                || !self.write_paths(&[ChangeGroup::Staged]).is_empty())
+    }
+
     /// Whether the Ignore menu has a file to offer a rule for.
     pub fn can_ignore_selected(&self) -> bool {
         !self.read_only() && !self.ignorable_paths().is_empty()
@@ -3314,6 +3409,70 @@ impl Session {
         true
     }
 
+    /// Opens the question about saving a stash of the whole working tree, or
+    /// of `paths` alone; `false` while another question waits or names no
+    /// file.
+    pub fn open_stash_save(&mut self, paths: Option<Vec<GitPath>>) -> bool {
+        if !self.ref_dialog_free() || paths.as_ref().is_some_and(|paths| paths.is_empty()) {
+            return false;
+        }
+        self.ref_dialog = Some(RefDialog::StashSave {
+            message: TextInput::default(),
+            untracked: false,
+            keep_index: false,
+            staged_only: false,
+            paths,
+            error: None,
+        });
+        true
+    }
+
+    /// Opens the question about a new message for the stash entry `oid`, the
+    /// entry's subject in the field; `false` when the list no longer holds it.
+    pub fn open_stash_rename(&mut self, oid: &CommitHash) -> bool {
+        if !self.ref_dialog_free() {
+            return false;
+        }
+        let Some(stash) = self.stash(oid) else {
+            return false;
+        };
+        let mut message = TextInput::default();
+        message.set_text(&stash.subject);
+        self.ref_dialog = Some(RefDialog::StashRename {
+            oid: stash.oid.clone(),
+            label: stash.selector.clone(),
+            message,
+            error: None,
+        });
+        true
+    }
+
+    /// Opens the question about deleting the stash entries `oids`, named as
+    /// the list shows them now; the entries the list no longer holds are not
+    /// asked about.
+    pub fn open_delete_stashes(&mut self, oids: Vec<CommitHash>) -> bool {
+        if !self.ref_dialog_free() {
+            return false;
+        }
+        let asked: Vec<(String, CommitHash)> = oids
+            .into_iter()
+            .filter_map(|oid| {
+                self.stash(&oid)
+                    .map(|stash| (format!("{}: {}", stash.selector, stash.subject), oid))
+            })
+            .collect();
+        if asked.is_empty() {
+            return false;
+        }
+        let (labels, oids) = asked.into_iter().unzip();
+        self.ref_dialog = Some(RefDialog::DeleteStashes {
+            labels,
+            oids,
+            error: None,
+        });
+        true
+    }
+
     /// Opens the upstream question with the current upstream in the field,
     /// `origin/main`, when there is one.
     pub fn open_set_upstream(&mut self, branch: &str) -> bool {
@@ -3374,7 +3533,12 @@ impl Session {
                 | RefDialog::NewTag { name, .. },
                 RefField::Name,
             ) => Some(name),
-            (RefDialog::NewTag { message, .. }, RefField::Message) => Some(message),
+            (
+                RefDialog::NewTag { message, .. }
+                | RefDialog::StashSave { message, .. }
+                | RefDialog::StashRename { message, .. },
+                RefField::Message,
+            ) => Some(message),
             _ => None,
         }
     }
@@ -3388,7 +3552,12 @@ impl Session {
                 | RefDialog::NewTag { name, .. },
                 RefField::Name,
             ) => Some(name),
-            (RefDialog::NewTag { message, .. }, RefField::Message) => Some(message),
+            (
+                RefDialog::NewTag { message, .. }
+                | RefDialog::StashSave { message, .. }
+                | RefDialog::StashRename { message, .. },
+                RefField::Message,
+            ) => Some(message),
             _ => None,
         }
     }
@@ -3428,6 +3597,39 @@ impl Session {
             return false;
         }
         *track = !*track;
+        true
+    }
+
+    /// Flips a switch of the stash save dialog; staged only and keep index
+    /// disagree, so picking one clears the other. The sentence of an earlier
+    /// refusal goes with the change.
+    pub fn toggle_stash_option(&mut self, option: StashOption) -> bool {
+        let Some(RefDialog::StashSave {
+            untracked,
+            keep_index,
+            staged_only,
+            error,
+            ..
+        }) = &mut self.ref_dialog
+        else {
+            return false;
+        };
+        match option {
+            StashOption::Untracked => *untracked = !*untracked,
+            StashOption::KeepIndex => {
+                *keep_index = !*keep_index;
+                if *keep_index {
+                    *staged_only = false;
+                }
+            }
+            StashOption::StagedOnly => {
+                *staged_only = !*staged_only;
+                if *staged_only {
+                    *keep_index = false;
+                }
+            }
+        }
+        *error = None;
         true
     }
 
@@ -4743,6 +4945,41 @@ fn is_oid(tip: &str) -> bool {
     matches!(tip.len(), 40 | 64) && tip.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Takes out of a page what the history never shows of a stash: the index and
+/// untracked commits an entry hangs on, which the walk reaches through the
+/// entry's parents — the entry keeps its base as its only parent, so it hangs
+/// off the commit it was saved on like any other change — and, while the
+/// stashes are hidden, the entries themselves. A commit that is no stash of
+/// this list is left alone, whatever its parents say.
+fn shape_stash_rows(rows: &mut Vec<HistoryRow>, stashes: &[Stash], show: bool) {
+    if stashes.is_empty() {
+        return;
+    }
+    let mut hidden: HashSet<CommitHash> = stashes
+        .iter()
+        .flat_map(|stash| {
+            stash
+                .index_commit
+                .iter()
+                .chain(stash.untracked_commit.iter())
+                .cloned()
+        })
+        .collect();
+    if !show {
+        hidden.extend(stashes.iter().map(|stash| stash.oid.clone()));
+    }
+    rows.retain(|row| !hidden.contains(&row.oid));
+    if show {
+        for row in rows.iter_mut() {
+            if stashes.iter().any(|stash| stash.oid == row.oid)
+                && let [base, ..] = row.parents.as_slice()
+            {
+                row.parents = vec![base.clone()];
+            }
+        }
+    }
+}
+
 pub fn repository_name(root: &Path) -> String {
     root.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -5372,6 +5609,125 @@ mod tests {
         let request = session.begin_load(PathBuf::from("/repo"));
         session.apply_snapshot(request.generation, Ok(snapshot(history)));
         (session, request)
+    }
+
+    fn stash_entry(oid: &str, index_commit: Option<&str>, untracked_commit: Option<&str>) -> Stash {
+        Stash {
+            oid: CommitHash(oid.to_string()),
+            index: 0,
+            selector: "stash@{0}".to_string(),
+            subject: "WIP on main: WIP".to_string(),
+            when: "2026-12-20T10:00:00+00:00".to_string(),
+            base: CommitHash("b".to_string()),
+            index_commit: index_commit.map(|oid| CommitHash(oid.to_string())),
+            untracked_commit: untracked_commit.map(|oid| CommitHash(oid.to_string())),
+        }
+    }
+
+    fn oids_of(session: &Session) -> Vec<String> {
+        session
+            .history()
+            .iter()
+            .map(|row| row.oid.0.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_stash_row_hangs_on_its_base_alone_and_its_index_commits_are_gone() {
+        let mut rows = vec![
+            row("s", &["b", "i", "u"]),
+            row("i", &["b"]),
+            row("b", &["a"]),
+        ];
+        let stashes = [stash_entry("s", Some("i"), Some("u"))];
+        shape_stash_rows(&mut rows, &stashes, true);
+        let oids: Vec<&str> = rows.iter().map(|row| row.oid.0.as_str()).collect();
+        assert_eq!(oids, ["s", "b"]);
+        assert_eq!(rows[0].parents, vec![CommitHash("b".to_string())]);
+    }
+
+    #[test]
+    fn hidden_stashes_take_their_rows_out_and_leave_the_rest() {
+        let mut rows = vec![
+            row("s", &["b", "i"]),
+            row("i", &["b"]),
+            row("b", &["a"]),
+            row("m", &["b"]),
+        ];
+        let stashes = [stash_entry("s", Some("i"), None)];
+        shape_stash_rows(&mut rows, &stashes, false);
+        let oids: Vec<&str> = rows.iter().map(|row| row.oid.0.as_str()).collect();
+        assert_eq!(oids, ["b", "m"]);
+    }
+
+    #[test]
+    fn a_commit_no_listed_stash_names_keeps_its_parents() {
+        // A stash the list no longer holds — dropped elsewhere between the
+        // list and the walk — is a plain row with every parent it had.
+        let mut rows = vec![row("s", &["b", "i"]), row("i", &["b"])];
+        shape_stash_rows(&mut rows, &[], true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].parents.len(), 2);
+    }
+
+    #[test]
+    fn the_history_is_shaped_as_it_lands_and_pages_count_what_git_walked() {
+        let history = vec![row("s", &["b", "i"]), row("i", &["b"]), row("b", &["a"])];
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let request = session.begin_load(PathBuf::from("/repo"));
+        assert!(session.set_stashes(request.generation, vec![stash_entry("s", Some("i"), None)]));
+        session.apply_snapshot(request.generation, Ok(snapshot(history)));
+        assert_eq!(oids_of(&session), ["s", "b"], "the index commit is no row");
+        assert_eq!(session.history()[0].parents.len(), 1);
+        assert!(session.is_stash_row(&CommitHash("s".to_string())));
+        assert!(!session.is_stash_row(&CommitHash("b".to_string())));
+        assert_eq!(session.stashes().len(), 1);
+        assert!(session.show_stashes());
+        // The next page starts after the three rows Git walked, not after the
+        // two on screen, and the page is shaped the same way before it joins.
+        session.loaded.as_mut().expect("loaded").has_more = true;
+        let page = session.begin_page().expect("more to walk");
+        assert_eq!(page.skip, 3);
+        let stashes = vec![
+            stash_entry("s", Some("i"), None),
+            stash_entry("s2", Some("i2"), None),
+        ];
+        assert!(session.set_stashes(request.generation, stashes));
+        let next = HistoryPage {
+            rows: vec![row("s2", &["a", "i2"]), row("i2", &["a"]), row("a", &[])],
+            has_more: false,
+        };
+        assert!(matches!(
+            session.apply_page(&page, Ok(next)),
+            Outcome::Applied { .. }
+        ));
+        assert_eq!(oids_of(&session), ["s", "b", "s2", "a"]);
+        assert_eq!(session.walked, 6);
+    }
+
+    #[test]
+    fn hiding_the_stashes_reshapes_the_next_load_and_a_stale_list_is_dropped() {
+        let history = vec![row("s", &["b", "i"]), row("i", &["b"]), row("b", &["a"])];
+        let mut session = Session::initial(PathBuf::from("/repo"));
+        let request = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(request.generation, Ok(snapshot(history.clone())));
+        assert!(!session.set_stashes(Generation::first(), vec![stash_entry("s", None, None)]));
+        assert!(session.stashes().is_empty(), "a stale load brings no list");
+        assert_eq!(oids_of(&session).len(), 3, "nothing to shape by yet");
+        let request = session.begin_load(PathBuf::from("/repo"));
+        assert!(session.set_stashes(request.generation, vec![stash_entry("s", Some("i"), None)]));
+        session.apply_snapshot(request.generation, Ok(snapshot(history.clone())));
+        assert_eq!(oids_of(&session), ["s", "b"]);
+        assert!(session.set_show_stashes(false));
+        assert!(!session.set_show_stashes(false));
+        assert!(!session.show_stashes());
+        let request = session.begin_load(PathBuf::from("/repo"));
+        session.apply_snapshot(request.generation, Ok(snapshot(history)));
+        assert_eq!(
+            oids_of(&session),
+            ["b"],
+            "hidden, the entry and its index commit go"
+        );
     }
 
     fn visible_oids(session: &Session) -> Vec<&str> {

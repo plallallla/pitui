@@ -1,15 +1,17 @@
 //! The dialogs about refs, drawn over everything: switching with local
 //! changes, naming a new branch or tag, renaming, deleting, choosing an
-//! upstream, and what a tag says about itself. Nothing here decides anything
+//! upstream, what a tag says about itself, and the stashes: saving, renaming
+//! and deleting. Nothing here decides anything
 //! — the model in [`crate::ref_actions`] holds the answers so far and the
 //! job they describe, and the buttons report to the workspace. Esc cancels;
 //! Enter submits what the focused field's dialog has.
 
 use gpui::{Context, Div, MouseDownEvent, Stateful, Window, div, prelude::*, px, rgb};
+use pitui_core::GitPath;
 
 use pitui_git::desktop::ref_ops::{Changes, TagDetails, Which};
 
-use crate::ref_actions::{RefDialog, RefField};
+use crate::ref_actions::{RefDialog, RefField, STASH_OPTIONS_CLASH, StashOption};
 use crate::text_input;
 use crate::theme;
 use crate::workspace::Workspace;
@@ -133,6 +135,27 @@ fn panel(
             false,
             false,
         ),
+        RefDialog::StashSave { .. } => (
+            "Stash changes".to_string(),
+            stash_save_body(dialog, view, window, cx).into_any_element(),
+            "Stash".to_string(),
+            false,
+            true,
+        ),
+        RefDialog::StashRename { label, message, .. } => (
+            "Rename stash".to_string(),
+            stash_rename_body(label, message, view, window, cx).into_any_element(),
+            "Rename".to_string(),
+            false,
+            true,
+        ),
+        RefDialog::DeleteStashes { labels, .. } => (
+            delete_stashes_title(labels),
+            delete_stashes_body(labels).into_any_element(),
+            "Delete".to_string(),
+            true,
+            true,
+        ),
     };
     let ready = !busy && (!has_job || matches!(dialog.job(), Some(Ok(_))));
     div()
@@ -237,10 +260,33 @@ fn switch_body(changes: usize, choice: Changes, cx: &Context<Workspace>) -> Div 
         ))
 }
 
-/// One of the two ways; the chosen one is marked.
+/// One of two ways; the chosen one is marked with a dot.
 fn option_row(
     id: &'static str,
     chosen: bool,
+    label: &'static str,
+    detail: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    choice_row(id, chosen, "\u{25cf}", "\u{25cb}", label, detail, on_click)
+}
+
+/// A switch that stands on its own; a tick when on, an empty box when off.
+fn check_row(
+    id: &'static str,
+    chosen: bool,
+    label: &'static str,
+    detail: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    choice_row(id, chosen, "\u{2611}", "\u{2610}", label, detail, on_click)
+}
+
+fn choice_row(
+    id: &'static str,
+    chosen: bool,
+    on: &'static str,
+    off: &'static str,
     label: &'static str,
     detail: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -267,7 +313,7 @@ fn option_row(
                 } else {
                     theme::text_faint()
                 })
-                .child(if chosen { "\u{25cf}" } else { "\u{25cb}" }),
+                .child(if chosen { on } else { off }),
         )
         .child(
             div()
@@ -495,6 +541,173 @@ fn upstream_body(
         ))
 }
 
+/// The most names a note lists before it says how many more there are.
+const NAMED_PATHS: usize = 3;
+
+/// What the stash takes: the marked files, counted and named, or the whole
+/// working tree.
+fn stash_scope(paths: &Option<Vec<GitPath>>) -> String {
+    match paths {
+        None => "All changes of the working tree go in, staged and unstaged.".to_string(),
+        Some(paths) if paths.is_empty() => "No files chosen.".to_string(),
+        Some(paths) => {
+            let mut names: Vec<&str> = paths
+                .iter()
+                .take(NAMED_PATHS)
+                .map(|path| path.as_str())
+                .collect();
+            if paths.len() > NAMED_PATHS {
+                names.push("\u{2026}");
+            }
+            format!(
+                "{} marked file{} go{} in: {}.",
+                paths.len(),
+                crate::state::plural(paths.len()),
+                if paths.len() == 1 { "es" } else { "" },
+                names.join(", ")
+            )
+        }
+    }
+}
+
+/// The new stash: what goes in, the message, and the switches Git takes —
+/// untracked files, keeping the index, staged changes only.
+fn stash_save_body(
+    dialog: &RefDialog,
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
+    let RefDialog::StashSave {
+        message,
+        paths,
+        untracked,
+        keep_index,
+        staged_only,
+        ..
+    } = dialog
+    else {
+        unreachable!("the stash save dialog")
+    };
+    let (untracked, keep_index, staged_only) = (*untracked, *keep_index, *staged_only);
+    let mut body = div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(note(stash_scope(paths)))
+        .child(field(
+            view,
+            window,
+            cx,
+            RefField::Message,
+            message,
+            "Message (optional)",
+        ))
+        .child(check_row(
+            "ref-stash-untracked",
+            untracked,
+            "Include untracked files",
+            "Files Git has not seen yet go in with the rest.",
+            cx.listener(|view: &mut Workspace, _, _, cx| {
+                view.toggle_stash_option(StashOption::Untracked, cx)
+            }),
+        ))
+        .child(check_row(
+            "ref-stash-keep-index",
+            keep_index,
+            "Keep index",
+            "The staged changes stay staged after the entry is saved.",
+            cx.listener(|view: &mut Workspace, _, _, cx| {
+                view.toggle_stash_option(StashOption::KeepIndex, cx)
+            }),
+        ))
+        .child(check_row(
+            "ref-stash-staged-only",
+            staged_only,
+            "Staged only",
+            "Only the staged changes go in; the unstaged ones stay.",
+            cx.listener(|view: &mut Workspace, _, _, cx| {
+                view.toggle_stash_option(StashOption::StagedOnly, cx)
+            }),
+        ));
+    if keep_index && staged_only {
+        body = body.child(note(STASH_OPTIONS_CLASH));
+    }
+    body
+}
+
+fn stash_rename_body(
+    label: &str,
+    message: &text_input::TextInput,
+    view: &Workspace,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Div {
+    div()
+        .flex_none()
+        .px(px(16.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(note(format!("{label} \u{2192}")))
+        .child(field(
+            view,
+            window,
+            cx,
+            RefField::Message,
+            message,
+            "What the stash holds",
+        ))
+        .child(note(
+            "The entry becomes the newest, stash@{0}; what it holds stays the same.",
+        ))
+}
+
+fn delete_stashes_title(labels: &[String]) -> String {
+    match labels {
+        [] => "Delete stashes?".to_string(),
+        [one] => format!("Delete {one}?"),
+        many => format!("Delete {} stashes?", many.len()),
+    }
+}
+
+/// The entries that will be deleted, one per row, and what there is no way
+/// back from.
+fn delete_stashes_body(labels: &[String]) -> Stateful<Div> {
+    let rows: Vec<_> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            div()
+                .id(("ref-delete-stash", index))
+                .flex_none()
+                .px(px(16.0))
+                .py(px(1.0))
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(theme::text())
+                .child(label.clone())
+        })
+        .collect();
+    div()
+        .id("ref-delete-stash-list")
+        .flex_none()
+        .max_h(px(LIST_HEIGHT))
+        .overflow_y_scroll()
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .children(rows)
+        .child(note(
+            "The commits linger until Git prunes them, but nothing here brings an entry back.",
+        ))
+}
+
 /// What Git said about a tag, once it said anything.
 fn details_body(details: &Option<Result<TagDetails, String>>) -> Div {
     let mut body = div()
@@ -677,6 +890,40 @@ const MONO: &str = if cfg!(target_os = "macos") {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path(name: &str) -> GitPath {
+        GitPath::from_bytes(name.as_bytes())
+    }
+
+    #[test]
+    fn a_stash_names_what_goes_in() {
+        assert_eq!(
+            stash_scope(&None),
+            "All changes of the working tree go in, staged and unstaged."
+        );
+        assert_eq!(
+            stash_scope(&Some(vec![path("a.txt")])),
+            "1 marked file goes in: a.txt."
+        );
+        assert_eq!(
+            stash_scope(&Some(vec![path("a.txt"), path("src/b.rs")])),
+            "2 marked files go in: a.txt, src/b.rs."
+        );
+        assert_eq!(
+            stash_scope(&Some(vec![path("a"), path("b"), path("c"), path("d")])),
+            "4 marked files go in: a, b, c, \u{2026}."
+        );
+        assert_eq!(stash_scope(&Some(Vec::new())), "No files chosen.");
+    }
+
+    #[test]
+    fn a_stash_deletion_is_titled_by_count() {
+        let one = vec!["stash@{0}: WIP on main".to_string()];
+        assert_eq!(delete_stashes_title(&one), "Delete stash@{0}: WIP on main?");
+        let many = vec!["stash@{0}".to_string(), "stash@{1}".to_string()];
+        assert_eq!(delete_stashes_title(&many), "Delete 2 stashes?");
+        assert_eq!(delete_stashes_title(&[]), "Delete stashes?");
+    }
 
     #[test]
     fn a_deletion_is_titled_by_what_and_how_much() {

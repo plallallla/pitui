@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, FontWeight, Hsla, SharedString, Stateful,
-    Window, canvas, div, prelude::*, px, size, uniform_list,
+    Window, canvas, div, prelude::*, px, rgb, size, uniform_list,
 };
 use pitui_core::{EdgeKind, GraphRow, TrackId};
 use pitui_git::desktop::HistoryRow;
@@ -416,6 +416,11 @@ fn render_list(
                     let Some(graph) = session.graph().get(index) else {
                         continue;
                     };
+                    let stash = session
+                        .is_stash_row(&row.oid)
+                        .then(|| session.stash(&row.oid))
+                        .flatten()
+                        .map(|stash| stash.selector.clone());
                     rows.push(commit_row(
                         position,
                         index,
@@ -426,6 +431,7 @@ fn render_list(
                         session.is_merge(index),
                         session.is_collapsed(index),
                         gutter,
+                        stash,
                         end_role(session, index),
                         ends.is_some(),
                         session.is_own_commit(index),
@@ -473,6 +479,8 @@ fn commit_row(
     merge: bool,
     collapsed: bool,
     gutter: Gutter,
+    // `stash@{N}` when the row is a stash entry's commit.
+    stash: Option<String>,
     end: End,
     comparing: bool,
     own: bool,
@@ -518,7 +526,7 @@ fn commit_row(
         ))
         .child(body_cell(has_body))
         .child(subject_cell(&row.subject, is_head))
-        .child(refs_cell(&refs, graph.track, is_head))
+        .child(refs_cell(&refs, graph.track, is_head, stash.as_deref()))
         .child(oid_cell(&row.oid))
         .child(author_cell(&row.author, own))
         .child(date_cell(&row.date))
@@ -678,8 +686,10 @@ fn subject_cell(subject: &str, is_head: bool) -> Div {
 }
 
 /// Ref badges take the color of the lane the commit sits on, so a label can be
-/// matched to its line; the current branch keeps the accent.
-fn refs_cell(refs: &[String], track: TrackId, is_head: bool) -> Div {
+/// matched to its line; the current branch keeps the accent. A stash entry's
+/// `stash@{N}` comes before every ref badge, since it is what tells the entry
+/// apart from the commits around it.
+fn refs_cell(refs: &[String], track: TrackId, is_head: bool, stash: Option<&str>) -> Div {
     div()
         .flex_none()
         .w(px(COLUMN_REFS))
@@ -689,6 +699,7 @@ fn refs_cell(refs: &[String], track: TrackId, is_head: bool) -> Div {
         .items_center()
         .gap_1()
         .overflow_hidden()
+        .children(stash.map(stash_badge))
         .children(
             refs.iter()
                 .take(MAX_REF_BADGES)
@@ -707,6 +718,13 @@ fn refs_cell(refs: &[String], track: TrackId, is_head: bool) -> Div {
             (refs.len() > MAX_REF_BADGES)
                 .then(|| theme::hint(format!("+{}", refs.len() - MAX_REF_BADGES)).flex_none()),
         )
+}
+
+/// The chip of a stash entry's row, in the look of the detached HEAD badge in
+/// the toolbar: a warning tint, because an entry is a commit no branch names
+/// and `git stash` will not keep it forever.
+fn stash_badge(selector: &str) -> Div {
+    theme::badge(selector.to_string(), theme::warning(), rgb(0xf6eedb).into())
 }
 
 fn oid_cell(oid: &pitui_core::CommitHash) -> Div {

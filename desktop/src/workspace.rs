@@ -11,10 +11,10 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity, EntityInputHandler,
-    ExternalPaths, FocusHandle, Focusable, FontWeight, KeyDownEvent, KeyUpEvent, Keystroke, Pixels,
-    Point, RenderImage, ScrollStrategy, Subscription, UTF16Selection, Window,
-    WindowId as NativeWindowId, div, prelude::*, px, rgb,
+    App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity,
+    EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    KeyUpEvent, Keystroke, Pixels, Point, RenderImage, ScrollStrategy, Subscription,
+    UTF16Selection, Window, WindowId as NativeWindowId, div, prelude::*, px, rgb,
 };
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::sync_ops::{PullStrategy, PushError, PushReport};
@@ -53,7 +53,9 @@ use crate::palette::{self, Palette, render_palette};
 use crate::patch_dialog;
 use crate::patches::{self, Destination, ExportRequest};
 use crate::quick_launch::{LaunchId, LaunchItem, Outcome as LaunchOutcome};
-use crate::ref_actions::{RefField, RefJob, count_text, start_label, switch_target, track_text};
+use crate::ref_actions::{
+    RefField, RefJob, StashOption, count_text, start_label, switch_target, track_text,
+};
 use crate::ref_dialog;
 use crate::ref_menu::{self, MenuId, MenuKind, MenuTarget, RefMenu};
 use crate::ref_tree::Sort;
@@ -633,6 +635,18 @@ impl Workspace {
                             view.open_push(Vec::new(), None, window, cx)
                         }),
                     ))
+            }))
+            // The Stash menu drops from its button: what there is to stash,
+            // whether the entries show in the history, and the whole list.
+            .children(self.app.read(cx).session(self.window).map(|_| {
+                theme::button(
+                    "stash",
+                    "Stash \u{25be}",
+                    false,
+                    cx.listener(|view, event: &ClickEvent, _, cx| {
+                        view.open_stashes_menu(event.position(), cx)
+                    }),
+                )
             }))
             .children(self.app.read(cx).session(self.window).map(|_| {
                 theme::button(
@@ -2533,6 +2547,49 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The menu of the stash entry `oid` at the pointer; an entry the session
+    /// does not know — one deleted elsewhere — opens nothing.
+    pub(crate) fn open_stash_menu(
+        &mut self,
+        oid: &CommitHash,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.session(cx).and_then(|session| {
+            let label = session.stash(oid)?.selector.clone();
+            Some(MenuTarget {
+                full_ref: label.clone(),
+                kind: MenuKind::Stash {
+                    oid: oid.clone(),
+                    label,
+                },
+            })
+        }) else {
+            return;
+        };
+        self.ref_menu = Some(RefMenu { target, at });
+        cx.notify();
+    }
+
+    /// The Stash menu of the toolbar at the pointer, over everything: what
+    /// there is to stash, whether the entries show, and the whole list.
+    pub(crate) fn open_stashes_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let target = MenuTarget {
+            full_ref: "Stashes".to_string(),
+            kind: MenuKind::Stashes {
+                has_changes: session.working_tree_count() > 0,
+                marked: session.stash_paths().is_some(),
+                show: session.show_stashes(),
+                count: session.stashes().len(),
+            },
+        };
+        self.ref_menu = Some(RefMenu { target, at });
+        cx.notify();
+    }
+
     pub(crate) fn ref_menu(&self) -> Option<&RefMenu> {
         self.ref_menu.as_ref()
     }
@@ -2659,6 +2716,68 @@ impl Workspace {
                 let name = name.clone();
                 self.open_ref_dialog(window, cx, |app, id, cx| {
                     app.open_tag_details(id, &name, cx)
+                });
+            }
+            (MenuKind::Stash { oid, .. }, MenuId::StashApply) => {
+                let job = RefJob::StashApply { oid: oid.clone() };
+                self.run_ref_job(job, cx);
+            }
+            (MenuKind::Stash { oid, .. }, MenuId::StashPop) => {
+                let job = RefJob::StashPop { oid: oid.clone() };
+                self.run_ref_job(job, cx);
+            }
+            (MenuKind::Stash { oid, .. }, MenuId::Rename) => {
+                let oid = oid.clone();
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_stash_rename(id, &oid, cx)
+                });
+            }
+            (MenuKind::Stash { oid, .. }, MenuId::StashExport) => {
+                let oid = oid.clone();
+                let window_id = self.window;
+                self.with_app(cx, |app, cx| {
+                    app.export_stash(window_id, &oid, Destination::File, cx)
+                });
+            }
+            (MenuKind::Stash { oid, .. }, MenuId::StashCopy) => {
+                let oid = oid.clone();
+                let window_id = self.window;
+                self.with_app(cx, |app, cx| {
+                    app.export_stash(window_id, &oid, Destination::Clipboard, cx)
+                });
+            }
+            (MenuKind::Stash { oid, .. }, MenuId::Delete) => {
+                let oids = vec![oid.clone()];
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_delete_stashes(id, oids, cx)
+                });
+            }
+            (MenuKind::Stashes { .. }, MenuId::StashSave) => {
+                self.open_ref_dialog(window, cx, |app, id, cx| app.open_stash_save(id, None, cx));
+            }
+            (MenuKind::Stashes { .. }, MenuId::StashSaveMarked) => {
+                let paths = self.session(cx).and_then(|session| session.stash_paths());
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_stash_save(id, paths.clone(), cx)
+                });
+            }
+            (MenuKind::Stashes { .. }, MenuId::ToggleStashes) => {
+                let window_id = self.window;
+                self.with_app(cx, |app, cx| app.toggle_show_stashes(window_id, cx));
+            }
+            (MenuKind::Stashes { .. }, MenuId::StashDeleteAll) => {
+                let oids = self
+                    .session(cx)
+                    .map(|session| {
+                        session
+                            .stashes()
+                            .iter()
+                            .map(|stash| stash.oid.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.open_ref_dialog(window, cx, |app, id, cx| {
+                    app.open_delete_stashes(id, oids, cx)
                 });
             }
             _ => {}
@@ -2806,6 +2925,11 @@ impl Workspace {
     pub(crate) fn toggle_ref_branch_track(&mut self, cx: &mut Context<Self>) {
         let window_id = self.window;
         self.with_app(cx, |app, cx| app.toggle_ref_branch_track(window_id, cx));
+    }
+
+    pub(crate) fn toggle_stash_option(&mut self, option: StashOption, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_stash_option(window_id, option, cx));
     }
 
     /// The answer of the dialog as a job, or the sentence under the fields.
@@ -3679,6 +3803,14 @@ impl Workspace {
     pub(crate) fn discard_files(&mut self, cx: &mut Context<Self>) {
         let window = self.window;
         self.with_app(cx, |app, cx| app.discard_files(window, cx));
+    }
+
+    /// Asks what a stash of the marked or selected paths alone is to hold.
+    pub(crate) fn stash_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.session(cx).and_then(|session| session.stash_paths());
+        self.open_ref_dialog(window, cx, move |app, id, cx| {
+            app.open_stash_save(id, paths, cx)
+        });
     }
 
     /// Asks before `path` takes the content of the commit whose details are

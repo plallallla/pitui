@@ -163,6 +163,13 @@ fn header(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
                 cx.listener(|view, _, _, cx| view.untrack_selected(cx)),
             )
         }))
+        .children(session.can_stash_selected().then(|| {
+            details::small_button(
+                "stash-selected",
+                "Stash\u{2026}",
+                cx.listener(|view, _, window, cx| view.stash_selected(window, cx)),
+            )
+        }))
         // Discard asks first; the word is a danger's color because what it
         // throws away is only in the working tree.
         .children(session.can_discard_selected().then(|| {

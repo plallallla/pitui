@@ -1,8 +1,9 @@
 //! The menu a ref row of the sidebar opens on a right click (Control-click on
 //! macOS arrives as one): the commands that fit the kind of ref — a local
-//! branch, a remote-tracking branch or a tag — from the frequent to the rare,
-//! each enabled only where Git would take it. The menu is an overlay over the
-//! whole window at the pointer, closing on a press anywhere outside it.
+//! branch, a remote-tracking branch, a tag or a stash entry — from the
+//! frequent to the rare, each enabled only where Git would take it. The menu
+//! is an overlay over the whole window at the pointer, closing on a press
+//! anywhere outside it.
 //!
 //! Merging, rebasing and pull requests come with their own packages; the menu
 //! lists a command only once its Git side exists.
@@ -10,6 +11,7 @@
 use std::path::PathBuf;
 
 use gpui::{Context, Div, MouseDownEvent, Pixels, Point, Stateful, div, prelude::*, px};
+use pitui_core::CommitHash;
 use pitui_git::desktop::ref_ops::Track;
 
 use crate::state::display_path;
@@ -48,6 +50,23 @@ pub enum MenuKind {
     Tag {
         name: String,
     },
+    /// A stash entry: identified by its commit, since a stash made elsewhere
+    /// moves every number; `label` is its selector as last listed,
+    /// `stash@{2}`, shown as the menu's caption.
+    Stash {
+        oid: CommitHash,
+        label: String,
+    },
+    /// The Stash menu of the toolbar: the whole list. `has_changes` is
+    /// whether the working tree holds anything, `marked` whether files are
+    /// marked for a partial stash, `show` whether the entries are in the
+    /// history, `count` how many there are.
+    Stashes {
+        has_changes: bool,
+        marked: bool,
+        show: bool,
+        count: usize,
+    },
 }
 
 /// One command of the menu.
@@ -80,6 +99,20 @@ pub enum MenuId {
     NewBranch,
     NewTag,
     TagDetails,
+    /// Apply the stash entry, keeping it.
+    StashApply,
+    /// Apply the stash entry and drop it.
+    StashPop,
+    StashExport,
+    StashCopy,
+    /// The save dialog over the whole working tree.
+    StashSave,
+    /// The save dialog over the marked files alone.
+    StashSaveMarked,
+    /// Whether the entries sit in the history; the list is asked for again.
+    ToggleStashes,
+    /// The delete dialog over every entry.
+    StashDeleteAll,
 }
 
 impl MenuId {
@@ -113,6 +146,7 @@ impl MenuItem {
 const CURRENT: &str = "the current branch";
 const ELSEWHERE: &str = "checked out in another worktree";
 const UP_TO_DATE: &str = "up to date";
+const NO_STASHES: &str = "no stashes";
 
 /// The commands for the ref, frequent first; the ones Git would refuse are
 /// listed greyed with the reason, so the menu never hides why.
@@ -192,6 +226,44 @@ pub fn menu_items(target: &MenuTarget) -> Vec<MenuItem> {
             MenuId::Push.item("Push tag\u{2026}"),
             MenuId::Delete.item("Delete").danger(),
         ],
+        // Every entry takes every command: Git refuses an apply that would
+        // overwrite local changes, and the failure lands as the message that
+        // keeps the entry.
+        MenuKind::Stash { .. } => vec![
+            MenuId::StashApply.item("Apply"),
+            MenuId::StashPop.item("Pop"),
+            MenuId::Rename.item("Rename\u{2026}"),
+            MenuId::StashExport.item("Export patch\u{2026}"),
+            MenuId::StashCopy.item("Copy patch"),
+            MenuId::Delete.item("Delete stash").danger(),
+        ],
+        MenuKind::Stashes {
+            has_changes,
+            marked,
+            show,
+            count,
+        } => {
+            let nothing = (*count == 0).then_some(NO_STASHES);
+            vec![
+                MenuId::StashSave
+                    .item("Stash All Changes\u{2026}")
+                    .greyed_if(!has_changes, "nothing to stash"),
+                MenuId::StashSaveMarked
+                    .item("Stash Marked Files\u{2026}")
+                    .greyed_if(!marked, "no files marked"),
+                MenuId::ToggleStashes
+                    .item(if *show {
+                        "Hide Stashes in History"
+                    } else {
+                        "Show Stashes in History"
+                    })
+                    .greyed_if(nothing.is_some(), NO_STASHES),
+                MenuId::StashDeleteAll
+                    .item("Delete All Stashes\u{2026}")
+                    .greyed_if(nothing.is_some(), NO_STASHES)
+                    .danger(),
+            ]
+        }
     }
 }
 
@@ -497,6 +569,78 @@ mod tests {
         );
         assert!(items.iter().all(|item| item.enabled()));
         assert!(items[2].danger);
+    }
+
+    #[test]
+    fn a_stash_entry_is_applied_popped_renamed_exported_and_deleted() {
+        let target = MenuTarget {
+            full_ref: "stash@{1}".to_string(),
+            kind: MenuKind::Stash {
+                oid: CommitHash("0123456789abcdef0123456789abcdef01234567".to_string()),
+                label: "stash@{1}".to_string(),
+            },
+        };
+        assert_eq!(
+            ids(&target),
+            [
+                (MenuId::StashApply, true),
+                (MenuId::StashPop, true),
+                (MenuId::Rename, true),
+                (MenuId::StashExport, true),
+                (MenuId::StashCopy, true),
+                (MenuId::Delete, true)
+            ]
+        );
+        let items = menu_items(&target);
+        assert_eq!(items[1].label, "Pop");
+        assert_eq!(items[5].label, "Delete stash");
+        assert!(items[5].danger);
+    }
+
+    #[test]
+    fn the_stash_menu_saves_whole_or_marked_and_greys_what_has_nothing_to_do() {
+        let list = |has_changes: bool, marked: bool, show: bool, count: usize| MenuTarget {
+            full_ref: "Stashes".to_string(),
+            kind: MenuKind::Stashes {
+                has_changes,
+                marked,
+                show,
+                count,
+            },
+        };
+        let full = list(true, true, true, 2);
+        assert_eq!(
+            ids(&full),
+            [
+                (MenuId::StashSave, true),
+                (MenuId::StashSaveMarked, true),
+                (MenuId::ToggleStashes, true),
+                (MenuId::StashDeleteAll, true)
+            ]
+        );
+        let items = menu_items(&full);
+        assert_eq!(items[0].label, "Stash All Changes\u{2026}");
+        assert_eq!(items[1].label, "Stash Marked Files\u{2026}");
+        assert_eq!(items[2].label, "Hide Stashes in History");
+        assert_eq!(items[3].label, "Delete All Stashes\u{2026}");
+        assert!(items[3].danger);
+
+        let empty = list(false, false, false, 0);
+        assert_eq!(
+            ids(&empty),
+            [
+                (MenuId::StashSave, false),
+                (MenuId::StashSaveMarked, false),
+                (MenuId::ToggleStashes, false),
+                (MenuId::StashDeleteAll, false)
+            ]
+        );
+        let items = menu_items(&empty);
+        assert_eq!(items[0].reason, Some("nothing to stash"));
+        assert_eq!(items[1].reason, Some("no files marked"));
+        assert_eq!(items[2].reason, Some(NO_STASHES));
+        assert_eq!(items[2].label, "Show Stashes in History");
+        assert_eq!(items[3].reason, Some(NO_STASHES));
     }
 
     #[test]
