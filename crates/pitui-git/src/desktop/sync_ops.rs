@@ -343,6 +343,20 @@ fn prepare_push(
     let mut args: Vec<OsString> = vec![
         "-c".into(),
         "credential.interactive=never".into(),
+        // The report carries Git's hints, and Git prints each of them only
+        // when its own advice switch and the push-update switch are both on;
+        // a configuration that silences them for the terminal would leave
+        // the report without them.
+        "-c".into(),
+        "advice.pushUpdateRejected=true".into(),
+        "-c".into(),
+        "advice.pushNonFFCurrent=true".into(),
+        "-c".into(),
+        "advice.pushFetchFirst=true".into(),
+        "-c".into(),
+        "advice.pushNeedsForce=true".into(),
+        "-c".into(),
+        "advice.pushRefNeedsUpdate=true".into(),
         "push".into(),
         "--porcelain".into(),
     ];
