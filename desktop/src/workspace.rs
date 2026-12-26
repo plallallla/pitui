@@ -34,6 +34,8 @@ use crate::activity::{ActivityId, ActivityState};
 use crate::activity_jobs::{SyncJob, SyncLanded, SyncRequest};
 use crate::activity_panel;
 use crate::app_state::{AppState, TabItem};
+use crate::blame_state::BlameSubject;
+use crate::blame_view;
 use crate::changes::render_changes;
 use crate::commit_editor::Editor;
 use crate::confirm_dialog;
@@ -42,17 +44,19 @@ use crate::diff_view::{self, DiffAction, DiffScrolls, wrap_columns};
 use crate::file_tree::FileRow;
 use crate::git_io;
 use crate::history::render_history;
+use crate::history_page;
+use crate::history_state::HistorySubject;
 use crate::image_state::ImageMode;
 use crate::image_view::to_render_image;
 use crate::keys::{
-    ApplyPatch, BisectBad, BisectGood, BisectSkip, Clone, CloseTab, Commit, CommitAndPush,
-    ConfirmGo, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus, CycleFocusBack,
-    CycleLayout, Escape, ExportPatch, Fetch, FetchAll, Find, FindNext, FindPrev, FoldAll,
-    FoldMerge, GoBack, GoForward, GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenManager,
-    OpenRepository, OpenReviewWindow, PastePatch, PreviousTab, Pull, Push, QuickBranch,
-    QuickLaunch, Quit, Refresh, ReopenTab, SelectNext, SelectPrev, ShowActivity, ShowRemotes,
-    ShowSearch, StageLines, SwapCompareEnds, ToggleDetails, ToggleReflog, ToggleStage, UnfoldAll,
-    UnfoldMerge, UnstageLines,
+    ApplyPatch, BisectBad, BisectGood, BisectSkip, BlameJumpNext, BlameJumpPrev, BlameOlder, Clone,
+    CloseTab, Commit, CommitAndPush, ConfirmGo, CopyAuthor, CopyMessage, CopyOid, CopySubject,
+    CycleFocus, CycleFocusBack, CycleLayout, Escape, ExportPatch, Fetch, FetchAll, Find, FindNext,
+    FindPrev, FoldAll, FoldMerge, GoBack, GoForward, GoToParent, HunkNext, NewTab, NewWindow,
+    NextTab, OpenManager, OpenRepository, OpenReviewWindow, PastePatch, PreviousTab, Pull, Push,
+    QuickBranch, QuickLaunch, Quit, Refresh, ReopenTab, SelectNext, SelectPrev, ShowActivity,
+    ShowRemotes, ShowSearch, ShowStats, StageLines, SwapCompareEnds, ToggleDetails, ToggleReflog,
+    ToggleStage, UnfoldAll, UnfoldMerge, UnstageLines,
 };
 use crate::merge_dialogs::{MergeOption, RebaseOption};
 use crate::merge_editor::Choice;
@@ -75,6 +79,8 @@ use crate::search_page::render_search;
 use crate::search_state::{SearchEdit, SearchField};
 use crate::sidebar::render_sidebar;
 use crate::state::{DetailsPage, IgnoreEdit, IgnoreKind, Pane, RefEdit, Session};
+use crate::stats_page;
+use crate::stats_state::{StatsOver, StatsSpan};
 use crate::sync_dialog::{render_pull_dialog, render_push_dialog};
 use crate::sync_dialogs::{
     PullDraft, PushDraft, SyncPhase, ahead_text, behind_text, candidates, remote_of,
@@ -172,6 +178,9 @@ pub struct Workspace {
     /// The results list of the search pane, kept on screen while the
     /// selection moves with the keyboard.
     search_scroll: gpui::UniformListScrollHandle,
+    /// The rows of the file history page and the lines of the blame page.
+    history_scroll: gpui::UniformListScrollHandle,
+    blame_scroll: gpui::UniformListScrollHandle,
     /// Whether the Recent menu of the search form is open. Purely a view
     /// concern: the searches it lists belong to the session.
     search_menu_open: bool,
@@ -185,6 +194,9 @@ pub struct Workspace {
     /// Bounds of the history column, measured at paint time: the layout
     /// decision needs its width before the details are arranged.
     column_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The bounds of the statistics page's body, read one frame late for the
+    /// treemap's layout.
+    page_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Bounds of the list/divider/details container, for the splitter drag.
     split_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Bounds of the patch column as last painted, for the wrap budget.
@@ -288,10 +300,13 @@ impl Workspace {
             activity_open: false,
             activity_expanded: None,
             search_scroll: gpui::UniformListScrollHandle::new(),
+            history_scroll: gpui::UniformListScrollHandle::new(),
+            blame_scroll: gpui::UniformListScrollHandle::new(),
             search_menu_open: false,
             search_recent_bounds: Rc::new(Cell::new(None)),
             list_focus_pending: false,
             column_bounds: Rc::new(Cell::new(None)),
+            page_bounds: Rc::new(Cell::new(None)),
             split_bounds: Rc::new(Cell::new(None)),
             diff_bounds: Rc::new(Cell::new(None)),
             ignore_button_bounds: Rc::new(Cell::new(None)),
@@ -398,6 +413,16 @@ impl Workspace {
         self.search_scroll.clone()
     }
 
+    /// Scroll handle of the file history page's rows.
+    pub(crate) fn history_scroll_handle(&self) -> gpui::UniformListScrollHandle {
+        self.history_scroll.clone()
+    }
+
+    /// Scroll handle of the blame page's lines.
+    pub(crate) fn blame_scroll_handle(&self) -> gpui::UniformListScrollHandle {
+        self.blame_scroll.clone()
+    }
+
     /// Whether the Recent menu of the search form is open.
     pub(crate) fn search_menu_open(&self) -> bool {
         self.search_menu_open
@@ -481,6 +506,15 @@ impl Workspace {
     /// or prepaint listener keeps a clone.
     pub(crate) fn column_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
         self.column_bounds.clone()
+    }
+
+    /// The bounds the statistics page's body had on the previous frame.
+    pub(crate) fn page_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.page_bounds.get()
+    }
+
+    pub(crate) fn page_bounds_cell(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.page_bounds.clone()
     }
 
     /// Bounds of the list/divider/details container as last painted.
@@ -2514,6 +2548,7 @@ impl Workspace {
             "LocalChanges" => self.open_pane(Pane::Changes, window, cx),
             "ShowConflicts" => self.show_conflicts(window, cx),
             "ShowSearch" => self.open_pane(Pane::Search, window, cx),
+            "ShowStats" => self.open_stats(window, cx),
             "ToggleDetails" => self.toggle_details(cx),
             "Find" => self.open_find(window, cx),
             "OpenManager" => self.open_manager(cx),
@@ -2521,8 +2556,18 @@ impl Workspace {
             "CycleLayout" => self.cycle_layout(cx),
             "PreviousTab" => self.cycle_tab(-1, cx),
             "NextTab" => self.cycle_tab(1, cx),
-            "GoBack" => self.go_back(cx),
-            "GoForward" => self.go_forward(cx),
+            "GoBack" => match self.session(cx).map(|session| session.pane) {
+                Some(Pane::Blame) => self.blame_back(cx),
+                Some(Pane::FileHistory) => self.close_page(window, cx),
+                _ => self.go_back(cx),
+            },
+            "GoForward" => match self.session(cx).map(|session| session.pane) {
+                Some(Pane::Blame) => self.blame_forward(cx),
+                _ => self.go_forward(cx),
+            },
+            "BlameOlder" => self.blame_older(cx),
+            "BlameJumpNext" => self.jump_blame_block(1, cx),
+            "BlameJumpPrev" => self.jump_blame_block(-1, cx),
             "CopyOid" => self.copy_oid(cx),
             "CopySubject" => self.copy_subject(cx),
             "CopyMessage" => self.copy_message(cx),
@@ -2558,7 +2603,7 @@ impl Workspace {
     /// Shows `pane` and puts the focus in its list, where the arrows work.
     fn open_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         self.show_pane(pane, cx);
-        let list = if pane == Pane::Search {
+        let list = if matches!(pane, Pane::Search | Pane::FileHistory | Pane::Blame) {
             self.results_focus()
         } else {
             self.list_focus()
@@ -3848,6 +3893,162 @@ impl Workspace {
         }
     }
 
+    // File history, blame and statistics pages -----------------------------
+
+    /// Lists the history of a file, a directory or a range of lines of a
+    /// file in place of the commit list; Escape returns to the pane before.
+    pub(crate) fn open_file_history(&mut self, subject: HistorySubject, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.open_file_history(window_id, subject, cx));
+        self.reveal_history_row(cx);
+    }
+
+    /// Shows the blame of a file in place of the commit list.
+    pub(crate) fn open_blame(&mut self, subject: BlameSubject, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.open_blame(window_id, subject, cx));
+        self.reveal_blame_line(cx);
+    }
+
+    /// Shows the statistics page in place of the commit list.
+    pub(crate) fn open_stats(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.open_stats(window_id, cx));
+        self.results_focus.focus(_window, cx);
+    }
+
+    /// Leaves the page on screen for the pane it was opened from.
+    pub(crate) fn close_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.close_page(window_id, cx));
+        if let Some(pane) = self.session(cx).map(|session| session.pane) {
+            self.open_pane(pane, window, cx);
+        }
+    }
+
+    fn reveal_history_row(&self, cx: &App) {
+        if let Some(index) = self
+            .session(cx)
+            .and_then(|session| session.file_history().selected())
+        {
+            self.history_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        }
+    }
+
+    fn reveal_blame_line(&self, cx: &App) {
+        if let Some(index) = self
+            .session(cx)
+            .and_then(|session| session.blame().selected())
+        {
+            self.blame_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        }
+    }
+
+    pub(crate) fn select_history_index(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.select_history_index(window_id, index, cx));
+        self.reveal_history_row(cx);
+    }
+
+    /// ⌘/Ctrl-click on the row at `index`: an end of the page's comparison.
+    pub(crate) fn toggle_history_end(&mut self, index: usize, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_history_end(window_id, index, cx));
+    }
+
+    pub(crate) fn swap_history_ends(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.swap_history_ends(window_id, cx));
+    }
+
+    /// Drops the comparison of the page; the selected row's details return.
+    pub(crate) fn clear_history_compare(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.clear_history_compare(window_id, cx));
+    }
+
+    pub(crate) fn select_blame_index(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.select_blame_index(window_id, index, cx));
+        self.reveal_blame_line(cx);
+    }
+
+    pub(crate) fn jump_blame_block(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.jump_blame_block(window_id, delta, cx));
+        self.reveal_blame_line(cx);
+    }
+
+    pub(crate) fn select_blame_commit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.select_blame_commit(window_id, index, cx));
+        self.reveal_blame_line(cx);
+    }
+
+    pub(crate) fn set_blame_ignore_whitespace(&mut self, on: bool, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.set_blame_ignore_whitespace(window_id, on, cx)
+        });
+    }
+
+    pub(crate) fn set_blame_detect_movement(&mut self, on: bool, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.set_blame_detect_movement(window_id, on, cx)
+        });
+    }
+
+    pub(crate) fn toggle_blame_ignore(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.toggle_blame_ignore(window_id, cx));
+    }
+
+    pub(crate) fn blame_older(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.blame_older(window_id, cx));
+        self.reveal_blame_line(cx);
+    }
+
+    pub(crate) fn blame_back(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.blame_back(window_id, cx));
+        self.reveal_blame_line(cx);
+    }
+
+    pub(crate) fn blame_forward(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.blame_forward(window_id, cx));
+        self.reveal_blame_line(cx);
+    }
+
+    pub(crate) fn set_stats_over(&mut self, over: StatsOver, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.set_stats_over(window_id, over, cx));
+    }
+
+    pub(crate) fn set_stats_span(&mut self, span: StatsSpan, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.set_stats_span(window_id, span, cx));
+    }
+
+    pub(crate) fn refresh_stats(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.refresh_stats(window_id, cx));
+    }
+
+    pub(crate) fn zoom_heat_into(&mut self, path: String, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.zoom_heat_into(window_id, path, cx));
+    }
+
+    pub(crate) fn zoom_heat_out(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.zoom_heat_out(window_id, cx));
+    }
+
     /// Switches the scope of the next search between the history of HEAD
     /// and every branch.
     pub(crate) fn set_search_all_branches(&mut self, all_branches: bool, cx: &mut Context<Self>) {
@@ -4004,7 +4205,7 @@ impl Workspace {
     ) {
         let session = self.session(cx);
         let pane = session.map(|session| session.pane);
-        let in_search = pane == Some(Pane::Search);
+        let in_search = matches!(pane, Some(Pane::Search | Pane::FileHistory | Pane::Blame));
         let in_changes = pane == Some(Pane::Changes);
         let patch_shown = session.is_some_and(|session| {
             session.pane == Pane::Changes || session.details_page() == DetailsPage::Changes
@@ -4017,13 +4218,17 @@ impl Workspace {
         // Tab inside it steps between the fields themselves.
         let form_stop = stops.len();
         let in_form = in_search
+            && pane == Some(Pane::Search)
             && self
                 .search_focus
                 .iter()
                 .any(|focus| focus.is_focused(window));
         if in_search {
-            let field = session.map_or(SearchField::Message, |session| session.search().focus());
-            stops.push(self.search_focus(field));
+            if pane == Some(Pane::Search) {
+                let field =
+                    session.map_or(SearchField::Message, |session| session.search().focus());
+                stops.push(self.search_focus(field));
+            }
             stops.push(self.results_focus.clone());
         } else {
             stops.push(self.list_focus.clone());
@@ -4240,6 +4445,9 @@ impl Workspace {
             DiffAction::StageLines => self.stage_lines(cx),
             DiffAction::UnstageLines => self.unstage_lines(cx),
             DiffAction::DiscardLines => self.discard_lines(cx),
+            DiffAction::HistoryOfLines { side } => self.history_of_lines(side, cx),
+            DiffAction::CopyPath { absolute } => self.copy_file_path(absolute, cx),
+            DiffAction::SaveCopy => self.save_file_copy(cx),
             DiffAction::ClearSelection => self.clear_selection(cx),
             DiffAction::ImageMode(mode) => self.set_image_mode(mode, cx),
             DiffAction::Swipe { fraction } => self.set_image_swipe(fraction, cx),
@@ -4578,6 +4786,48 @@ impl Workspace {
         self.with_app(cx, |app, cx| app.discard_lines(window, cx));
     }
 
+    /// Puts the path of the file on screen on the clipboard, relative to the
+    /// repository or absolute.
+    pub(crate) fn copy_file_path(&mut self, absolute: bool, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.copy_file_path(window_id, absolute, cx));
+    }
+
+    /// Asks where to save a copy of the file on screen as a commit holds it.
+    pub(crate) fn save_file_copy(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.save_file_copy(window_id, cx));
+    }
+
+    /// Lists the history of the lines chosen on `side` of the patch on
+    /// screen, read at the end that side shows: the commit before or the
+    /// commit whose details are shown, and `HEAD` for the index or the
+    /// working tree, whose own content no history reads.
+    pub(crate) fn history_of_lines(&mut self, side: usize, cx: &mut Context<Self>) {
+        let subject = self.session(cx).and_then(|session| {
+            let (start, end) = session.selection().line_range(session.diff(), side)?;
+            let path = session
+                .selected_entry()
+                .map(|(_, entry)| entry.path.clone())?;
+            let commit = |end: &pitui_git::desktop::DiffEnd| match end {
+                pitui_git::desktop::DiffEnd::Commit(oid) => Some(oid.clone()),
+                _ => None,
+            };
+            let from = session
+                .diff_ends()
+                .and_then(|(base, target)| commit(if side == 0 { &base } else { &target }));
+            Some(HistorySubject::Lines {
+                path,
+                from,
+                start,
+                end,
+            })
+        });
+        if let Some(subject) = subject {
+            self.open_file_history(subject, cx);
+        }
+    }
+
     /// Stages, unstages or asks before discarding every change line of `hunk`.
     pub(crate) fn act_on_hunk(&mut self, hunk: usize, side: SelectionSide, cx: &mut Context<Self>) {
         let window = self.window;
@@ -4643,6 +4893,10 @@ impl Workspace {
                 .map(|session| diff_view::LineSelections {
                     chosen: session.selection().clone(),
                     ops: session.line_ops(),
+                    history: [
+                        session.selection().line_range(session.diff(), 0),
+                        session.selection().line_range(session.diff(), 1),
+                    ],
                 })
                 .unwrap_or_default()
         })
@@ -5359,6 +5613,16 @@ impl Render for Workspace {
                     Pane::History => render_history(self, session, window, cx).into_any_element(),
                     Pane::Changes => render_changes(self, session, window, cx).into_any_element(),
                     Pane::Search => render_search(self, session, window, cx).into_any_element(),
+                    Pane::FileHistory => {
+                        history_page::render_history_page(self, session, window, cx)
+                            .into_any_element()
+                    }
+                    Pane::Blame => {
+                        blame_view::render_blame_page(self, session, window, cx).into_any_element()
+                    }
+                    Pane::Stats => {
+                        stats_page::render_stats_page(self, session, window, cx).into_any_element()
+                    }
                 },
                 None => self.render_empty(cx).into_any_element(),
             };
@@ -5430,6 +5694,10 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|view, _: &ShowSearch, _, cx| view.show_pane(Pane::Search, cx)))
+            .on_action(cx.listener(|view, _: &ShowStats, window, cx| view.open_stats(window, cx)))
+            .on_action(cx.listener(|view, _: &BlameOlder, _, cx| view.blame_older(cx)))
+            .on_action(cx.listener(|view, _: &BlameJumpNext, _, cx| view.jump_blame_block(1, cx)))
+            .on_action(cx.listener(|view, _: &BlameJumpPrev, _, cx| view.jump_blame_block(-1, cx)))
             .on_action(cx.listener(|view, _: &CopyOid, _, cx| view.copy_oid(cx)))
             .on_action(cx.listener(|view, _: &CopySubject, _, cx| view.copy_subject(cx)))
             .on_action(cx.listener(|view, _: &CopyMessage, _, cx| view.copy_message(cx)))

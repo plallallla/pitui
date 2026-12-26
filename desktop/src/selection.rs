@@ -127,6 +127,35 @@ impl Selection {
         LineSelection { hunks }
     }
 
+    /// The range of file lines the chosen cells cover on `side` (`0` the old
+    /// file, `1` the new one), 1-based and inclusive: the lowest and the
+    /// highest number the chosen cells of that side carry. A side nothing
+    /// chosen shows — every chosen line deleted, for the new side — gives
+    /// `None`.
+    pub fn line_range(&self, diff: &DiffView, side: usize) -> Option<(u32, u32)> {
+        let mut range: Option<(u32, u32)> = None;
+        for row in diff.rows() {
+            for (cell, line) in [Some(&row.left), row.right.as_ref()]
+                .into_iter()
+                .zip(row.lines)
+            {
+                let (Some(cell), Some(line)) = (cell, line) else {
+                    continue;
+                };
+                if !self.contains(row.hunk, line) {
+                    continue;
+                }
+                if let Some(number) = cell.numbers[side] {
+                    range = Some(match range {
+                        Some((start, end)) => (start.min(number), end.max(number)),
+                        None => (number, number),
+                    });
+                }
+            }
+        }
+        range
+    }
+
     /// How many hunks something is selected in.
     pub fn hunks(&self) -> usize {
         self.to_line_selection().hunks.len()
@@ -486,6 +515,23 @@ mod tests {
         // The paired row shows the deletion on the left and the addition on the
         // right, so a range over it names both.
         assert_eq!(range_between(&diff, 0, 3), vec![(0, 1), (0, 2)]);
+    }
+
+    #[test]
+    fn line_range_names_the_file_lines_chosen_on_each_side() {
+        let diff = shown("src/main.rs", ChangeKind::Modified, &modification());
+        let mut chosen = Selection::default();
+        chosen.extend_to(vec![(0, 1), (0, 2)]);
+        assert_eq!(chosen.line_range(&diff, 0), Some((2, 2)), "the deletion");
+        assert_eq!(chosen.line_range(&diff, 1), Some((2, 2)), "the addition");
+        chosen.clear();
+        chosen.set_only(0, 2);
+        assert_eq!(
+            chosen.line_range(&diff, 0),
+            None,
+            "nothing chosen shows on the old side"
+        );
+        assert_eq!(chosen.line_range(&diff, 1), Some((2, 2)));
     }
 
     #[test]

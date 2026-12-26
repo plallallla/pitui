@@ -35,12 +35,16 @@ use pitui_git::desktop::{
     select::{HunkSelection, LineSelection, SelectionError, SelectionRequest, SelectionSide},
 };
 
+use crate::blame_state::{BlameJob, BlameRequest, BlameState, BlameSubject, Older};
 use crate::commit_editor::Editor;
 use crate::confirm::{ConfirmKind, Confirmation};
 use crate::conflict_editor::ConflictEditor;
 use crate::diff_state::{DiffOptions, DiffTarget, DiffView, PatchRequest};
 use crate::file_tree::{FileEntry, FileGroup, FileTree};
 use crate::git_io::{MergeFileRead, RefFailure, WriteFailure, WriteOutcome};
+use crate::history_state::{
+    HistoryAnswer, HistoryJob, HistoryPageRequest, HistoryState, HistorySubject,
+};
 use crate::image_state::{CompositeParts, ImageLoad, ImageMode, ImageRequest, ImageView, Layers};
 use crate::merge_dialogs::{MergeDraft, MergeOption, RebaseDraft, RebaseOption};
 use crate::merge_editor::Choice;
@@ -55,8 +59,11 @@ use crate::ref_actions::{
 use crate::ref_tree::RefTree;
 use crate::search_state::{SearchEdit, SearchRequest, SearchState};
 use crate::selection::{self, Selection};
+use crate::stats_state::{StatsJob, StatsOver, StatsRequest, StatsSpan, StatsState};
 use crate::text_input::{Key, TextInput};
 use crate::todo_dialogs::{TodoDraft, TodoEdit, TodoOption, TodoPreset};
+use pitui_git::desktop::blame_ops::Blame;
+use pitui_git::desktop::stats_ops::Stats;
 
 /// Rows fetched per history request.
 pub const HISTORY_PAGE: usize = 200;
@@ -86,6 +93,13 @@ pub enum Pane {
     /// The commit search: its form, the hits and the details of the one
     /// selected.
     Search,
+    /// The history of one path — a file, a directory or a range of lines — in
+    /// place of the commit list, with the commit selected in the details.
+    FileHistory,
+    /// The blame of one file in place of the patch.
+    Blame,
+    /// The statistics of the repository in place of the patch.
+    Stats,
 }
 
 /// Which page the details pane of a commit shows: the commit itself, or the
@@ -643,6 +657,15 @@ pub struct Session {
     reflog_sequence: u64,
     /// The commit search pane: its form, the hits and the one selected.
     search: SearchState,
+    /// The file history page: the path, the commits and the one selected.
+    history: HistoryState,
+    /// The blame page: the file, its lines, the options and the trail.
+    blame: BlameState,
+    /// The statistics page: the span, the scope and the answer.
+    stats: StatsState,
+    /// The pane the file history, the blame and the statistics pages return
+    /// to, the one they were opened from.
+    return_to: Pane,
     /// The commit the notice offers to make the starting point of the history:
     /// one a search or a branch located outside the loaded commits.
     scope_offer: Option<CommitHash>,
@@ -755,6 +778,10 @@ impl Session {
             reflog_selected: None,
             reflog_sequence: 0,
             search: SearchState::default(),
+            history: HistoryState::default(),
+            blame: BlameState::default(),
+            stats: StatsState::default(),
+            return_to: Pane::Changes,
             scope_offer: None,
             commit: CommitState::default(),
             ref_dialog: None,
@@ -877,6 +904,14 @@ impl Session {
         // Hits name commits of the repository they were found in, and so does
         // the search in flight; the form goes with them.
         self.search = SearchState::default();
+        // The pages name paths and commits of the repository they were opened
+        // in, and the Git of their requests in flight is stopped with them.
+        self.history.close();
+        self.blame.close();
+        self.stats = StatsState::default();
+        if matches!(self.pane, Pane::FileHistory | Pane::Blame) {
+            self.pane = self.return_to;
+        }
         self.ref_filter.clear();
         self.scope_offer = None;
         self.clear_details();
@@ -1673,8 +1708,12 @@ impl Session {
     }
 
     /// The ends of the comparison on screen as `(base, target)` history
-    /// indices, in the order the user picked them.
+    /// indices, in the order the user picked them; the file history page's
+    /// own while it is on screen.
     pub fn compare_ends(&self) -> Option<(usize, usize)> {
+        if self.pane == Pane::FileHistory {
+            return self.history.compare_ends();
+        }
         self.ends.map(|[base, target]| (base, target))
     }
 
@@ -1784,6 +1823,10 @@ impl Session {
     /// Trades the two ends, so the comparison runs the other way. The selection
     /// stays where it is.
     pub fn swap_ends(&mut self) -> bool {
+        if self.pane == Pane::FileHistory {
+            let changed = self.history.swap_ends();
+            return self.page_compare_changed(changed);
+        }
         let Some(ends) = self.ends.as_mut() else {
             return false;
         };
@@ -1793,34 +1836,64 @@ impl Session {
     }
 
     pub fn clear_compare(&mut self) -> bool {
+        if self.pane == Pane::FileHistory {
+            let changed = self.history.clear_compare();
+            return self.page_compare_changed(changed);
+        }
         self.clear_comparison();
         self.ends.take().is_some()
     }
 
-    /// The comparison on screen, once Git has answered for its current ends.
+    /// The comparison on screen, once Git has answered for its current ends;
+    /// the file history page's own while it is on screen.
     pub fn comparison(&self) -> Option<&Comparison> {
+        if self.pane == Pane::FileHistory {
+            return self.history.comparison();
+        }
         self.comparison.as_ref()
     }
 
     pub fn comparison_failure(&self) -> Option<&str> {
+        if self.pane == Pane::FileHistory {
+            return self.history.comparison_failure();
+        }
         self.comparison_failure.as_deref()
     }
 
     /// Whether a comparison for the current ends is in flight.
     pub fn comparison_pending(&self) -> bool {
+        if self.pane == Pane::FileHistory {
+            return self.history.comparison_pending();
+        }
         self.comparison_request.is_some()
     }
 
     /// The ends of the comparison as commit ids, `(base, target)`.
     pub fn compare_end_oids(&self) -> Option<(CommitHash, CommitHash)> {
+        if self.pane == Pane::FileHistory {
+            return self.history.end_oids();
+        }
         let [base, target] = self.end_oids()?;
         Some((base, target))
     }
 
+    /// Whether the file history page's picks just changed, and the column
+    /// lists the files of the comparison or of the row selected now.
+    fn page_compare_changed(&mut self, changed: bool) -> bool {
+        if changed {
+            self.refresh_files();
+        }
+        changed
+    }
+
     /// Describes the comparison to run for the current ends; `None` without a
     /// comparison, while its request is already in flight or once its files are
-    /// on screen. A failed comparison is asked for again.
+    /// on screen. A failed comparison is asked for again. The file history
+    /// page runs its own through [`Self::begin_history_comparison`].
     pub fn begin_comparison(&mut self) -> Option<ComparisonRequest> {
+        if self.pane == Pane::FileHistory {
+            return None;
+        }
         if self.comparison_request.is_some() || self.comparison.is_some() {
             return None;
         }
@@ -2100,13 +2173,21 @@ impl Session {
             Pane::Changes => self.worktree_ends(),
             // A hit shows its own patch, never a comparison's: the comparison
             // belongs to the history pane it was picked in.
-            Pane::Search => self.commit_ends(),
+            Pane::Search | Pane::Blame => self.commit_ends(),
+            Pane::FileHistory => {
+                if let Some(comparison) = self.history.comparison() {
+                    return Some((comparison.base.clone(), comparison.target.clone()));
+                }
+                self.commit_ends()
+            }
             Pane::History => {
                 if let Some(comparison) = &self.comparison {
                     return Some((comparison.base.clone(), comparison.target.clone()));
                 }
                 self.commit_ends()
             }
+            // The page shows no patch.
+            Pane::Stats => None,
         }
     }
 
@@ -2150,7 +2231,29 @@ impl Session {
             Pane::Changes => self.worktree_groups(),
             // The details on screen are the hit's own; a comparison picked in
             // the history pane lists nothing here.
-            Pane::Search => self.commit_groups(),
+            Pane::Search | Pane::Blame => self.commit_groups(),
+            // The page's comparison lists only the files under its path.
+            Pane::FileHistory => {
+                if let Some(comparison) = self.history.comparison() {
+                    let files = self.history.comparison_files().unwrap_or_default();
+                    return vec![FileGroup {
+                        label: format!(
+                            "{}…{}",
+                            end_label(&comparison.base),
+                            end_label(&comparison.target)
+                        ),
+                        entries: files
+                            .into_iter()
+                            .map(|file| FileEntry {
+                                path: file.path.clone(),
+                                old_path: file.old_path.clone(),
+                                kind: file.kind,
+                            })
+                            .collect(),
+                    }];
+                }
+                self.commit_groups()
+            }
             Pane::History => {
                 if let Some(comparison) = &self.comparison {
                     return vec![FileGroup {
@@ -2172,6 +2275,8 @@ impl Session {
                 }
                 self.commit_groups()
             }
+            // The page lists no files.
+            Pane::Stats => Vec::new(),
         }
     }
 
@@ -2580,7 +2685,16 @@ impl Session {
             Pane::History if self.reflog_open => {
                 self.reflog_selected_entry().map(|entry| entry.oid.clone())
             }
+            // The history page shows the commit of its selected row; the blame
+            // page the commit behind its selected line.
+            Pane::FileHistory => self.history.selected_oid().cloned(),
+            Pane::Blame => self
+                .blame
+                .selected_commit()
+                .map(|commit| commit.oid.clone()),
             Pane::History | Pane::Changes => self.selected_oid().cloned(),
+            // The page shows no commit.
+            Pane::Stats => None,
         }
     }
 
@@ -2680,9 +2794,395 @@ impl Session {
         true
     }
 
+    // File history, blame and statistics ---------------------------------------
+
+    /// The file history page: its path, its commits and the one selected.
+    pub fn file_history(&self) -> &HistoryState {
+        &self.history
+    }
+
+    /// The blame page: its file, its lines, the options and the trail.
+    pub fn blame(&self) -> &BlameState {
+        &self.blame
+    }
+
+    /// The statistics page.
+    pub fn stats(&self) -> &StatsState {
+        &self.stats
+    }
+
+    /// Opens the file history page on `subject` in place of the commit list.
+    /// The pane it was opened from is the one Escape returns to; opened from
+    /// the blame or the statistics page, the one they return to stays.
+    pub fn open_file_history(&mut self, subject: HistorySubject) -> bool {
+        self.blame.close();
+        self.remember_return();
+        self.pane = Pane::FileHistory;
+        self.history.open(subject);
+        self.page_switched();
+        true
+    }
+
+    /// Opens the blame page on `subject` in place of the patch; see
+    /// [`Self::open_file_history`] for where Escape returns to.
+    pub fn open_blame(&mut self, subject: BlameSubject) -> bool {
+        self.history.close();
+        self.remember_return();
+        self.pane = Pane::Blame;
+        self.blame.open(subject);
+        self.page_switched();
+        true
+    }
+
+    /// Opens the statistics page in place of the patch; see
+    /// [`Self::open_file_history`].
+    pub fn open_stats(&mut self) -> bool {
+        self.history.close();
+        self.blame.close();
+        self.remember_return();
+        self.pane = Pane::Stats;
+        self.page_switched();
+        true
+    }
+
+    fn remember_return(&mut self) {
+        if !matches!(self.pane, Pane::FileHistory | Pane::Blame | Pane::Stats) {
+            self.return_to = self.pane;
+        }
+    }
+
+    /// Drops what belonged to the commit the pane before showed and rebuilds
+    /// the column for the page on screen now, as [`Self::show_pane`] does.
+    fn page_switched(&mut self) {
+        if self.details_oid.as_ref() != self.details_target().as_ref() {
+            self.details_parent = 0;
+            self.clear_details();
+        }
+        self.refresh_files();
+    }
+
+    /// Forgets what the page on screen read, so a refresh reads it again;
+    /// `false` when no page is on screen.
+    pub fn refresh_page(&mut self) -> bool {
+        match self.pane {
+            Pane::FileHistory => self.history.invalidate(),
+            Pane::Blame => self.blame.invalidate(),
+            Pane::Stats => {
+                self.stats.cancel_stats();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Leaves the file history, the blame or the statistics page for the pane
+    /// it was opened from; `false` when none of them is on screen.
+    pub fn close_page(&mut self) -> bool {
+        match self.pane {
+            Pane::FileHistory => self.history.close(),
+            Pane::Blame => self.blame.close(),
+            Pane::Stats => {
+                self.stats.cancel_stats();
+            }
+            _ => return false,
+        }
+        self.show_pane(self.return_to);
+        true
+    }
+
+    /// Describes the page to read; `None` while another pane is on screen or
+    /// the same request is already in flight.
+    pub fn begin_history(&mut self) -> Option<HistoryJob> {
+        if self.pane != Pane::FileHistory {
+            return None;
+        }
+        self.history.begin(self.generation)
+    }
+
+    /// Applies Git's answer to the page; a stale, stopped or other
+    /// repository's request changes nothing. The details follow the row the
+    /// answer selected.
+    pub fn apply_history(
+        &mut self,
+        request: &HistoryPageRequest,
+        answer: Result<HistoryAnswer, String>,
+    ) -> bool {
+        if request.generation != self.generation {
+            return false;
+        }
+        let before = self.details_target();
+        if !self.history.apply(request, answer) {
+            return false;
+        }
+        self.search_selection_moved(before != self.details_target());
+        true
+    }
+
+    pub fn cancel_history(&mut self) {
+        self.history.cancel();
+    }
+
+    /// Moves the selection among the page's rows, stopping at the ends; the
+    /// details of the row selected before are dropped with it.
+    pub fn move_history_selection(&mut self, delta: i32) -> bool {
+        if self.pane != Pane::FileHistory {
+            return false;
+        }
+        let before = self.details_target();
+        let moved = self.history.move_selection(delta);
+        self.search_selection_moved(moved && before != self.details_target())
+    }
+
+    /// Selects the row at `index` of the page, or nothing with `None`.
+    pub fn select_history_index(&mut self, index: Option<usize>) -> bool {
+        if self.pane != Pane::FileHistory {
+            return false;
+        }
+        let before = self.details_target();
+        let moved = self.history.select(index);
+        self.search_selection_moved(moved && before != self.details_target())
+    }
+
+    /// ⌘/Ctrl-click on the row at `index`: picks or drops an end of the
+    /// page's comparison.
+    pub fn toggle_history_end(&mut self, index: usize) -> bool {
+        if self.pane != Pane::FileHistory {
+            return false;
+        }
+        let changed = self.history.toggle_end(index);
+        self.page_compare_changed(changed)
+    }
+
+    pub fn swap_history_ends(&mut self) -> bool {
+        if self.pane != Pane::FileHistory {
+            return false;
+        }
+        let changed = self.history.swap_ends();
+        self.page_compare_changed(changed)
+    }
+
+    /// Drops the picks and the answer of the page's comparison.
+    pub fn clear_history_compare(&mut self) -> bool {
+        if self.pane != Pane::FileHistory {
+            return false;
+        }
+        let changed = self.history.clear_compare();
+        self.page_compare_changed(changed)
+    }
+
+    /// Describes the comparison of the page's two picked rows; `None`
+    /// without picks, while it is in flight or once it is on screen.
+    pub fn begin_history_comparison(&mut self) -> Option<ComparisonRequest> {
+        if self.pane != Pane::FileHistory {
+            return None;
+        }
+        self.history.begin_comparison(self.generation)
+    }
+
+    /// Applies the comparison's answer; the column lists its files under the
+    /// page's path from now on.
+    pub fn apply_history_comparison(
+        &mut self,
+        request: &ComparisonRequest,
+        outcome: Result<Comparison, String>,
+    ) -> bool {
+        if request.generation != self.generation {
+            return false;
+        }
+        if !self.history.apply_comparison(request, outcome) {
+            return false;
+        }
+        self.refresh_files();
+        true
+    }
+
+    /// Describes the blame to read; `None` while the blame page is not on
+    /// screen or the same request is already in flight.
+    pub fn begin_blame(&mut self) -> Option<BlameJob> {
+        if self.pane != Pane::Blame {
+            return None;
+        }
+        self.blame.begin(self.generation)
+    }
+
+    /// Applies Git's answer to the blame; the details follow the commit of
+    /// the line the answer selected.
+    pub fn apply_blame(&mut self, request: &BlameRequest, answer: Result<Blame, String>) -> bool {
+        if request.generation != self.generation {
+            return false;
+        }
+        let before = self.details_target();
+        if !self.blame.apply(request, answer) {
+            return false;
+        }
+        self.search_selection_moved(before != self.details_target());
+        true
+    }
+
+    pub fn cancel_blame(&mut self) {
+        self.blame.cancel();
+    }
+
+    /// Moves the selection among the blamed lines, stopping at the ends.
+    pub fn move_blame_selection(&mut self, delta: i32) -> bool {
+        let moved = self.blame.move_selection(delta);
+        self.blame_selection_moved(moved)
+    }
+
+    /// Selects the line at `index` of the blame, or nothing with `None`.
+    pub fn select_blame_index(&mut self, index: Option<usize>) -> bool {
+        let moved = self.blame.select(index);
+        self.blame_selection_moved(moved)
+    }
+
+    /// Jumps to the next (`1`) or previous (`-1`) stretch of lines of another
+    /// commit.
+    pub fn jump_blame_block(&mut self, delta: i32) -> bool {
+        let moved = self.blame.jump_block(delta);
+        self.blame_selection_moved(moved)
+    }
+
+    /// Selects the first line of the commit at `index` of the blame's commit
+    /// list — the timeline.
+    pub fn select_blame_commit(&mut self, index: usize) -> bool {
+        let moved = self.blame.select_commit(index);
+        self.blame_selection_moved(moved)
+    }
+
+    fn blame_selection_moved(&mut self, moved: bool) -> bool {
+        if !moved {
+            return false;
+        }
+        self.search_selection_moved(true)
+    }
+
+    /// Leaves whitespace out of what counts as a change; the blame on screen
+    /// is read again for it.
+    pub fn set_blame_ignore_whitespace(&mut self, on: bool) -> bool {
+        self.blame.set_ignore_whitespace(on)
+    }
+
+    /// Lets Git follow lines that moved or were copied from another file.
+    pub fn set_blame_detect_movement(&mut self, on: bool) -> bool {
+        self.blame.set_detect_movement(on)
+    }
+
+    /// Adds the commit behind the selected line to the commits left out of
+    /// the blame, or takes it out; the blame is read again for it.
+    pub fn toggle_blame_ignore(&mut self) -> bool {
+        self.blame.toggle_ignore_selected()
+    }
+
+    /// Where "blame older" leads from the selected line.
+    pub fn blame_older(&mut self) -> Older {
+        if self.pane != Pane::Blame {
+            return Older::Nothing;
+        }
+        self.blame.older()
+    }
+
+    /// Follows the older step that needed the commit's parent: the file is
+    /// blamed at the parent, or the page says the commit is the root.
+    pub fn apply_blame_parent(
+        &mut self,
+        oid: &CommitHash,
+        answer: Result<Option<CommitHash>, String>,
+    ) -> bool {
+        if self.pane != Pane::Blame {
+            return false;
+        }
+        let before = self.details_target();
+        if !self.blame.apply_parent(oid, answer) {
+            return false;
+        }
+        self.search_selection_moved(before != self.details_target());
+        true
+    }
+
+    /// Steps back along the trail of files blamed before.
+    pub fn blame_back(&mut self) -> bool {
+        let moved = self.blame.go_back();
+        self.blame_navigation(moved)
+    }
+
+    /// Steps forward along the trail.
+    pub fn blame_forward(&mut self) -> bool {
+        let moved = self.blame.go_forward();
+        self.blame_navigation(moved)
+    }
+
+    fn blame_navigation(&mut self, moved: bool) -> bool {
+        if !moved {
+            return false;
+        }
+        self.search_selection_moved(true)
+    }
+
+    /// Changes the scope of the next statistic; the one on screen stays.
+    pub fn set_stats_over(&mut self, over: StatsOver) -> bool {
+        self.stats.set_over(over)
+    }
+
+    /// Changes the span of the next statistic; the one on screen stays.
+    pub fn set_stats_span(&mut self, span: StatsSpan) -> bool {
+        self.stats.set_span(span)
+    }
+
+    /// Describes the statistic to compute; `None` while the statistics page
+    /// is not on screen or the same request is already in flight.
+    pub fn begin_stats(&mut self, now: SystemTime) -> Option<StatsJob> {
+        if self.pane != Pane::Stats {
+            return None;
+        }
+        self.stats.begin_stats(self.generation, now)
+    }
+
+    /// Applies the statistic's answer; a stale, stopped or other
+    /// repository's request changes nothing.
+    pub fn apply_stats(&mut self, request: &StatsRequest, outcome: Result<Stats, String>) -> bool {
+        if request.generation != self.generation {
+            return false;
+        }
+        self.stats.apply_stats(request, outcome)
+    }
+
+    pub fn cancel_stats(&mut self) -> bool {
+        self.stats.cancel_stats()
+    }
+
+    /// Zooms the heat map into the directory `path` of the statistic.
+    pub fn zoom_heat_into(&mut self, path: &str) -> bool {
+        self.stats.zoom_into(path)
+    }
+
+    /// Zooms the heat map out one directory.
+    pub fn zoom_heat_out(&mut self) -> bool {
+        self.stats.zoom_out()
+    }
+
     /// What the copy actions name: the selected hit while the search pane is
     /// on screen, the selected history row otherwise.
     pub fn commit_text(&self) -> Option<CommitText> {
+        if self.pane == Pane::FileHistory {
+            let row = self.history.selected_row()?;
+            return Some(CommitText {
+                oid: row.oid.clone(),
+                subject: row.subject.clone(),
+                author: row.author.clone(),
+                author_email: row.author_email.clone(),
+                body: String::new(),
+            });
+        }
+        if self.pane == Pane::Blame {
+            let commit = self.blame.selected_commit()?;
+            return Some(CommitText {
+                oid: commit.oid.clone(),
+                subject: commit.subject.clone(),
+                author: commit.author.clone(),
+                author_email: commit.author_email.clone(),
+                body: String::new(),
+            });
+        }
         if self.pane == Pane::Search {
             let hit = self.search.selected_hit()?;
             return Some(CommitText {
@@ -5977,6 +6477,14 @@ impl Session {
     }
 
     pub fn show_pane(&mut self, pane: Pane) {
+        if !matches!(pane, Pane::FileHistory | Pane::Blame | Pane::Stats) {
+            // A page left takes its Git with it: its answer would land on
+            // nothing, and the history and the blame are read again when
+            // the page is opened anew.
+            self.cancel_history();
+            self.cancel_blame();
+            self.cancel_stats();
+        }
         self.pane = pane;
         // The details describe the commit the pane shows: those of another
         // commit — the history row's, once a hit is the one selected — would
@@ -9334,6 +9842,80 @@ mod tests {
         assert!(session.details().is_none());
         assert!(session.diff().target().is_none());
         assert!(session.files().rows().is_empty());
+    }
+
+    #[test]
+    fn refreshing_the_page_on_screen_forgets_its_answer_and_nothing_else() {
+        use pitui_git::desktop::blame_ops::{Blame, BlameCommit, BlameLine};
+        use pitui_git::desktop::history_ops::FileHistory;
+
+        let (mut session, _) = loaded(chain());
+        assert!(!session.refresh_page(), "no page is on screen");
+
+        session.open_file_history(HistorySubject::File {
+            path: GitPath::from("src/a.rs".to_string()),
+            from: None,
+        });
+        let job = session.begin_history().expect("the page is read");
+        assert!(session.apply_history(
+            &job.request,
+            Ok(HistoryAnswer::Path(FileHistory {
+                entries: vec![],
+                has_more: false,
+                path: "src/a.rs".to_string(),
+            }))
+        ));
+        assert!(session.file_history().landed());
+        assert!(session.refresh_page());
+        assert!(!session.file_history().landed());
+        assert!(session.begin_history().is_some(), "read again");
+
+        session.open_blame(BlameSubject {
+            path: GitPath::from("src/a.rs".to_string()),
+            at: None,
+        });
+        let job = session.begin_blame().expect("the page is read");
+        assert!(session.apply_blame(
+            &job.request,
+            Ok(Blame {
+                path: "src/a.rs".to_string(),
+                lines: vec![BlameLine {
+                    number: 1,
+                    text: "line 1".to_string(),
+                    commit: Some(0),
+                    boundary: true,
+                    previous: None,
+                }],
+                commits: vec![BlameCommit {
+                    oid: CommitHash("1111111111111111".to_string()),
+                    short: "11111111".to_string(),
+                    subject: "one".to_string(),
+                    author: "Ada Lovelace".to_string(),
+                    author_email: "ada@example.com".to_string(),
+                    time: "2026-12-20T10:00:00+00:00".to_string(),
+                    boundary: true,
+                    lines: 1,
+                }],
+            })
+        ));
+        assert!(session.blame().blame().is_some());
+        assert!(session.refresh_page());
+        assert!(session.blame().blame().is_none());
+        assert!(session.blame().title().is_some(), "the subject stays");
+        assert!(session.begin_blame().is_some(), "read again");
+
+        session.open_stats();
+        let job = session.begin_stats(SystemTime::now()).expect("a statistic");
+        assert!(session.refresh_page());
+        assert!(
+            session.stats().running().is_none(),
+            "the one in flight stopped"
+        );
+        assert!(job.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            session.begin_stats(SystemTime::now()).is_some(),
+            "computed again"
+        );
     }
 
     #[test]

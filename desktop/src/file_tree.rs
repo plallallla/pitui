@@ -43,6 +43,17 @@ pub struct FileEntry {
     pub kind: ChangeKind,
 }
 
+impl FileEntry {
+    /// Whether Git can blame the path as it is in `HEAD`: a change that
+    /// added, renamed or deleted the path left nothing there to read.
+    pub fn blamable(&self) -> bool {
+        matches!(
+            self.kind,
+            ChangeKind::Modified | ChangeKind::TypeChanged | ChangeKind::Unmerged
+        )
+    }
+}
+
 /// One section of the column: a label and the files it holds, e.g. `Staged`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileGroup {

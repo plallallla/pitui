@@ -14,11 +14,11 @@ use gpui::{
     UniformListScrollHandle, Window, canvas, div, fill, font, point, prelude::*, px, uniform_list,
 };
 use pitui_core::DiffCellKind;
-use pitui_git::desktop::{MAX_PATCH_BYTES, PatchContext};
+use pitui_git::desktop::{ChangeKind, DiffEnd, MAX_PATCH_BYTES, PatchContext};
 
 use crate::details::status_color;
 use crate::diff_state::{
-    DiffCell, DiffLayout, DiffOptions, DiffRow, DiffView, FindState, NoNewline,
+    DiffCell, DiffLayout, DiffOptions, DiffRow, DiffTarget, DiffView, FindState, NoNewline,
 };
 use crate::file_tree::FileEntry;
 use crate::image_state::{ImageMode, ImageStatus};
@@ -163,6 +163,19 @@ pub enum DiffAction {
     /// The selection strip's button that discards the chosen lines, after a
     /// question.
     DiscardLines,
+    /// The strip's button for the lines chosen on `side` (`0` the old file,
+    /// `1` the new one): their history is listed.
+    HistoryOfLines {
+        side: usize,
+    },
+    /// The header's button that puts the path of the file on screen on the
+    /// clipboard: relative to the repository, or absolute.
+    CopyPath {
+        absolute: bool,
+    },
+    /// The header's button that saves a copy of the file as a commit holds
+    /// it, outside the working tree.
+    SaveCopy,
     /// The selection strip's close button: the choice is forgotten.
     ClearSelection,
     /// The header of a binary file's pictures: show them in `mode`.
@@ -189,6 +202,9 @@ pub type RowSource<V> = Rc<dyn Fn(&V, Range<usize>, &App) -> Vec<DiffRow> + 'sta
 pub struct LineSelections {
     pub chosen: Selection,
     pub ops: Result<Ops, String>,
+    /// The file lines chosen on each side, old first; `None` where nothing
+    /// chosen shows on that side.
+    pub history: [Option<(u32, u32)>; 2],
 }
 
 impl Default for LineSelections {
@@ -197,6 +213,7 @@ impl Default for LineSelections {
         Self {
             chosen: Selection::default(),
             ops: Err(String::new()),
+            history: [None, None],
         }
     }
 }
@@ -544,6 +561,44 @@ fn header_strip<V: 'static>(
                 .child(path_text(&target.entry))
                 .into_any_element(),
         );
+        // The ways to the file itself: its path for the clipboard, and a
+        // copy of the file as a commit holds it, which never lands in the
+        // working tree.
+        head.push(
+            option_button(
+                "diff-copy-path",
+                "Copy Path",
+                false,
+                DiffAction::CopyPath { absolute: false },
+                on_action.clone(),
+                cx,
+            )
+            .into_any_element(),
+        );
+        head.push(
+            option_button(
+                "diff-copy-absolute",
+                "Copy Absolute Path",
+                false,
+                DiffAction::CopyPath { absolute: true },
+                on_action.clone(),
+                cx,
+            )
+            .into_any_element(),
+        );
+        if held_by_a_commit(target) {
+            head.push(
+                option_button(
+                    "diff-save-copy",
+                    "Save As\u{2026}",
+                    false,
+                    DiffAction::SaveCopy,
+                    on_action.clone(),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
         // What the patch says about the file beyond which lines moved.
         if let Some((old, new)) = diff.mode_change() {
             head.push(
@@ -790,6 +845,15 @@ fn action_listener<V: 'static>(
     cx.listener(move |view, _: &ClickEvent, window, cx| on_action(view, action, window, cx))
 }
 
+/// Whether a commit holds the file on screen, so a copy of it can be saved:
+/// the new side's commit, or the old side's for a file the new side deleted.
+fn held_by_a_commit(target: &DiffTarget) -> bool {
+    match target.entry.kind {
+        ChangeKind::Deleted => matches!(target.base, DiffEnd::Commit(_)),
+        _ => matches!(target.target, DiffEnd::Commit(_)),
+    }
+}
+
 /// Whether the file on screen is shown as its pictures: a patch that says
 /// binary, or one on its way for a file whose pictures are already on screen
 /// — a refresh reads the same patch again, and they stay until it lands.
@@ -1005,6 +1069,22 @@ fn selection_strip<V: 'static>(
         }
         Err(why) if !why.is_empty() => buttons.push(theme::hint(why.clone()).into_any_element()),
         Err(_) => {}
+    }
+    for (side, label) in [
+        (0usize, "History of old lines"),
+        (1, "History of new lines"),
+    ] {
+        if selection.history[side].is_some() {
+            buttons.push(
+                theme::button(
+                    "selection-history",
+                    label,
+                    true,
+                    action_listener(DiffAction::HistoryOfLines { side }, on_action.clone(), cx),
+                )
+                .into_any_element(),
+            );
+        }
     }
     div()
         .id("selection-strip")

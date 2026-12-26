@@ -8,7 +8,9 @@
 //! In the Local Changes pane the column also carries the write actions: every
 //! file row has a checkbox that stages or unstages it alone, ⌘/Ctrl-click marks
 //! a file for the next action, Shift-click marks a range, and Space stages or
-//! unstages what is marked or selected.
+//! unstages what is marked or selected. A hovered file row also offers the
+//! History and Blame pages of its path, and a hovered directory row the
+//! History of everything under it.
 
 use std::ops::Range;
 
@@ -16,8 +18,12 @@ use gpui::{
     ClickEvent, Context, Div, Modifiers, Stateful, Window, div, prelude::*, px, uniform_list,
 };
 
+use pitui_core::GitPath;
+
+use crate::blame_state::BlameSubject;
 use crate::details;
 use crate::file_tree::{FileEntry, FileGroup, FileRow, FileSort, FileTree, FileView};
+use crate::history_state::HistorySubject;
 use crate::state::{Pane, Session};
 use crate::text_input;
 use crate::theme;
@@ -230,7 +236,10 @@ fn column_row(
         })
         .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
             click_row(view, event, row, changes, cx);
-        }));
+        }))
+        // The row is the hover group's only member, so the History and Blame
+        // buttons of one row show while that row is hovered and no other.
+        .when(changes, |this| this.group(row_group(row)));
     match item {
         FileRow::Header { group } => header_row(base, files.groups().get(*group)),
         FileRow::Directory {
@@ -238,28 +247,43 @@ fn column_row(
             depth,
             expanded,
             files: count,
-        } => directory_row(base, path, *depth, *expanded, *count),
+        } => {
+            let buttons = if changes {
+                directory_history(row, path, cx)
+            } else {
+                Vec::new()
+            };
+            directory_row(base, path, *depth, *expanded, *count, buttons)
+        }
         FileRow::File {
             group,
             entry,
             depth,
         } => {
+            let entry = files
+                .groups()
+                .get(*group)
+                .and_then(|group| group.entries.get(*entry));
             // Only the working tree stages anything: the sections of a commit
             // or a comparison get no checkbox.
             let glyph = changes
                 .then(|| files.groups().get(*group))
                 .flatten()
                 .and_then(|group| stage_glyph(&group.label));
+            let buttons = if changes {
+                entry
+                    .map(|entry| row_links(row, entry, cx))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             file_row(
                 base,
-                files
-                    .groups()
-                    .get(*group)
-                    .and_then(|group| group.entries.get(*entry)),
+                entry,
                 files.view(),
                 *depth,
-                glyph.map(|glyph| (glyph, row)),
-                cx,
+                glyph.map(|glyph| stage_box(glyph, row, cx)),
+                buttons,
             )
         }
     }
@@ -348,12 +372,16 @@ fn header_row(base: Stateful<Div>, group: Option<&FileGroup>) -> Stateful<Div> {
         .child(theme::caption(group.entries.len().to_string()))
 }
 
+/// One directory: the disclosure arrow, then the name; `buttons` — the History
+/// button in the Local Changes pane — sit at the end and show while the row is
+/// hovered.
 fn directory_row(
     base: Stateful<Div>,
     path: &str,
     depth: usize,
     expanded: bool,
     files: usize,
+    buttons: Vec<Stateful<Div>>,
 ) -> Stateful<Div> {
     let name = path
         .trim_end_matches('/')
@@ -384,15 +412,19 @@ fn directory_row(
             (!expanded && files > 0)
                 .then(|| theme::badge(files.to_string(), theme::text_muted(), theme::chip())),
         )
+        .when(!buttons.is_empty(), |this| this.children(buttons))
 }
 
+/// One file: its checkbox, status letter and name, then `buttons` — the
+/// History and Blame of the Local Changes pane — which show while the row is
+/// hovered.
 fn file_row(
     base: Stateful<Div>,
     entry: Option<&FileEntry>,
     view: FileView,
     depth: usize,
-    stage: Option<(&'static str, usize)>,
-    cx: &Context<Workspace>,
+    stage: Option<Stateful<Div>>,
+    buttons: Vec<Stateful<Div>>,
 ) -> Stateful<Div> {
     let Some(entry) = entry else {
         return base;
@@ -423,7 +455,7 @@ fn file_row(
     };
     base.cursor_pointer()
         .pl(px(INDENT * depth as f32 + room))
-        .children(stage.map(|(glyph, row)| stage_box(glyph, row, cx)))
+        .children(stage)
         .child(theme::badge(
             entry.kind.letter().to_string(),
             details::status_color(entry.kind),
@@ -439,6 +471,77 @@ fn file_row(
                 .text_color(theme::text())
                 .child(label),
         )
+        .when(!buttons.is_empty(), |this| this.children(buttons))
+}
+
+/// The hover group of one row, unique to it: the row is the group's only
+/// member, so its buttons show while that row is hovered and no other.
+fn row_group(row: usize) -> String {
+    format!("file-column-row-{row}")
+}
+
+/// The History button of a directory row: everything under it, from HEAD.
+/// The tree names the directory with a trailing slash, which the page's title
+/// would show twice.
+fn directory_history(row: usize, path: &str, cx: &Context<Workspace>) -> Vec<Stateful<Div>> {
+    let path = GitPath::from(path.trim_end_matches('/').to_string());
+    vec![details::hover_button(
+        ("directory-history", row),
+        "History",
+        &row_group(row),
+        cx.listener(move |view, _, _, cx| {
+            cx.stop_propagation();
+            view.open_file_history(
+                HistorySubject::Directory {
+                    path: path.clone(),
+                    from: None,
+                },
+                cx,
+            );
+        }),
+    )]
+}
+
+/// The History and Blame buttons of a working-tree row: the history of the
+/// path from HEAD, and the blame of the version HEAD holds — which a path
+/// added, renamed or deleted has none of, so it offers the history alone.
+fn row_links(row: usize, entry: &FileEntry, cx: &Context<Workspace>) -> Vec<Stateful<Div>> {
+    let group = row_group(row);
+    let path = entry.path.clone();
+    let mut links = vec![details::hover_button(
+        ("file-history", row),
+        "History",
+        &group,
+        cx.listener(move |view, _, _, cx| {
+            cx.stop_propagation();
+            view.open_file_history(
+                HistorySubject::File {
+                    path: path.clone(),
+                    from: None,
+                },
+                cx,
+            );
+        }),
+    )];
+    if entry.blamable() {
+        let path = entry.path.clone();
+        links.push(details::hover_button(
+            ("file-blame", row),
+            "Blame",
+            &group,
+            cx.listener(move |view, _, _, cx| {
+                cx.stop_propagation();
+                view.open_blame(
+                    BlameSubject {
+                        path: path.clone(),
+                        at: None,
+                    },
+                    cx,
+                );
+            }),
+        ));
+    }
+    links
 }
 
 #[cfg(test)]

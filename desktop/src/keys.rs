@@ -45,6 +45,10 @@ actions!(
         NewBranch,
         NewTag,
         ShowSearch,
+        ShowStats,
+        BlameOlder,
+        BlameJumpNext,
+        BlameJumpPrev,
         StageLines,
         UnstageLines,
         ConfirmGo,
@@ -145,6 +149,15 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("BisectGood", "cmd-alt-shift-g", "ctrl-alt-shift-g"),
     ("BisectBad", "cmd-alt-shift-b", "ctrl-alt-shift-b"),
     ("BisectSkip", "cmd-alt-shift-k", "ctrl-alt-shift-k"),
+    // The statistics page; Fork has no shortcut for it, and ⌘⇧S copies the
+    // subject here.
+    ("ShowStats", "cmd-alt-shift-s", "ctrl-alt-shift-s"),
+    // The blame page: "blame older" on the selected line and the jumps to
+    // the next and the previous stretch of another commit; ⌘[ and ⌘] step
+    // along the trail of files blamed before, as elsewhere.
+    ("BlameOlder", "cmd-shift-up", "ctrl-shift-up"),
+    ("BlameJumpNext", "alt-down", "alt-down"),
+    ("BlameJumpPrev", "alt-up", "alt-up"),
 ];
 
 /// The merge editor's own bindings — ⌘/Ctrl+S saves and resolves,

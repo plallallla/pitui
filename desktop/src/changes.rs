@@ -7,8 +7,10 @@
 
 use gpui::{ClickEvent, Context, Div, Stateful, Window, canvas, div, prelude::*, px};
 
+use crate::blame_state::BlameSubject;
 use crate::commit_pane;
 use crate::details;
+use crate::history_state::HistorySubject;
 use crate::ignore_menu;
 use crate::merge_view;
 use crate::operation_bar;
@@ -108,6 +110,7 @@ fn header(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
     let untracked = session.show_untracked();
     let ignored = session.show_ignored();
     let menu_open = session.ignore_open();
+    let selected = session.selected_entry().map(|(_, entry)| entry);
     div()
         .flex_none()
         .h(px(HEADER_HEIGHT))
@@ -147,6 +150,41 @@ fn header(view: &Workspace, session: &Session, cx: &Context<Workspace>) -> Div {
                 "unstage-all",
                 "Unstage All",
                 cx.listener(|view, _, _, cx| view.unstage_all(cx)),
+            )
+        }))
+        // The pages the selected file can be followed through: its history
+        // from HEAD, and the blame of the version HEAD holds — which a path
+        // added, renamed or deleted has none of, so it offers the history alone.
+        .children(selected.map(|entry| {
+            let path = entry.path.clone();
+            details::small_button(
+                "history-selected",
+                "History",
+                cx.listener(move |view, _, _, cx| {
+                    view.open_file_history(
+                        HistorySubject::File {
+                            path: path.clone(),
+                            from: None,
+                        },
+                        cx,
+                    )
+                }),
+            )
+        }))
+        .children(selected.filter(|entry| entry.blamable()).map(|entry| {
+            let path = entry.path.clone();
+            details::small_button(
+                "blame-selected",
+                "Blame",
+                cx.listener(move |view, _, _, cx| {
+                    view.open_blame(
+                        BlameSubject {
+                            path: path.clone(),
+                            at: None,
+                        },
+                        cx,
+                    )
+                }),
             )
         }))
         .children(session.can_stage_selected().then(|| {

@@ -130,6 +130,11 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ),
     ("ShowSearch", "Search Commits", "Search the history"),
     (
+        "ShowStats",
+        "Show Statistics",
+        "Commits by author, weekday, hour and directory",
+    ),
+    (
         "ToggleDetails",
         "Toggle Details",
         "Show or hide the details",

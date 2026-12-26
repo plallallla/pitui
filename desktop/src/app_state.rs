@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use gpui::{
@@ -19,12 +19,13 @@ use gpui::{
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
 use pitui_git::desktop::bisect_ops::Mark;
+use pitui_git::desktop::blob::{self, BlobRead};
 use pitui_git::desktop::merge_ops::{MergeMode, Side};
 use pitui_git::desktop::patch_io::{Exported, ImportMode, PatchError};
 use pitui_git::desktop::reset_ops::ResetMode;
 use pitui_git::desktop::todo_ops::{PlanRequest, TodoVerb};
 use pitui_git::desktop::{
-    Action, CommitContext, CommitError, CommitReport, Conflict, DiffEnd, HistoryPage,
+    Action, ChangeKind, CommitContext, CommitError, CommitReport, Conflict, DiffEnd, HistoryPage,
     discard::RestoreTarget,
     discovery::Repository,
     ref_ops::{Changes, Start, SwitchTarget, Which},
@@ -34,12 +35,14 @@ use pitui_git::desktop::{
 
 use crate::activity::{ActivityId, ActivityLog};
 use crate::activity_jobs::{SyncJob, SyncLanded, SyncRequest};
+use crate::blame_state::{BlameJob, BlameSubject, Older};
 use crate::confirm::ConfirmKind;
 use crate::diff_state::{DiffOptions, DiffTarget, PatchRequest};
 use crate::diff_view::DiffScrolls;
 use crate::drafts::{self, Drafts};
 use crate::file_tree::{FileSort, FileView};
 use crate::git_io::{self, RefFailure};
+use crate::history_state::{HistoryAnswer, HistoryCall, HistoryJob, HistorySubject};
 use crate::image_io;
 use crate::image_state::{CompositeParts, ImageMode, ImageRequest};
 use crate::manager::Manager;
@@ -56,6 +59,7 @@ use crate::state::{
     Outcome, PageRequest, Pane, REFLOG_LIMIT, RefEdit, RefRequest, RefSubmit, Session,
     display_path,
 };
+use crate::stats_state::{STATS_LIMIT, StatsJob, StatsOver, StatsSpan};
 use crate::sync_dialogs::{PushCandidate, remote_of};
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
 use crate::text_input::{Key, Outcome as EditOutcome};
@@ -657,6 +661,8 @@ impl AppState {
             self.sync_details(tab, cx);
             self.sync_comparison(tab, cx);
             self.sync_patch(tab, cx);
+            self.sync_pages(tab, cx);
+            self.sync_stats(tab, cx);
             cx.notify();
         }
     }
@@ -695,6 +701,8 @@ impl AppState {
         self.sync_details(tab, cx);
         self.sync_comparison(tab, cx);
         self.sync_patch(tab, cx);
+        self.sync_pages(tab, cx);
+        self.sync_stats(tab, cx);
         cx.notify();
     }
 
@@ -709,7 +717,17 @@ impl AppState {
         {
             return;
         }
+        // The page on screen is read again once the snapshot lands; the
+        // statistic has nothing to wait for.
+        let stats = self.session_mut(tab).is_some_and(|session| {
+            let stats = session.pane() == Pane::Stats;
+            session.refresh_page();
+            stats
+        });
         self.load(tab, cx);
+        if stats {
+            self.sync_stats(tab, cx);
+        }
     }
 
     /// Loads the next page of the history on screen, unless none is pending.
@@ -833,6 +851,10 @@ impl AppState {
                 self.sync_details(tab, cx);
                 self.sync_comparison(tab, cx);
                 self.sync_patch(tab, cx);
+                // A page with nothing to show yet is read now; one with its
+                // answer on screen keeps it, since a change to the working
+                // tree need not re-read a blame and move the selected line.
+                self.sync_unfilled_pages(tab, cx);
                 self.sync_reflog(tab, cx);
                 cx.notify();
             }
@@ -897,6 +919,8 @@ impl AppState {
             // the history row's, or the other way round — so it asks for them.
             self.sync_details(tab, cx);
             self.sync_patch(tab, cx);
+            self.sync_pages(tab, cx);
+            self.sync_stats(tab, cx);
             cx.notify();
         }
     }
@@ -927,6 +951,758 @@ impl AppState {
             session.cancel_search();
         }
         cx.notify();
+    }
+
+    // File history, blame and statistics -------------------------------------
+
+    /// Opens the file history page on `subject` and reads its list; the answer
+    /// lands through [`Self::run_history`].
+    pub(crate) fn open_file_history(
+        &mut self,
+        window: WindowId,
+        subject: HistorySubject,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.open_file_history(subject))
+        {
+            self.sync_pages(tab, cx);
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Opens the blame page on `subject` and reads the blame; the answer lands
+    /// through [`Self::run_blame`].
+    pub(crate) fn open_blame(
+        &mut self,
+        window: WindowId,
+        subject: BlameSubject,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.open_blame(subject))
+        {
+            self.sync_pages(tab, cx);
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Opens the statistics page and computes the statistic; the answer lands
+    /// through [`Self::run_stats`].
+    pub(crate) fn open_stats(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self.session_mut(tab).is_some_and(Session::open_stats) {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            self.sync_stats(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Leaves the file history, the blame or the statistics page for the pane
+    /// it was opened from.
+    pub(crate) fn close_page(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self.session_mut(tab).is_some_and(Session::close_page) {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Reads the page on screen after a snapshot landed, only while it has
+    /// nothing to show yet.
+    fn sync_unfilled_pages(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let unfilled = self
+            .windows
+            .tab(tab)
+            .is_some_and(|tab| match tab.session.pane() {
+                Pane::FileHistory => !tab.session.file_history().landed(),
+                Pane::Blame => {
+                    tab.session.blame().blame().is_none() && tab.session.blame().failure().is_none()
+                }
+                _ => false,
+            });
+        if unfilled {
+            self.sync_pages(tab, cx);
+        }
+    }
+
+    /// Reads the file history list or the blame of the page on screen unless
+    /// it is already in flight.
+    fn sync_pages(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        if let Some(job) = self.session_mut(tab).and_then(Session::begin_history) {
+            self.run_history(tab, job, cx);
+        }
+        if let Some(job) = self.session_mut(tab).and_then(Session::begin_blame) {
+            self.run_blame(tab, job, cx);
+        }
+    }
+
+    /// Computes the statistic of the statistics page unless one is already in
+    /// flight.
+    fn sync_stats(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(job) = self
+            .session_mut(tab)
+            .and_then(|session| session.begin_stats(SystemTime::now()))
+        else {
+            return;
+        };
+        self.run_stats(tab, job, cx);
+    }
+
+    /// Runs one page request; a late answer is dropped by the session, and the
+    /// flag stops Git when the page is left or asks for another file.
+    fn run_history(&mut self, tab: TabId, job: HistoryJob, cx: &mut Context<Self>) {
+        let HistoryJob {
+            request,
+            call,
+            cancel,
+        } = job;
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            match call {
+                HistoryCall::Path(call) => git_io::file_history(root, call, cancel)
+                    .await
+                    .map(HistoryAnswer::Path)
+                    .map_err(|error| error.to_string()),
+                HistoryCall::Lines(call) => git_io::line_history(root, call, cancel)
+                    .await
+                    .map(HistoryAnswer::Lines)
+                    .map_err(|error| error.to_string()),
+            }
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                let Some(session) = app.session_mut(tab) else {
+                    return;
+                };
+                if session.apply_history(&request, outcome) {
+                    app.sync_details(tab, cx);
+                    app.sync_patch(tab, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Runs one blame request under the rules of [`Self::run_history`].
+    fn run_blame(&mut self, tab: TabId, job: BlameJob, cx: &mut Context<Self>) {
+        let BlameJob { request, cancel } = job;
+        let call = request.call();
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            git_io::blame(root, call, cancel)
+                .await
+                .map_err(|error| error.to_string())
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                let Some(session) = app.session_mut(tab) else {
+                    return;
+                };
+                if session.apply_blame(&request, outcome) {
+                    app.sync_details(tab, cx);
+                    app.sync_patch(tab, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Runs one statistic request under the rules of [`Self::run_history`].
+    fn run_stats(&mut self, tab: TabId, job: StatsJob, cx: &mut Context<Self>) {
+        let StatsJob { request, cancel } = job;
+        let call = request.call(STATS_LIMIT);
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            git_io::stats(root, call, cancel)
+                .await
+                .map_err(|error| error.to_string())
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                if app
+                    .session_mut(tab)
+                    .is_some_and(|session| session.apply_stats(&request, outcome))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Requests the comparison of the page's two picked rows unless it is
+    /// already in flight or on screen.
+    fn sync_history_comparison(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(request) = self
+            .session_mut(tab)
+            .and_then(Session::begin_history_comparison)
+        else {
+            return;
+        };
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let base = DiffEnd::Commit(request.base.clone());
+        let target = DiffEnd::Commit(request.target.clone());
+        let task = cx.background_spawn(git_io::compare(root, base, target));
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                let applied = app.session_mut(tab).is_some_and(|session| {
+                    session.apply_history_comparison(
+                        &request,
+                        outcome.map_err(|error| error.to_string()),
+                    )
+                });
+                if applied {
+                    app.sync_patch(tab, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Puts the path of the file on screen on the clipboard: as the repository
+    /// names it, or absolute from the root.
+    pub(crate) fn copy_file_path(
+        &mut self,
+        window: WindowId,
+        absolute: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, path)) = self.session(window).and_then(|session| {
+            Some((session.root()?, session.diff().target()?.entry.path.clone()))
+        }) else {
+            return;
+        };
+        let text = if absolute {
+            root.join(path.to_os_string()).display().to_string()
+        } else {
+            path.to_string()
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.notify(window, "Copied the path.", cx);
+    }
+
+    /// "Save As…": asks where to put a copy of the file on screen as a commit
+    /// holds it, and writes it there — never into the repository, so the
+    /// working tree stays what it is.
+    pub(crate) fn save_file_copy(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some((root, end, path, name)) = self.session(window).and_then(|session| {
+            let target = session.diff().target()?;
+            let deleted = target.entry.kind == ChangeKind::Deleted;
+            if !matches!(
+                if deleted {
+                    &target.base
+                } else {
+                    &target.target
+                },
+                DiffEnd::Commit(_)
+            ) {
+                return None;
+            }
+            let end = if deleted {
+                target.base.clone()
+            } else {
+                target.target.clone()
+            };
+            let path = if deleted {
+                target.entry.old_path.clone()
+            } else {
+                Some(target.entry.path.clone())
+            }?;
+            let name = path
+                .as_str()
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .unwrap_or("file")
+                .to_string();
+            Some((session.root()?.to_path_buf(), end, path, name))
+        }) else {
+            return;
+        };
+        let answer = cx.prompt_for_new_path(&root, Some(name.as_str()));
+        cx.spawn(async move |this, cx| {
+            let picked = match answer.await {
+                Ok(Ok(Some(path))) => Some(path),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    _ = this.update(cx, |app, cx| {
+                        app.notify(
+                            window,
+                            &format!("Could not read the save dialog: {error}"),
+                            cx,
+                        )
+                    });
+                    None
+                }
+                Err(error) => {
+                    _ = this.update(cx, |app, cx| {
+                        app.notify(
+                            window,
+                            &format!("Could not read the save dialog: {error}"),
+                            cx,
+                        )
+                    });
+                    None
+                }
+            };
+            let Some(target) = picked else {
+                return;
+            };
+            if target.starts_with(&root) {
+                _ = this.update(cx, |app, cx| {
+                    app.notify(
+                        window,
+                        "Save the copy outside the repository; the working tree stays as it is.",
+                        cx,
+                    )
+                });
+                return;
+            }
+            let read = cx
+                .background_spawn(async move {
+                    git_io::blob(root, end, path, blob::MAX_BLOB_BYTES).await
+                })
+                .await;
+            let shown = display_path(&target);
+            let saved = match read {
+                Ok(BlobRead::Present { bytes, .. }) => cx
+                    .background_spawn(async move { std::fs::write(&target, &bytes) })
+                    .await
+                    .map_err(|error| error.to_string()),
+                Ok(BlobRead::Missing) => Err("The commit holds no file at that path.".to_string()),
+                Ok(BlobRead::TooLarge { size }) => Err(format!(
+                    "The file is {size} bytes; a copy is saved only up to {} bytes.",
+                    blob::MAX_BLOB_BYTES
+                )),
+                Err(failure) => Err(failure.to_string()),
+            };
+            _ = this.update(cx, |app, cx| match saved {
+                Ok(()) => app.notify(window, &format!("Saved the copy to {shown}."), cx),
+                Err(error) => app.notify(window, &error, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Drops the comparison of the file history page; the selected row's
+    /// details come back.
+    pub(crate) fn clear_history_compare(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(Session::clear_history_compare)
+        {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Moves the selection among the rows of the file history page and loads
+    /// the details of the commit landed on.
+    pub(crate) fn move_history_selection(
+        &mut self,
+        window: WindowId,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.move_history_selection(delta))
+        {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Selects the row at `index` of the file history page, as a click does.
+    pub(crate) fn select_history_index(
+        &mut self,
+        window: WindowId,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.select_history_index(index))
+        {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// ⌘/Ctrl-click on the row at `index`: picks or drops an end of the page's
+    /// comparison and runs it for two picks.
+    pub(crate) fn toggle_history_end(
+        &mut self,
+        window: WindowId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.toggle_history_end(index))
+        {
+            self.sync_history_comparison(tab, cx);
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn swap_history_ends(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(Session::swap_history_ends)
+        {
+            self.sync_history_comparison(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Moves the selection among the blamed lines and loads the details of
+    /// the commit behind the line landed on.
+    pub(crate) fn move_blame_selection(
+        &mut self,
+        window: WindowId,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.move_blame_selection(delta))
+        {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Selects the line at `index` of the blame, as a click does.
+    pub(crate) fn select_blame_index(
+        &mut self,
+        window: WindowId,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.select_blame_index(index))
+        {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Jumps to the next (`1`) or previous (`-1`) stretch of lines of another
+    /// commit.
+    pub(crate) fn jump_blame_block(
+        &mut self,
+        window: WindowId,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.jump_blame_block(delta))
+        {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Selects the first line of the commit at `index` of the blame's commit
+    /// list.
+    pub(crate) fn select_blame_commit(
+        &mut self,
+        window: WindowId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.select_blame_commit(index))
+        {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Changes a blame option; the blame on screen is read again for it.
+    fn blame_option(
+        &mut self,
+        window: WindowId,
+        change: impl FnOnce(&mut Session) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self.session_mut(tab).is_some_and(change) {
+            self.sync_pages(tab, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_blame_ignore_whitespace(
+        &mut self,
+        window: WindowId,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.blame_option(
+            window,
+            |session| session.set_blame_ignore_whitespace(on),
+            cx,
+        );
+    }
+
+    pub(crate) fn set_blame_detect_movement(
+        &mut self,
+        window: WindowId,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.blame_option(window, |session| session.set_blame_detect_movement(on), cx);
+    }
+
+    pub(crate) fn toggle_blame_ignore(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.blame_option(window, Session::toggle_blame_ignore, cx);
+    }
+
+    /// Blames the file as it was before the selected line's commit: directly
+    /// when the line names that version, else once Git named the parent.
+    pub(crate) fn blame_older(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        let mut opened = false;
+        let step = self.session_mut(tab).map(|session| {
+            let step = session.blame_older();
+            if let Older::Previous { path, at } = &step {
+                opened = session.open_blame(BlameSubject {
+                    path: path.clone(),
+                    at: Some(at.clone()),
+                });
+            }
+            step
+        });
+        if opened {
+            self.sync_pages(tab, cx);
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(Older::Parent(oid)) = step {
+            self.run_blame_parent(tab, oid, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// Asks Git for the parent of `oid`; the file is blamed at it, or the page
+    /// says the commit is the root.
+    fn run_blame_parent(&mut self, tab: TabId, oid: CommitHash, cx: &mut Context<Self>) {
+        let Some(root) = self
+            .session_mut(tab)
+            .and_then(|session| session.root().map(|root| root.to_path_buf()))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(git_io::blame_parent(root, oid.clone()));
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |app, cx| {
+                let Some(session) = app.session_mut(tab) else {
+                    return;
+                };
+                if session.apply_blame_parent(&oid, outcome.map_err(|error| error.to_string())) {
+                    app.sync_pages(tab, cx);
+                    app.sync_details(tab, cx);
+                    app.sync_patch(tab, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Steps back along the trail of files blamed before.
+    pub(crate) fn blame_back(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.blame_navigation(window, Session::blame_back, cx);
+    }
+
+    /// Steps forward along the trail.
+    pub(crate) fn blame_forward(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.blame_navigation(window, Session::blame_forward, cx);
+    }
+
+    fn blame_navigation(
+        &mut self,
+        window: WindowId,
+        step: impl FnOnce(&mut Session) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self.session_mut(tab).is_some_and(step) {
+            self.sync_pages(tab, cx);
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+        }
+    }
+
+    /// Changes what the next statistic measures; the page computes it at once.
+    fn stats_option(
+        &mut self,
+        window: WindowId,
+        change: impl FnOnce(&mut Session) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self.session_mut(tab).is_some_and(change) {
+            self.sync_stats(tab, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_stats_over(
+        &mut self,
+        window: WindowId,
+        over: StatsOver,
+        cx: &mut Context<Self>,
+    ) {
+        self.stats_option(window, |session| session.set_stats_over(over), cx);
+    }
+
+    pub(crate) fn set_stats_span(
+        &mut self,
+        window: WindowId,
+        span: StatsSpan,
+        cx: &mut Context<Self>,
+    ) {
+        self.stats_option(window, |session| session.set_stats_span(span), cx);
+    }
+
+    /// Computes the statistic again, as Enter on the page asks.
+    pub(crate) fn refresh_stats(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        self.sync_stats(tab, cx);
+    }
+
+    /// Zooms the heat map into the directory `path` of the statistic.
+    pub(crate) fn zoom_heat_into(
+        &mut self,
+        window: WindowId,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self
+            .session_mut(tab)
+            .is_some_and(|session| session.zoom_heat_into(&path))
+        {
+            cx.notify();
+        }
+    }
+
+    /// Zooms the heat map out one directory.
+    pub(crate) fn zoom_heat_out(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(window) else {
+            return;
+        };
+        if self.session_mut(tab).is_some_and(Session::zoom_heat_out) {
+            cx.notify();
+        }
     }
 
     /// Runs one search request; a late answer is dropped by the session. The
@@ -1346,13 +2122,22 @@ impl AppState {
         delta: isize,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .session(window)
-            .is_some_and(|session| session.pane() == Pane::Search)
-        {
-            let step = delta.clamp(i32::MIN as isize, i32::MAX as isize) as i32;
-            self.select_search_hit(window, step, cx);
-            return;
+        let step = delta.clamp(i32::MIN as isize, i32::MAX as isize) as i32;
+        match self.session(window).map(|session| session.pane()) {
+            Some(Pane::Search) => {
+                self.select_search_hit(window, step, cx);
+                return;
+            }
+            Some(Pane::FileHistory) => {
+                self.move_history_selection(window, step, cx);
+                return;
+            }
+            Some(Pane::Blame) => {
+                self.move_blame_selection(window, step, cx);
+                return;
+            }
+            Some(Pane::Stats) => return,
+            _ => {}
         }
         let Some(tab) = self.active_tab(window) else {
             return;
@@ -1806,6 +2591,7 @@ impl AppState {
             .is_some_and(|session| session.swap_ends());
         if changed {
             self.sync_comparison(tab, cx);
+            self.sync_patch(tab, cx);
             cx.notify();
         }
     }
@@ -1818,6 +2604,8 @@ impl AppState {
             .session_mut(tab)
             .is_some_and(|session| session.clear_compare());
         if changed {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
             cx.notify();
         }
     }
@@ -1944,11 +2732,19 @@ impl AppState {
             cx.notify();
             return;
         }
-        if session.close_assistant()
-            || session.clear_compare()
-            || session.set_previewing(false)
-            || session.clear_selection()
-        {
+        if session.close_assistant() || session.clear_history_compare() || session.clear_compare() {
+            cx.notify();
+            return;
+        }
+        // The file history, the blame and the statistics pages leave for the
+        // pane they were opened from before anything under them is touched.
+        if session.close_page() {
+            self.sync_details(tab, cx);
+            self.sync_patch(tab, cx);
+            cx.notify();
+            return;
+        }
+        if session.set_previewing(false) || session.clear_selection() {
             moved = session
                 .selected_entry()
                 .map(|(_, entry)| entry.path.clone())
@@ -1966,6 +2762,7 @@ impl AppState {
     /// Requests the files of the comparison on screen unless they are already
     /// shown or already in flight for its ends.
     fn sync_comparison(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        self.sync_history_comparison(tab, cx);
         let Some(session) = self.session_mut(tab) else {
             return;
         };

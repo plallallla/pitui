@@ -24,9 +24,14 @@ use pitui_git::desktop::{
     PatchOptions, PatchText, Progress, Refs, RepoSummary, ScanError, ScanLimits, ScanOutcome,
     Snapshot,
     bisect_ops::{self, BisectError, BisectRegions, BisectState},
+    blame_ops::{self, Blame, BlameError, BlameRequest as GitBlameRequest},
     blob::{self, BlobRead},
     discard,
     discovery::Repository,
+    history_ops::{
+        self, FileHistory, HistoryError, HistoryRequest, LineHistory, LineHistoryError,
+        LineHistoryRequest,
+    },
     merge_ops::{
         self, FileRead, MergeError, MergePreview, MergeRequest, MergetoolConfig, RebasePreview,
         RebaseRequest, Side, SideEffects,
@@ -41,6 +46,7 @@ use pitui_git::desktop::{
     stash_ops::{
         self, ApplyOutcome, Deletion as StashDeletion, SaveOutcome, Stash, StashError, StashOptions,
     },
+    stats_ops::{self, Stats, StatsError, StatsRequest as GitStatsRequest},
     todo_ops::{self, PlanRequest, TodoError, TodoPlan},
 };
 
@@ -1200,6 +1206,57 @@ pub async fn blob(
 /// pass to Git before anything runs.
 pub async fn search(root: PathBuf, query: SearchQuery) -> Result<SearchOutcome, SearchError> {
     pitui_git::desktop::search::search(&root, &query)
+}
+
+/// The commits that changed one file — followed through its renames — or
+/// anything under one directory; see [`pitui_git::desktop::file_history`].
+/// The process is killed when `cancel` is set.
+pub async fn file_history(
+    root: PathBuf,
+    request: HistoryRequest,
+    cancel: Arc<AtomicBool>,
+) -> Result<FileHistory, HistoryError> {
+    history_ops::file_history(&root, &request, &cancel)
+}
+
+/// The commits that changed a range of lines of one file; see
+/// [`pitui_git::desktop::line_history`]. The process is killed when `cancel`
+/// is set.
+pub async fn line_history(
+    root: PathBuf,
+    request: LineHistoryRequest,
+    cancel: Arc<AtomicBool>,
+) -> Result<LineHistory, LineHistoryError> {
+    history_ops::line_history(&root, &request, &cancel)
+}
+
+/// Who wrote every line of one file; see [`pitui_git::desktop::blame`]. The
+/// process is killed when `cancel` is set.
+pub async fn blame(
+    root: PathBuf,
+    request: GitBlameRequest,
+    cancel: Arc<AtomicBool>,
+) -> Result<Blame, BlameError> {
+    blame_ops::blame(&root, &request, &cancel)
+}
+
+/// The first parent of a commit, `None` for a root commit; see
+/// [`pitui_git::desktop::parent`].
+pub async fn blame_parent(
+    root: PathBuf,
+    oid: CommitHash,
+) -> Result<Option<CommitHash>, GitFailure> {
+    blame_ops::parent(&root, &oid)
+}
+
+/// The statistics of the history; see [`pitui_git::desktop::stats`]. The
+/// process is killed when `cancel` is set.
+pub async fn stats(
+    root: PathBuf,
+    request: GitStatsRequest,
+    cancel: Arc<AtomicBool>,
+) -> Result<Stats, StatsError> {
+    stats_ops::stats(&root, &request, &cancel)
 }
 
 use std::sync::Arc;

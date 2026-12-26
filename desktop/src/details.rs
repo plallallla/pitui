@@ -10,6 +10,8 @@ use pitui_git::desktop::{ChangeKind, Details, FileChange};
 
 use std::rc::Rc;
 
+use crate::blame_state::BlameSubject;
+use crate::history_state::HistorySubject;
 use crate::patch_menu;
 use crate::state::{self, Copied, DetailsPage, Session};
 use crate::theme;
@@ -175,7 +177,10 @@ fn commit_body(
                 .selected_index()
                 .is_some_and(|index| session.is_own_commit(index));
             let refs = state::ref_labels(&row.decorations);
-            commit_content(details, &refs, session.details_parent(), own, cx)
+            let links = session
+                .details_target()
+                .map(|from| file_links_from(cx, from));
+            commit_content(details, &refs, session.details_parent(), own, links, cx)
         }
         (Some(_), _) => viewer::render_viewer(view, session, window, cx).into_any_element(),
         (None, Some(failure)) => failure_body(failure, cx).into_any_element(),
@@ -190,9 +195,10 @@ fn commit_content(
     refs: &[String],
     parent: usize,
     own: bool,
+    links: Option<FileLinks>,
     cx: &Context<Workspace>,
 ) -> AnyElement {
-    let links = parents_cell(
+    let parents = parents_cell(
         &details.parents,
         parent,
         &cx.entity(),
@@ -202,8 +208,9 @@ fn commit_content(
     scroll(vec![
         message_section(&details.message).into_any_element(),
         people_section(details, own).into_any_element(),
-        meta_section(&details.oid, refs, links).into_any_element(),
-        files_section(&details.files, "commit", Some(restore_from(cx))).into_any_element(),
+        meta_section(&details.oid, refs, parents).into_any_element(),
+        files_section_with(&details.files, "commit", Some(restore_from(cx)), links)
+            .into_any_element(),
     ])
     .into_any_element()
 }
@@ -685,6 +692,48 @@ fn oid_cell(oid: &CommitHash) -> Div {
 /// listed.
 pub(crate) type Restore = Rc<dyn Fn(&GitPath, &mut Window, &mut App) + 'static>;
 
+/// What a row's History and Blame buttons ask of the workspace, the way
+/// [`Restore`] asks it: open the page for the path, at the commit whose files
+/// are listed.
+type Navigate = Rc<dyn Fn(&GitPath, &mut Window, &mut App) + 'static>;
+
+/// The History and Blame buttons of one commit's file rows, as the calls they
+/// make on the workspace; cloned for every row.
+#[derive(Clone)]
+struct FileLinks {
+    history: Navigate,
+    blame: Navigate,
+}
+
+/// The links of one commit on screen, whose details the session loaded: the
+/// file's history starts at `from` instead of HEAD, and the version blamed is
+/// the one the commit holds.
+fn file_links_from(cx: &Context<Workspace>, from: CommitHash) -> FileLinks {
+    let blame_from = from.clone();
+    let history = cx.listener(move |view, path: &GitPath, _, cx| {
+        view.open_file_history(
+            HistorySubject::File {
+                path: path.clone(),
+                from: Some(from.clone()),
+            },
+            cx,
+        )
+    });
+    let blame = cx.listener(move |view, path: &GitPath, _, cx| {
+        view.open_blame(
+            BlameSubject {
+                path: path.clone(),
+                at: Some(blame_from.clone()),
+            },
+            cx,
+        )
+    });
+    FileLinks {
+        history: Rc::new(history),
+        blame: Rc::new(blame),
+    }
+}
+
 /// The Restore report of the main window, where the commit on screen is the
 /// one the session loaded.
 pub(crate) fn restore_from(cx: &Context<Workspace>) -> Restore {
@@ -702,6 +751,18 @@ pub(crate) fn files_section(
     files: &[FileChange],
     id: &'static str,
     restore: Option<Restore>,
+) -> Div {
+    files_section_with(files, id, restore, None)
+}
+
+/// [`files_section`] with the History and Blame buttons of the rows as well,
+/// which the commit details of the main window add; the other callers keep
+/// the Restore button alone.
+fn files_section_with(
+    files: &[FileChange],
+    id: &'static str,
+    restore: Option<Restore>,
+    links: Option<FileLinks>,
 ) -> Div {
     let mut children: Vec<AnyElement> = vec![
         div()
@@ -721,7 +782,9 @@ pub(crate) fn files_section(
             .iter()
             .take(MAX_FILE_ROWS)
             .enumerate()
-            .map(|(position, change)| file_row(id, position, change, restore.clone())),
+            .map(|(position, change)| {
+                file_row(id, position, change, restore.clone(), links.clone())
+            }),
     );
     if files.len() > MAX_FILE_ROWS {
         children.push(
@@ -744,12 +807,14 @@ pub(crate) fn files_section(
 
 /// One file: its status letter, then the path; a rename or copy shows the
 /// old path before an arrow. Where `restore` is given the row carries the
-/// Restore button that shows while the row is hovered.
+/// Restore button that shows while the row is hovered, and where `links` are
+/// given it carries History and Blame the same way.
 fn file_row(
     id: &'static str,
     position: usize,
     change: &FileChange,
     restore: Option<Restore>,
+    links: Option<FileLinks>,
 ) -> AnyElement {
     let path = match &change.old_path {
         Some(old) => format!("{} → {}", old.as_str(), change.path.as_str()),
@@ -757,7 +822,7 @@ fn file_row(
     };
     div()
         .id((id, position))
-        .when(restore.is_some(), |row| {
+        .when(restore.is_some() || links.is_some(), |row| {
             row.group(file_row_group(id, position))
         })
         .w_full()
@@ -781,17 +846,52 @@ fn file_row(
                 .child(path),
         )
         .children(restore.map(|restore| restore_button(id, position, &change.path, restore)))
+        .children(
+            links
+                .map(|links| link_buttons(id, position, change, links))
+                .unwrap_or_default(),
+        )
         .into_any_element()
 }
 
 /// The hover group of one file row, unique to it: the row is the group's only
-/// member, so its Restore button shows while that row is hovered and no other.
+/// member, so its buttons show while that row is hovered and no other.
 fn file_row_group(id: &str, position: usize) -> String {
     format!("{id}-file-row-{position}")
 }
 
+/// The History and Blame buttons of one row: the history of the path from the
+/// commit on screen, and the blame of the version that commit holds — which a
+/// `Deleted` change does not, so it offers the history alone.
+fn link_buttons(
+    id: &'static str,
+    position: usize,
+    change: &FileChange,
+    links: FileLinks,
+) -> Vec<Stateful<Div>> {
+    let FileLinks { history, blame } = links;
+    let group = file_row_group(id, position);
+    let path = change.path.clone();
+    let mut buttons = vec![hover_button(
+        (ElementId::from((id, position)), "history"),
+        "History",
+        &group,
+        move |_, window, cx| history(&path, window, cx),
+    )];
+    if change.kind != ChangeKind::Deleted {
+        let path = change.path.clone();
+        buttons.push(hover_button(
+            (ElementId::from((id, position)), "blame"),
+            "Blame",
+            &group,
+            move |_, window, cx| blame(&path, window, cx),
+        ));
+    }
+    buttons
+}
+
 /// The button that reports `path` to `restore`: hidden until its row is
-/// hovered, and not there to press while it is.
+/// hovered, and not there to press while it is not.
 fn restore_button(
     id: &'static str,
     position: usize,
@@ -799,13 +899,25 @@ fn restore_button(
     restore: Restore,
 ) -> Stateful<Div> {
     let path = path.clone();
-    small_button(
+    hover_button(
         (ElementId::from((id, position)), "restore"),
         "Restore\u{2026}",
+        &file_row_group(id, position),
         move |_, window, cx| restore(&path, window, cx),
     )
-    .invisible()
-    .group_hover(file_row_group(id, position), |style| style.visible())
+}
+
+/// A button hidden until the group it names — the row it sits in — is
+/// hovered. Shared with the file column, whose rows work the same way.
+pub(crate) fn hover_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    group: &str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    small_button(id, label, on_click)
+        .invisible()
+        .group_hover(group.to_owned(), |style| style.visible())
 }
 
 pub(crate) fn status_color(kind: ChangeKind) -> Hsla {

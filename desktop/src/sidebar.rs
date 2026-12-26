@@ -83,6 +83,14 @@ pub(crate) fn render_sidebar(
             session.is_some_and(Session::reflog_open),
             cx.listener(|view, _, _, cx| view.toggle_reflog(cx)),
         ))
+        // The statistics of the history: commits by author, weekday, hour
+        // and directory, over a span the page picks.
+        .child(toggle_row(
+            "nav-stats",
+            "Statistics",
+            session.is_some_and(|session| session.pane == Pane::Stats),
+            cx.listener(|view, _, window, cx| view.open_stats(window, cx)),
+        ))
         .child(div().flex_none().h(px(8.0)))
         .child(refs_header(session, cx))
         .children(session.map(|session| ref_filter(view, session, window, cx)))
