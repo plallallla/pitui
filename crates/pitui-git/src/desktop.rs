@@ -16,14 +16,21 @@
 //! [`remote_ops`] lists, tests, adds and removes remotes and runs fetch,
 //! clone and prune; [`sync_ops`] pushes, pulls and fast-forwards;
 //! [`merge_ops`] merges and rebases and settles conflicts; [`pick_ops`]
-//! cherry-picks and reverts; [`reset_ops`] resets with a backup ref; and
-//! [`reflog_ops`] reads where `HEAD` has been.
+//! cherry-picks and reverts; [`reset_ops`] resets with a backup ref;
+//! [`reflog_ops`] reads where `HEAD` has been; [`history_ops`] lists the
+//! commits behind one file, one directory or one range of lines; and
+//! [`blame_ops`] names the commit behind each line of a file; [`stats_ops`]
+//! counts commits by author, time and directory; and [`benchmark`] builds a
+//! repository of a fixed shape and times the reads above on it.
 
+pub mod benchmark;
 pub mod bisect_ops;
+pub mod blame_ops;
 pub mod blob;
 pub mod commit;
 pub mod discard;
 pub mod discovery;
+pub mod history_ops;
 pub mod init;
 pub mod merge_ops;
 pub mod ongoing;
@@ -38,14 +45,24 @@ pub mod scan;
 pub mod search;
 pub mod select;
 pub mod stash_ops;
+pub mod stats_ops;
 pub mod summary;
 pub mod sync_ops;
 pub mod todo_ops;
 pub mod writes;
 
+pub use benchmark::{Built, Environment, Fixture, Report, Sample, build, json, markdown, measure};
+pub use blame_ops::{
+    Blame, BlameCommit, BlameError, BlameLine, BlameRequest, MAX_BLAME_BYTES, blame, parent,
+};
 pub use commit::{
     CommitBlock, CommitContext, CommitError, CommitFailure, CommitHead, CommitReport,
     CommitRequest, SigningConfig, commit, commit_context,
+};
+pub use history_ops::{
+    FileHistory, FileHistoryEntry, HistoryError, HistoryRequest, HunkRange, LineHistory,
+    LineHistoryEntry, LineHistoryError, LineHistoryRequest, MAX_HISTORY_ENTRIES, MAX_HISTORY_PATHS,
+    file_history, line_history,
 };
 pub use init::{InitError, InitOptions, InitReport, init};
 pub use ongoing::{
@@ -69,6 +86,9 @@ pub use stash_ops::{
     ApplyOutcome, PopReport, SaveOutcome, Stash, StashDetails, StashError, StashOptions, apply,
     list, pop, rename, save,
 };
+pub use stats_ops::{
+    AuthorCount, DirectoryHeat, MonthCount, Stats, StatsError, StatsRequest, StatsScope, stats,
+};
 pub use summary::{
     MAX_BRANCHES, MAX_README_BYTES, MAX_TAGS, Readme, RemoteKind, RemoteSummary, RepoSummary,
     SummaryBranch, SummaryCommit, SummaryTag, Upstream, summary,
@@ -84,7 +104,9 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::atomic::AtomicBool,
     thread,
+    time::Duration,
 };
 
 use pitui_core::{Branch, CommitHash, GitPath, Tag, WorkingTreeChange};
@@ -97,6 +119,10 @@ const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// stderr is only ever reported as a failure reason, so longer output is cut.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// How often a Git running under a cancel flag is asked whether it exited or
+/// is to be stopped.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// Starting points one history chain may name; a longer list is reported
 /// instead of handed to Git as a megabyte of input.
@@ -987,7 +1013,40 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_accepting(cwd, args, Accept::Codes(expected_exit_codes), input, &[])
+    answered(run_git_accepting(
+        cwd,
+        args,
+        Accept::Codes(expected_exit_codes),
+        input,
+        &[],
+        None,
+    )?)
+}
+
+/// Like [`run_git`] while `cancel` stays clear: a query a client no longer
+/// wants is stopped rather than left running. Git is watched while it runs;
+/// the moment the flag is set it is ended — with everything it started, see
+/// [`stop_git`] — and waited for, and `None` says it was stopped: nothing it
+/// had printed counts as an answer, whatever it got to. A flag that is already
+/// set when this is called runs nothing.
+pub(super) fn run_git_unless<I, S>(
+    cwd: &Path,
+    args: I,
+    expected_exit_codes: &[i32],
+    cancel: &AtomicBool,
+) -> Result<Option<Output>, GitFailure>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_accepting(
+        cwd,
+        args,
+        Accept::Codes(expected_exit_codes),
+        &[],
+        &[],
+        Some(cancel),
+    )
 }
 
 /// Like [`run_git`] for a command whose exit status is not the answer.
@@ -1003,7 +1062,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_accepting(cwd, args, Accept::Any, input, &[])
+    answered(run_git_accepting(cwd, args, Accept::Any, input, &[], None)?)
 }
 
 /// Which exit statuses count as Git having answered.
@@ -1026,20 +1085,32 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_accepting(cwd, args, Accept::Any, input, env)
+    answered(run_git_accepting(cwd, args, Accept::Any, input, env, None)?)
 }
 
+/// The answer of a Git that had no cancel flag to stop it.
+fn answered(answer: Option<Output>) -> Result<Output, GitFailure> {
+    answer.ok_or_else(|| GitFailure::new("git", "Git was stopped before it answered"))
+}
+
+/// Runs Git and returns its output when it exited with an accepted status, or
+/// `None` when `cancel` — watched the whole while — was set: Git is stopped
+/// and waited for first, so no pipe of it outlives this call.
 fn run_git_accepting<I, S>(
     cwd: &Path,
     args: I,
     accept: Accept<'_>,
     input: &[u8],
     env: &[(&str, &OsStr)],
-) -> Result<Output, GitFailure>
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Output>, GitFailure>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Ok(None);
+    }
     let args = args
         .into_iter()
         .map(|argument| argument.as_ref().to_os_string())
@@ -1060,7 +1131,8 @@ where
     let stdin = child.stdin.take();
     // All pipes are served concurrently so Git never blocks on a full pipe
     // while this thread waits on another one: a long tip list is written at
-    // the same time as stdout is drained. The child is always reaped.
+    // the same time as stdout is drained. The child is always reaped, by the
+    // watcher when it is stopped and here otherwise.
     let read = thread::scope(|scope| {
         let stderr_task = scope.spawn(move || read_capped(&mut stderr, MAX_STDERR_BYTES));
         if let Some(mut stdin) = stdin {
@@ -1069,6 +1141,23 @@ where
                 // exit status reports; dropping the handle closes the pipe so
                 // Git sees EOF.
                 let _ = stdin.write_all(input);
+            });
+        }
+        if let Some(cancel) = cancel {
+            scope.spawn(|| {
+                loop {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        stop_git(&mut child);
+                        return;
+                    }
+                    match child.try_wait() {
+                        // The status stays with the child for the `wait` below.
+                        Ok(Some(_)) => return,
+                        Ok(None) => {}
+                        Err(_) => return,
+                    }
+                    thread::sleep(CANCEL_POLL);
+                }
             });
         }
         let stdout_read = read_capped(&mut stdout, MAX_OUTPUT_BYTES);
@@ -1085,6 +1174,11 @@ where
         .map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
     let (stdout, exceeded, stderr) =
         read.map_err(|error| GitFailure::new(shown.clone(), error.to_string()))?;
+    // A cancel that came in the same breath as Git's exit still counts, as
+    // whoever asked to stop is told the query was stopped.
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Ok(None);
+    }
     if exceeded {
         return Err(GitFailure::new(
             shown,
@@ -1096,11 +1190,11 @@ where
         Accept::Any => status.code().is_some(),
     };
     if accepted {
-        Ok(Output {
+        Ok(Some(Output {
             status,
             stdout,
             stderr,
-        })
+        }))
     } else {
         Err(GitFailure::new(
             shown,
@@ -1135,3 +1229,120 @@ fn hide_console(command: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_console(_command: &mut Command) {}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io,
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::run_git_unless;
+
+    /// A server on 127.0.0.1 that accepts Git's `git://` connections and never
+    /// answers: a Git talking to it waits until something stops it.
+    struct HangingServer {
+        url: String,
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl HangingServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread = {
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    let mut held = Vec::new();
+                    while !stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => held.push(stream),
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    drop(held);
+                })
+            };
+            Self {
+                url: format!("git://127.0.0.1:{port}/none.git"),
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for HangingServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    /// Sets `flag` once `later` has passed, from another thread.
+    fn cancel_after(flag: &Arc<AtomicBool>, later: Duration) -> thread::JoinHandle<()> {
+        let flag = Arc::clone(flag);
+        thread::spawn(move || {
+            thread::sleep(later);
+            flag.store(true, Ordering::SeqCst);
+        })
+    }
+
+    #[test]
+    fn a_cancel_flag_set_beforehand_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not a repository: Git would fail, so an answer proves it ran.
+        let flag = AtomicBool::new(true);
+        let answer = run_git_unless(dir.path(), ["log"], &[0], &flag).unwrap();
+        assert!(answer.is_none());
+    }
+
+    #[test]
+    fn a_git_that_waits_is_stopped_once_the_flag_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = HangingServer::start();
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = cancel_after(&flag, Duration::from_millis(300));
+        let started = Instant::now();
+        let answer = run_git_unless(dir.path(), ["ls-remote", &server.url], &[0], &flag).unwrap();
+        setter.join().unwrap();
+        assert!(answer.is_none(), "Git was stopped, not answered");
+        // Far less than Git would have waited on the silent server.
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_git_that_answers_is_returned_while_the_flag_stays_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = AtomicBool::new(false);
+        let answer = run_git_unless(dir.path(), ["--version"], &[0], &flag)
+            .unwrap()
+            .expect("Git answered");
+        let version = String::from_utf8_lossy(&answer.stdout);
+        assert!(version.starts_with("git version"), "{version}");
+    }
+
+    #[test]
+    fn a_git_that_fails_reports_git_s_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = AtomicBool::new(false);
+        let failure = run_git_unless(dir.path(), ["log"], &[0], &flag).unwrap_err();
+        assert!(
+            failure.to_string().contains("not a git repository"),
+            "{failure}"
+        );
+    }
+}
