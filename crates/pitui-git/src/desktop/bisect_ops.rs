@@ -1,6 +1,6 @@
 //! `git bisect`: the state, the marks, and the way back.
 //!
-//! What Git does here was verified with 2.54, and the code relies on it:
+//! What Git does here was verified with 2.54 and 2.56, and the code relies on it:
 //!
 //! * The region Git bisects is the ancestors of `refs/bisect/bad` that no
 //!   `refs/bisect/good-<oid>` reaches. A skipped commit stays in the region —
@@ -8,15 +8,17 @@
 //!   candidates listed here are the suspects, skipped ones included, because
 //!   any of them may still be the first bad commit.
 //! * When the region is the bad commit alone, the bisect is done and Git
-//!   prints "<oid> is the first bad commit", followed by `git show` of it.
-//!   When nothing but skipped commits remain, Git exits with "The first bad
-//!   commit could be any of:" and the bisect stays in progress: ambiguous.
-//!   Nothing is claimed in that case that Git did not say.
+//!   prints "<oid> is the first bad commit" (2.56 quotes the term: "the first
+//!   'bad' commit"), followed by `git show` of it. When nothing but skipped
+//!   commits remain, Git exits with "The first bad commit could be any of:"
+//!   and the bisect stays in progress: ambiguous. Nothing is claimed in that
+//!   case that Git did not say. The decision is read from the refs, never
+//!   from this text, which is passed on to the client as Git said it.
 //! * `git bisect start` writes `BISECT_LOG` at once, so the bisect is in
 //!   progress before any term is known ("waiting for both good and bad
-//!   commits"), and a start over a stopped cherry-pick succeeds only for the
-//!   first mark to fail on the unmerged index — so the operation is refused
-//!   here before Git runs.
+//!   commits", quoted the same way by 2.56), and a start over a stopped
+//!   cherry-pick succeeds only for the first mark to fail on the unmerged
+//!   index — so the operation is refused here before Git runs.
 //! * `bisect start <rev>...` takes the first revision as bad and the rest as
 //!   good; good commits without a bad one are given to `bisect good` after a
 //!   bare start, which Git accepts.

@@ -243,6 +243,12 @@ fn oids(commits: &[BisectCommit]) -> Vec<CommitHash> {
     commits.iter().map(|commit| commit.oid.clone()).collect()
 }
 
+/// What Git said with the quotes Git 2.56 puts around the terms dropped
+/// ("waiting for 'bad' commit"); older Git says the same without them.
+fn unquoted(said: &str) -> String {
+    said.replace("'bad'", "bad").replace("'good'", "good")
+}
+
 /// A repository with ten commits on `main` after the initial one, and a bisect
 /// started from its tip as bad and `c1` as good: nine suspects.
 fn started() -> (Repo, Vec<CommitHash>) {
@@ -363,7 +369,7 @@ fn a_mark_that_leaves_the_bad_commit_alone_names_the_first_bad_commit() {
         Some("c1".to_string())
     );
     assert!(
-        report.said.contains("is the first bad commit"),
+        unquoted(&report.said).contains("is the first bad commit"),
         "{}",
         report.said
     );
@@ -604,7 +610,7 @@ fn a_start_with_good_commits_alone_waits_for_the_bad_one() {
     .unwrap();
     assert!(report.state.running);
     assert!(
-        report.said.contains("waiting for bad commit"),
+        unquoted(&report.said).contains("waiting for bad commit"),
         "{}",
         report.said
     );
