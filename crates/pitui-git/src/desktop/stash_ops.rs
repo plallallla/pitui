@@ -37,6 +37,9 @@
 //! moved rather than by Git's exit status: a staged-only save of a file whose
 //! working tree holds changes beyond the staged ones makes the entry, then
 //! says `Cannot remove worktree changes` and leaves the working tree as it is.
+//! The same state saved twice within one second is one commit, which the top
+//! entry already is: Git stores it again without a new entry and says it
+//! saved, so the save is reported with the top entry, which holds the state.
 //! Neither push nor apply takes the exit status for an answer, because Git
 //! builds disagree on it: 2.54 folds every result to 0 or 1, 2.56 keeps 1 for
 //! conflicts and exits 128 for every other failure. Both read the repository
@@ -88,6 +91,9 @@ const OVERWRITTEN: &str = "would be overwritten";
 
 /// What `git stash push` prints when it found nothing to save.
 const NOTHING_TO_SAVE: &str = "No local changes to save";
+
+/// What `git stash push` prints once it stored the entry.
+const SAVED_STATE: &str = "Saved working directory";
 
 const KEEP_AND_STAGED_ONLY: &str = "A stash cannot keep the index and take only what is staged at the same time: Git would revert the working tree to HEAD while the index kept the staged changes; nothing was stashed";
 
@@ -224,7 +230,8 @@ pub enum SaveOutcome {
 /// is a working tree reverted to `HEAD` under an index that keeps the staged
 /// changes. Whether an entry was made is read from `refs/stash` before and
 /// after, so a working tree with nothing to save is [`SaveOutcome::NothingToSave`]
-/// whatever Git printed.
+/// whatever Git printed. When the tip stayed but Git said it saved, the state
+/// was the top entry's already and that entry is reported.
 pub fn save(
     root: &Path,
     paths: Option<&[GitPath]>,
@@ -271,8 +278,22 @@ pub fn save(
     // entry first and may still fail to put the working tree back.
     let output = run_git_any(root, args, &input)?;
     let after = tip(root)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     if before == after {
-        let said_nothing = String::from_utf8_lossy(&output.stdout).contains(NOTHING_TO_SAVE);
+        let said_nothing = stdout.contains(NOTHING_TO_SAVE);
+        let said_saved = stdout.contains(SAVED_STATE);
+        if !said_nothing && said_saved {
+            // The commit Git made is the one the top entry is — the same state
+            // saved again within the second — so Git added no entry; the top
+            // one holds what was saved.
+            let top = list(root)?.into_iter().next().ok_or_else(|| {
+                GitFailure::new(
+                    PUSH_COMMAND,
+                    "Git said it saved, but the stash list is empty",
+                )
+            })?;
+            return Ok(SaveOutcome::Saved(top));
+        }
         if output.status.success() || said_nothing {
             return Ok(SaveOutcome::NothingToSave);
         }

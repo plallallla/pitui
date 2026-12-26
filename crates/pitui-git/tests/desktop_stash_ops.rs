@@ -362,6 +362,9 @@ fn a_whole_tree_save_takes_staged_and_unstaged_changes_and_the_options_say_what_
     repo.restore();
 
     // `keep_index`: what was staged stays staged, and the entry holds it too.
+    // The message makes this entry its own commit: the state is the first
+    // entry's, and the same state saved again within the second is a case of
+    // its own below.
     repo.write("a.txt", "staged\n");
     repo.stage(&["a.txt"]);
     repo.write("b.txt", "unstaged\n");
@@ -369,6 +372,7 @@ fn a_whole_tree_save_takes_staged_and_unstaged_changes_and_the_options_say_what_
         &repo,
         StashOptions {
             keep_index: true,
+            message: Some("kept".to_string()),
             ..StashOptions::default()
         },
     );
@@ -518,6 +522,7 @@ fn a_staged_only_save_takes_what_is_staged_and_leaves_the_rest() {
         &repo,
         StashOptions {
             staged_only: true,
+            message: Some("beyond".to_string()),
             ..StashOptions::default()
         },
     );
@@ -526,6 +531,76 @@ fn a_staged_only_save_takes_what_is_staged_and_leaves_the_rest() {
     assert_eq!(repo.stashes(), [again.oid.clone(), stash.oid]);
     let StashDetails { staged, .. } = details(&repo.path, &again).unwrap();
     assert_eq!(paths_of(&staged), ["a.txt"]);
+}
+
+/// Waits until the clock is just past a second boundary, so that what the
+/// test does next — a handful of Git commands — most likely falls into one
+/// second. Git stamps commits with the second only, so two commits of the same
+/// content, message and parents made in that window are the same commit;
+/// whether the clock and the machine's load grant that is not the test's to
+/// say, so a test using this checks both outcomes.
+fn just_past_a_second_boundary() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let gone = now.subsec_millis();
+    if gone >= 250 {
+        std::thread::sleep(std::time::Duration::from_millis(
+            u64::from(1000 - gone) + 10,
+        ));
+    }
+}
+
+#[test]
+fn the_same_state_saved_again_within_the_second_is_reported_with_the_entry_that_holds_it() {
+    // The commit `git stash push` makes is its trees, its parents, its message
+    // and the second it was made in: the same state saved twice in one second
+    // is the commit `refs/stash` points at, which Git stores again without a
+    // new entry while saying it saved. The save is reported with that entry,
+    // and the working tree was put back as for any save.
+    let repo = Repo::new();
+    repo.write("a.txt", "same\n");
+    just_past_a_second_boundary();
+    let whole = save_all(&repo, StashOptions::default());
+    repo.write("a.txt", "same\n");
+    let again = save_all(&repo, StashOptions::default());
+    // Git added no entry when both saves made the same commit, and the top
+    // entry is what the second save is reported with.
+    let mut listed = vec![whole.oid.clone()];
+    if again.oid != whole.oid {
+        listed.insert(0, again.oid.clone());
+    }
+    assert_eq!(repo.stashes(), listed);
+    assert_eq!(repo.read("a.txt"), "a\n");
+    assert_eq!(repo.status(), "");
+
+    // A staged-only save Git cannot put back is reported the same way: the
+    // entry holds the staged state, the working tree keeps the rest.
+    repo.write("a.txt", "staged\n");
+    repo.stage(&["a.txt"]);
+    repo.write("a.txt", "further\n");
+    just_past_a_second_boundary();
+    let staged = save_all(
+        &repo,
+        StashOptions {
+            staged_only: true,
+            ..StashOptions::default()
+        },
+    );
+    let staged_again = save_all(
+        &repo,
+        StashOptions {
+            staged_only: true,
+            ..StashOptions::default()
+        },
+    );
+    if staged_again.oid != staged.oid {
+        listed.insert(0, staged.oid.clone());
+    }
+    listed.insert(0, staged_again.oid.clone());
+    assert_eq!(repo.stashes(), listed);
+    assert_eq!(repo.status(), "MM a.txt");
+    assert_eq!(repo.read("a.txt"), "further\n");
 }
 
 #[test]
