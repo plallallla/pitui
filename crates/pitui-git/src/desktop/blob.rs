@@ -88,7 +88,11 @@ pub fn read(
 /// failures — a symlink's own file is the path it names, which is not
 /// something to decode, and following it could read a file outside the
 /// worktree.
-fn worktree_blob(root: &Path, path: &GitPath, limit: usize) -> Result<BlobRead, GitFailure> {
+pub(super) fn worktree_blob(
+    root: &Path,
+    path: &GitPath,
+    limit: usize,
+) -> Result<BlobRead, GitFailure> {
     let shown = format!("read {path}");
     refuse_outside_worktree(&shown, path)?;
     let file = root.join(path.to_os_string());
@@ -252,7 +256,7 @@ fn tree_blob(
 /// answer instead of the whole blob, and it is what the answer is checked
 /// against: bytes of another length than Git reported belong to some other
 /// object, and handing them out as this file's would show the wrong image.
-fn object_blob(root: &Path, oid: &str, limit: usize) -> Result<BlobRead, GitFailure> {
+pub(super) fn object_blob(root: &Path, oid: &str, limit: usize) -> Result<BlobRead, GitFailure> {
     let size = blob_size(root, oid)?;
     if size > limit as u64 {
         return Ok(BlobRead::TooLarge { size });

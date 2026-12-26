@@ -763,6 +763,66 @@ fn commit_context_counts_the_conflicted_paths_a_merge_left_behind() {
 }
 
 #[test]
+fn commit_context_offers_the_message_a_squash_left() {
+    with_isolated_config("commit_context_offers_the_message_a_squash_left", || {
+        let repository = Repo::worktree();
+        repository.write("a.txt", "base\n");
+        repository.commit_fixture("base");
+        repository.git(&["checkout", "-q", "-b", "side"]);
+        repository.write("d.txt", "d\n");
+        repository.commit_fixture("side adds d");
+        repository.git(&["checkout", "-q", "main"]);
+        assert_eq!(
+            commit_context(&repository.path).unwrap().squash_message,
+            None
+        );
+
+        // Git's own squash: the changes staged, HEAD where it was, and the
+        // message it prepared in the git-dir.
+        let squash = repository.try_git(&["merge", "--squash", "side"]);
+        assert!(
+            squash.status.success(),
+            "the fixture's squash failed: {}",
+            String::from_utf8_lossy(&squash.stderr)
+        );
+        let context = commit_context(&repository.path).unwrap();
+        assert_eq!((context.unmerged_paths, context.staged_paths), (0, 1));
+        let message = context
+            .squash_message
+            .unwrap_or_else(|| panic!("expected the message of the squash"));
+        let side = repository.git(&["rev-parse", "--short", "side"]);
+        assert!(
+            message.contains("Squashed commit of the following:")
+                && message.contains("side adds d")
+                && message.contains(&side),
+            "{message} | {side}"
+        );
+        assert!(message.ends_with('\n'), "{message}");
+
+        // Committing the staged changes is what Git waits for; the message is
+        // gone afterwards, and so it is after the squash is undone.
+        repository.git(&["commit", "-q", "-m", "one commit for side"]);
+        assert_eq!(
+            commit_context(&repository.path).unwrap().squash_message,
+            None
+        );
+        repository.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        repository.try_git(&["merge", "--squash", "side"]);
+        assert!(
+            commit_context(&repository.path)
+                .unwrap()
+                .squash_message
+                .is_some()
+        );
+        repository.git(&["reset", "-q", "--hard"]);
+        assert_eq!(
+            commit_context(&repository.path).unwrap().squash_message,
+            None
+        );
+    });
+}
+
+#[test]
 fn an_amend_of_an_unborn_branch_is_gits_own_refusal() {
     with_isolated_config("an_amend_of_an_unborn_branch_is_gits_own_refusal", || {
         let repository = Repo::worktree();

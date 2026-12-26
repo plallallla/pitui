@@ -133,6 +133,11 @@ pub struct CommitContext {
     /// The content of the file `commit.template` names, when one is configured
     /// and readable.
     pub template: Option<String>,
+    /// The message Git prepared for the commit after `git merge --squash`: the
+    /// `SQUASH_MSG` file of the git-dir, its `#` lines included, which the
+    /// commit's cleanup drops. The editor offers it as the starting message, as
+    /// `git commit` would; `None` when no squash is waiting.
+    pub squash_message: Option<String>,
     /// Git's own explanation of the missing committer identity, when
     /// `git var GIT_COMMITTER_IDENT` fails.
     pub identity_missing: Option<String>,
@@ -239,6 +244,7 @@ pub fn commit_context(root: &Path) -> Result<CommitContext, GitFailure> {
     Ok(CommitContext {
         signing: signing_config(root)?,
         template: commit_template(root)?,
+        squash_message: squash_message(root)?,
         identity_missing: missing_identity(root)?,
         staged_paths: staged_paths(root)?,
         unmerged_paths: unmerged_paths(root)?,
@@ -366,16 +372,30 @@ struct EditMsg {
 }
 
 /// Where `COMMIT_EDITMSG` is, resolved before the commit runs so the file can
-/// be compared with itself afterwards.
-///
-/// Git names the file and it is read only when it lies inside the git-dir of
-/// this worktree, so no configuration can make this boundary read a file of
-/// somebody else's choosing. Both paths are canonicalized for that comparison:
-/// the worktree root the caller passed may contain a symlink, in which case the
-/// two spellings would not share a prefix. Nothing here is worth failing a
-/// commit over, so an unresolvable path simply means there is no draft.
+/// be compared with itself afterwards; what it held is kept beside it. Nothing
+/// here is worth failing a commit over, so an unresolvable path simply means
+/// there is no draft.
 fn edit_message_file(root: &Path) -> Result<Option<EditMsg>, GitFailure> {
-    let file = run(root, ["rev-parse", "--git-path", "COMMIT_EDITMSG"])?;
+    let Some(path) = git_dir_file(root, "COMMIT_EDITMSG")? else {
+        return Ok(None);
+    };
+    let before = fs::metadata(&path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .zip(fs::read(&path).ok());
+    Ok(Some(EditMsg { before, path }))
+}
+
+/// Where the file `name` of the git-dir lies (`--git-path`), when Git names it
+/// and it lies inside the git-dir of this worktree.
+///
+/// The file is read only there, so no configuration can make this boundary read
+/// a file of somebody else's choosing. Both paths are canonicalized for that
+/// comparison: the worktree root the caller passed may contain a symlink, in
+/// which case the two spellings would not share a prefix. Nothing here is worth
+/// failing a commit over, so an unresolvable path simply means there is no file.
+fn git_dir_file(root: &Path, name: &str) -> Result<Option<PathBuf>, GitFailure> {
+    let file = run(root, ["rev-parse", "--git-path", name])?;
     let file = path_from_bytes(strip_newline(&file.stdout));
     let file = if file.is_absolute() {
         file
@@ -397,12 +417,25 @@ fn edit_message_file(root: &Path) -> Result<Option<EditMsg>, GitFailure> {
     if !parent.starts_with(&dir) {
         return Ok(None);
     }
-    let path = parent.join(name);
-    let before = fs::metadata(&path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .zip(fs::read(&path).ok());
-    Ok(Some(EditMsg { before, path }))
+    Ok(Some(parent.join(name)))
+}
+
+/// The message Git prepared after `git merge --squash`, from the `SQUASH_MSG`
+/// file of the git-dir, which Git removes once the commit is made. It is
+/// offered as the starting message, `#` lines included, as `git commit` opens
+/// it; a file that is not there, cannot be read or lies outside the git-dir
+/// simply means no squash is waiting.
+fn squash_message(root: &Path) -> Result<Option<String>, GitFailure> {
+    let Some(file) = git_dir_file(root, "SQUASH_MSG")? else {
+        return Ok(None);
+    };
+    let Ok(bytes) = fs::read(file) else {
+        return Ok(None);
+    };
+    Ok(Some(sanitize_log_text(
+        &String::from_utf8_lossy(&bytes),
+        MAX_TEXT_CHARS,
+    )))
 }
 
 /// The message a hook left in the message file, when it is one.

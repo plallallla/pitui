@@ -21,6 +21,7 @@ pub mod commit;
 pub mod discard;
 pub mod discovery;
 pub mod init;
+pub mod merge_ops;
 pub mod ongoing;
 pub mod patch;
 pub mod patch_io;

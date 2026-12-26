@@ -855,6 +855,25 @@ fn is_pull_detail(line: &str) -> bool {
         || line.starts_with("Rebasing (")
 }
 
+/// What became of an autostash, from the lines Git printed about it: the
+/// words are the same for a pull, a merge and a rebase, and nothing said
+/// means nothing was stashed. An operation that stopped keeps its autostash
+/// without saying more, which [`settle_autostash`] settles from the index.
+pub(super) fn autostash_from(lines: &[String]) -> Autostash {
+    let said = |needle: &str| lines.iter().any(|line| line.contains(needle));
+    if said("Applying autostash resulted in conflicts.")
+        || said("Your local changes are stashed, however applying them")
+    {
+        Autostash::Conflict
+    } else if said("Applied autostash.") {
+        Autostash::Applied
+    } else if said("Created autostash:") || said("Autostash exists; creating a new stash entry.") {
+        Autostash::Kept
+    } else {
+        Autostash::NotNeeded
+    }
+}
+
 /// Reads what a pull did from its exit status and what it printed on either
 /// stream, and from `HEAD` before and after.
 fn pull_report(
@@ -866,17 +885,7 @@ fn pull_report(
     notes: Vec<String>,
 ) -> Result<PullReport, PullError> {
     let said = |needle: &str| lines.iter().any(|line| line.contains(needle));
-    let autostash = if said("Applying autostash resulted in conflicts.")
-        || said("Your local changes are stashed, however applying them")
-    {
-        Autostash::Conflict
-    } else if said("Applied autostash.") {
-        Autostash::Applied
-    } else if said("Created autostash:") || said("Autostash exists; creating a new stash entry.") {
-        Autostash::Kept
-    } else {
-        Autostash::NotNeeded
-    };
+    let autostash = autostash_from(lines);
     let report = |outcome| PullReport {
         upstream: upstream.label.clone(),
         outcome,
