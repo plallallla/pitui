@@ -695,7 +695,7 @@ fn paths_text(paths: &[GitPath]) -> String {
 
 /// The first lines of what Git said as one sentence, with a count of the rest;
 /// `None` when Git said nothing worth showing.
-fn said_lines(said: &[String]) -> Option<String> {
+pub(crate) fn said_lines(said: &[String]) -> Option<String> {
     if said.is_empty() {
         return None;
     }

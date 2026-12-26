@@ -18,9 +18,11 @@ use gpui::{
 };
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::GitFailure;
+use pitui_git::desktop::bisect_ops::Mark;
 use pitui_git::desktop::merge_ops::{MergeMode, Side};
 use pitui_git::desktop::patch_io::{Exported, ImportMode, PatchError};
 use pitui_git::desktop::reset_ops::ResetMode;
+use pitui_git::desktop::todo_ops::{PlanRequest, TodoVerb};
 use pitui_git::desktop::{
     Action, CommitContext, CommitError, CommitReport, Conflict, DiffEnd, HistoryPage,
     discard::RestoreTarget,
@@ -57,6 +59,7 @@ use crate::state::{
 use crate::sync_dialogs::{PushCandidate, remote_of};
 use crate::tabs::{OpenWindows, TabId, WindowId, WorktreeKey};
 use crate::text_input::{Key, Outcome as EditOutcome};
+use crate::todo_dialogs::{TodoOption, TodoPreset};
 use crate::watcher::{POLL, WorktreeWatcher};
 
 pub struct AppState {
@@ -781,6 +784,8 @@ impl AppState {
             progress,
             conflicts,
             stashes,
+            bisect,
+            bisect_regions,
         } = loaded;
         // The list lands before the history it shapes; a failure to read it
         // costs the list alone, and the snapshot that landed says so.
@@ -800,6 +805,7 @@ impl AppState {
                 // writes ran must not start under an operation in progress.
                 let unmerged = self.session_mut(tab).is_some_and(|session| {
                     session.apply_progress(progress, conflicts);
+                    session.apply_bisect(bisect, bisect_regions);
                     if listed && let Some(problem) = stash_problem {
                         session.set_notice(Some(format!(
                             "The history is shown without its stashes: {problem}"
@@ -2813,6 +2819,11 @@ impl AppState {
                     );
                 }
             }
+            // The todo dialog stays under the question; a yes queues the
+            // rebase it describes and closes it.
+            ConfirmKind::RewriteHistory { .. } => {
+                refs = session.run_confirmed_todo();
+            }
             _ => {}
         }
         self.pump_writes(tab, cx);
@@ -3682,8 +3693,182 @@ impl AppState {
                 })
                 .detach();
             }
+            Some(RefDialog::RebaseTodo(draft)) => {
+                if draft.plan().is_some() {
+                    return;
+                }
+                let key = draft.request_key();
+                let request = draft.request.clone();
+                let task = cx.background_spawn(git_io::todo_plan(root, request));
+                cx.spawn(async move |this, cx| {
+                    let plan = task.await;
+                    _ = this.update(cx, |app, cx| {
+                        if app
+                            .session_mut(tab)
+                            .is_some_and(|session| session.set_todo_plan(&key, plan))
+                        {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
             _ => {}
         }
+    }
+
+    /// Opens the interactive rebase of `request` — a branch from its
+    /// upstream, from a commit or from the root — with the quick rewrite
+    /// `preset` to apply once the plan is here; the plan is read in the
+    /// background.
+    pub(crate) fn open_todo_dialog(
+        &mut self,
+        window: WindowId,
+        request: PlanRequest,
+        preset: TodoPreset,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.open_ref_dialog(
+            window,
+            |session| session.open_todo_dialog(request, preset),
+            cx,
+        ) {
+            return false;
+        }
+        if let Some(tab) = self.active_tab(window) {
+            self.predict_in(tab, cx);
+        }
+        true
+    }
+
+    /// Selects the step `index` of the todo, or grows the range to it with
+    /// `extend`.
+    pub(crate) fn todo_select(
+        &mut self,
+        window: WindowId,
+        index: Option<usize>,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.todo_select(index, extend), cx);
+    }
+
+    /// Moves the selection of the todo up or down a step.
+    pub(crate) fn todo_move_selection(
+        &mut self,
+        window: WindowId,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.todo_move_selection(delta), cx);
+    }
+
+    /// Moves the selected steps of the todo up or down a place.
+    pub(crate) fn todo_move_selection_by(
+        &mut self,
+        window: WindowId,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.todo_move_selection_by(delta), cx);
+    }
+
+    /// Drags the step at `from` of the todo to `to`.
+    pub(crate) fn todo_move_step(
+        &mut self,
+        window: WindowId,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.todo_move_step(from, to), cx);
+    }
+
+    /// Gives the selected steps of the todo `verb`.
+    pub(crate) fn todo_set_verb(
+        &mut self,
+        window: WindowId,
+        verb: TodoVerb,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.todo_set_verb(verb), cx);
+    }
+
+    /// Opens the subject editor of the step `index` of the todo.
+    pub(crate) fn todo_begin_message(
+        &mut self,
+        window: WindowId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.todo_begin_message(index), cx);
+    }
+
+    /// Closes the subject editor of the todo, taking the subject as it stands.
+    pub(crate) fn todo_save_message(&mut self, window: WindowId, cx: &mut Context<Self>) {
+        self.run_session_action(window, Session::todo_save_message, cx);
+    }
+
+    /// Flips a switch of the todo.
+    pub(crate) fn todo_toggle(
+        &mut self,
+        window: WindowId,
+        option: TodoOption,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.todo_toggle(option), cx);
+    }
+
+    /// Shows the review page of the todo instead of the list, or the list.
+    pub(crate) fn todo_set_review(
+        &mut self,
+        window: WindowId,
+        review: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_action(window, |session| session.todo_set_review(review), cx);
+    }
+
+    /// Starts a bisect with `bad` marked bad, `None` for `HEAD`; the terms are
+    /// resolved by Git and the job runs alone.
+    pub(crate) fn start_bisect(
+        &mut self,
+        window: WindowId,
+        bad: Option<CommitHash>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.active_tab(window) else {
+            return false;
+        };
+        if !self
+            .session_mut(tab)
+            .is_some_and(|session| session.start_bisect(bad))
+        {
+            return false;
+        }
+        self.run_ref_job_in(tab, cx);
+        true
+    }
+
+    /// Marks `oids` good, bad or skipped in the bisect in progress.
+    pub(crate) fn mark_bisect(
+        &mut self,
+        window: WindowId,
+        mark: Mark,
+        oids: Vec<CommitHash>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.active_tab(window) else {
+            return false;
+        };
+        if !self
+            .session_mut(tab)
+            .is_some_and(|session| session.mark_bisect(mark, oids))
+        {
+            return false;
+        }
+        self.run_ref_job_in(tab, cx);
+        true
     }
 
     /// Picks the merge strategy.

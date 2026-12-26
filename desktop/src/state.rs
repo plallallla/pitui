@@ -15,11 +15,13 @@ use pitui_core::{
     WorkingTreeChange, visible_position, visible_rows,
 };
 use pitui_git::GitFailure;
+use pitui_git::desktop::bisect_ops::{BisectRegions, BisectState, Mark};
 use pitui_git::desktop::merge_ops::{
     MergeError, MergeMode, MergePreview, MergetoolConfig, RebasePreview, Side, SideEffects,
 };
 use pitui_git::desktop::patch_io::{ImportMode, PatchPreview};
 use pitui_git::desktop::pick_ops::PickPreview;
+use pitui_git::desktop::todo_ops::{Base, PlanRequest, TodoPlan, TodoVerb};
 use pitui_git::desktop::{
     Action, ActionError, ChangeKind, CommitBlock, CommitContext, CommitError, CommitHead,
     CommitReport, CommitRequest, Comparison, Conflict, Details, DiffEnd, HistoryPage, HistoryRow,
@@ -54,6 +56,7 @@ use crate::ref_tree::RefTree;
 use crate::search_state::{SearchEdit, SearchRequest, SearchState};
 use crate::selection::{self, Selection};
 use crate::text_input::{Key, TextInput};
+use crate::todo_dialogs::{TodoDraft, TodoEdit, TodoOption, TodoPreset};
 
 /// Rows fetched per history request.
 pub const HISTORY_PAGE: usize = 200;
@@ -668,6 +671,12 @@ pub struct Session {
     /// Which external merge tool the repository configures, as the last load
     /// with unmerged paths read it; `None` until then.
     mergetool: Option<Result<MergetoolConfig, MergeError>>,
+    /// Git's bisect as the last load read it; `None` when none is in
+    /// progress. The strip offers End, the bisect bar the marks.
+    bisect: Option<BisectState>,
+    /// Which of the commits on screen lie in the suspect range and on which
+    /// side of it, as the last load read them; the history colours them.
+    bisect_regions: BisectRegions,
 }
 
 impl Session {
@@ -757,6 +766,8 @@ impl Session {
             assistant: Assistant::default(),
             merge_editor: None,
             mergetool: None,
+            bisect: None,
+            bisect_regions: BisectRegions::default(),
         }
     }
 
@@ -3770,6 +3781,223 @@ impl Session {
         true
     }
 
+    // Interactive rebase and bisect ------------------------------------------
+    // The plan is Git's: the commits a branch has after a base, oldest first.
+    // The dialog arranges them and the todo written for Git is checked by the
+    // rules Git reads it by; the Rebase button waits for what that refuses,
+    // and asks before published commits are rewritten.
+
+    /// Opens the interactive rebase of `request` — a branch from its upstream,
+    /// from a commit or from the root — with `preset` to apply once the plan
+    /// is here; `false` while another question waits, Git is busy, Git has an
+    /// operation in progress, or `HEAD` is unborn. The plan is read by the
+    /// caller and lands through [`Self::set_todo_plan`].
+    pub fn open_todo_dialog(&mut self, request: PlanRequest, preset: TodoPreset) -> bool {
+        if !self.ref_dialog_free() || !self.merge_rebase_allowed() || self.head_oid().is_none() {
+            return false;
+        }
+        let names: Vec<String> = self
+            .branches()
+            .iter()
+            .filter(|branch| branch.kind == BranchKind::Local)
+            .map(|branch| branch.name.0.clone())
+            .collect();
+        let branch = self.current_branch().map(str::to_string);
+        self.ref_dialog = Some(RefDialog::RebaseTodo(TodoDraft::new(
+            request,
+            branch,
+            preset,
+            &names,
+            self.tracked_change_count(),
+        )));
+        true
+    }
+
+    /// The base a quick rewrite of `commits` replays from: the parent of the
+    /// oldest of them — the first, as [`Self::selected_commits`] orders them —
+    /// so every one is in range, `back` generations further for a squash of
+    /// one commit, which folds into the commit before it and needs that one
+    /// in range too; the root when there is no commit that far back. `None`
+    /// when a commit on the way is not among the loaded rows.
+    pub fn todo_base_below(&self, commits: &[ChosenCommit], back: usize) -> Option<Base> {
+        let mut oid = &commits.first()?.oid;
+        for _ in 0..=back {
+            let row = self.history().get(self.find_commit(oid)?)?;
+            match row.parents.first() {
+                Some(parent) => oid = parent,
+                None => return Some(Base::Root),
+            }
+        }
+        Some(Base::Commit(oid.clone()))
+    }
+
+    /// What Git listed for the plan `key`, as [`TodoDraft::request_key`]
+    /// wrote it; `false` when the dialog is closed or its request moved on.
+    pub fn set_todo_plan(&mut self, key: &str, plan: Result<TodoPlan, String>) -> bool {
+        let Some(RefDialog::RebaseTodo(draft)) = &mut self.ref_dialog else {
+            return false;
+        };
+        if draft.request_key() != key {
+            return false;
+        }
+        draft.set_plan(plan)
+    }
+
+    fn todo_draft(&mut self) -> Option<&mut TodoDraft> {
+        match &mut self.ref_dialog {
+            Some(RefDialog::RebaseTodo(draft)) => Some(draft),
+            _ => None,
+        }
+    }
+
+    /// Selects the step `index` of the todo, or grows the range to it with
+    /// `extend`; `false` when the dialog is closed or nothing changed.
+    pub fn todo_select(&mut self, index: Option<usize>, extend: bool) -> bool {
+        self.todo_draft()
+            .is_some_and(|draft| draft.select(index, extend))
+    }
+
+    /// Moves the selection of the todo up or down a step.
+    pub fn todo_move_selection(&mut self, delta: i32) -> bool {
+        self.todo_draft()
+            .is_some_and(|draft| draft.move_selection(delta))
+    }
+
+    /// Moves the selected steps up or down a place in the replay order.
+    pub fn todo_move_selection_by(&mut self, delta: i32) -> bool {
+        self.todo_draft()
+            .is_some_and(|draft| draft.move_selection_by(delta))
+    }
+
+    /// Drags the step at `from` to `to`: before the step there, or to the end.
+    pub fn todo_move_step(&mut self, from: usize, to: usize) -> bool {
+        self.todo_draft()
+            .is_some_and(|draft| draft.move_step(from, to))
+    }
+
+    /// Gives the selected steps `verb`; a sentence Git said goes with it.
+    pub fn todo_set_verb(&mut self, verb: TodoVerb) -> bool {
+        let Some(draft) = self.todo_draft() else {
+            return false;
+        };
+        if !draft.set_verb(verb) {
+            return false;
+        }
+        draft.set_error(None);
+        true
+    }
+
+    /// Opens the subject editor of the step `index`, for a reword or a squash.
+    pub fn todo_begin_message(&mut self, index: usize) -> bool {
+        self.todo_draft()
+            .is_some_and(|draft| draft.begin_message(index))
+    }
+
+    /// Closes the subject editor taking the subject as it stands.
+    pub fn todo_save_message(&mut self) -> bool {
+        self.todo_draft().is_some_and(|draft| draft.save_message())
+    }
+
+    /// Flips a switch of the todo; a sentence Git said goes with it.
+    pub fn todo_toggle(&mut self, option: TodoOption) -> bool {
+        let Some(draft) = self.todo_draft() else {
+            return false;
+        };
+        if !draft.toggle(option) {
+            return false;
+        }
+        draft.set_error(None);
+        true
+    }
+
+    /// Shows the review page instead of the list, or the list again.
+    pub fn todo_set_review(&mut self, review: bool) -> bool {
+        let Some(draft) = self.todo_draft() else {
+            return false;
+        };
+        if draft.review == review || draft.plan().is_none() {
+            return false;
+        }
+        draft.review = review;
+        true
+    }
+
+    /// Asks whether to rewrite the published commits the open dialog would,
+    /// since publishing them takes a force push; the dialog stays under the
+    /// question. `false` when the dialog is closed, rewrites nothing
+    /// published, or is not ready to run.
+    pub fn open_rewrite_confirm(&mut self) -> bool {
+        let Some(RefDialog::RebaseTodo(draft)) = &self.ref_dialog else {
+            return false;
+        };
+        if !draft.asks() || draft.blocked().is_some() {
+            return false;
+        }
+        let kind = ConfirmKind::RewriteHistory {
+            branch: draft.branch.clone(),
+            published: draft.published_count(),
+            backup: draft
+                .backup
+                .then(|| draft.backup_name.text().trim().to_string())
+                .filter(|name| !name.is_empty()),
+        };
+        self.open_confirm(kind, None);
+        true
+    }
+
+    /// A yes to that question: the dialog's job is queued and the dialog
+    /// closes; `false` when no dialog waits, which leaves the question's
+    /// answer unapplied.
+    pub fn run_confirmed_todo(&mut self) -> bool {
+        let Some(Ok(job)) = self.ref_dialog.as_ref().and_then(RefDialog::job) else {
+            return false;
+        };
+        self.ref_dialog = None;
+        self.ref_pending = Some(job);
+        true
+    }
+
+    /// Git's bisect as the last load read it; `None` when none is in
+    /// progress.
+    pub fn bisect(&self) -> Option<&BisectState> {
+        self.bisect.as_ref()
+    }
+
+    /// The commits on screen in the suspect range, and those on either side
+    /// of it, as the last load read them.
+    pub fn bisect_regions(&self) -> &BisectRegions {
+        &self.bisect_regions
+    }
+
+    /// Follows a load into the bisect: what Git has in progress, and the
+    /// regions its terms draw over the history.
+    pub fn apply_bisect(&mut self, state: Option<BisectState>, regions: BisectRegions) {
+        self.bisect = state;
+        self.bisect_regions = regions;
+    }
+
+    /// Starts a bisect with `bad` marked bad — `None` for the commit `HEAD`
+    /// names — and nothing known good yet; `false` while a question waits,
+    /// Git is busy, or an operation is in progress.
+    pub fn start_bisect(&mut self, bad: Option<CommitHash>) -> bool {
+        if !self.merge_rebase_allowed() {
+            return false;
+        }
+        self.queue_ref_job(RefJob::BisectStart {
+            bad,
+            good: Vec::new(),
+        })
+    }
+
+    /// Marks `oids` good, bad or skipped in the bisect in progress; `false`
+    /// when none is, nothing is named, a question waits or Git is busy.
+    pub fn mark_bisect(&mut self, mark: Mark, oids: Vec<CommitHash>) -> bool {
+        if self.bisect.is_none() || oids.is_empty() {
+            return false;
+        }
+        self.queue_ref_job(RefJob::BisectMark { mark, oids })
+    }
+
     /// The commit the list row `position` names — of the reflog while it is
     /// listed, else of the history — and the commits a pick from it would
     /// take: that one, or the range selected when the row lies in it. `None`
@@ -4068,6 +4296,10 @@ impl Session {
             (RefDialog::Merge(MergeDraft { source, .. }), RefField::Name) => Some(source),
             (RefDialog::Rebase(RebaseDraft { onto, .. }), RefField::Name) => Some(onto),
             (RefDialog::Reset(ResetDraft { backup_name, .. }), RefField::Name) => Some(backup_name),
+            (RefDialog::RebaseTodo(TodoDraft { backup_name, .. }), RefField::Name) => {
+                Some(backup_name)
+            }
+            (RefDialog::RebaseTodo(TodoDraft { message, .. }), RefField::Message) => Some(message),
             (
                 RefDialog::NewTag { message, .. }
                 | RefDialog::StashSave { message, .. }
@@ -4091,6 +4323,10 @@ impl Session {
             (RefDialog::Merge(MergeDraft { source, .. }), RefField::Name) => Some(source),
             (RefDialog::Rebase(RebaseDraft { onto, .. }), RefField::Name) => Some(onto),
             (RefDialog::Reset(ResetDraft { backup_name, .. }), RefField::Name) => Some(backup_name),
+            (RefDialog::RebaseTodo(TodoDraft { backup_name, .. }), RefField::Name) => {
+                Some(backup_name)
+            }
+            (RefDialog::RebaseTodo(TodoDraft { message, .. }), RefField::Message) => Some(message),
             (
                 RefDialog::NewTag { message, .. }
                 | RefDialog::StashSave { message, .. }
@@ -4290,6 +4526,20 @@ impl Session {
                 RefEdit::Ignored
             };
         }
+        if which == RefField::Message
+            && let Some(RefDialog::RebaseTodo(draft)) = &mut self.ref_dialog
+        {
+            // The subject editor of the todo: Enter takes the subject for its
+            // step and the editor closes; the dialog stays.
+            if draft.editing.is_none() {
+                return RefEdit::Ignored;
+            }
+            return match draft.message_key(key) {
+                TodoEdit::Ignored => RefEdit::Ignored,
+                TodoEdit::Changed | TodoEdit::Saved => RefEdit::Changed,
+                TodoEdit::Closed => RefEdit::Escape,
+            };
+        }
         let Some(input) = self.ref_field_mut(which) else {
             return RefEdit::Ignored;
         };
@@ -4333,6 +4583,14 @@ impl Session {
         }
         if matches!(dialog, RefDialog::Reset(draft) if draft.asks()) {
             return if self.open_hard_reset_confirm() {
+                RefSubmit::Asking
+            } else {
+                RefSubmit::Refused
+            };
+        }
+        if matches!(dialog, RefDialog::RebaseTodo(draft) if draft.asks() && draft.blocked().is_none())
+        {
+            return if self.open_rewrite_confirm() {
                 RefSubmit::Asking
             } else {
                 RefSubmit::Refused
@@ -13483,6 +13741,301 @@ mod tests {
     }
 
     // Cherry-pick, revert and reset ------------------------------------------
+
+    fn todo_draft(session: &Session) -> &TodoDraft {
+        match session.ref_dialog() {
+            Some(RefDialog::RebaseTodo(draft)) => draft,
+            _ => panic!("the interactive rebase dialog is not open"),
+        }
+    }
+
+    /// A full id of one hexadecimal character, as Git's todo needs.
+    fn full(oid: &str) -> CommitHash {
+        CommitHash(oid.repeat(40))
+    }
+
+    fn todo_plan(commits: &[(&str, bool)]) -> TodoPlan {
+        TodoPlan {
+            branch: Some("main".to_string()),
+            base: Some(CommitHash("a".to_string())),
+            onto: Some(CommitHash("a".to_string())),
+            onto_name: "origin/main".to_string(),
+            tip: commits
+                .last()
+                .map_or(CommitHash("a".into()), |(oid, _)| CommitHash((*oid).into())),
+            commits: commits
+                .iter()
+                .map(
+                    |(oid, published)| pitui_git::desktop::todo_ops::TodoCommit {
+                        oid: full(oid),
+                        short: (*oid).to_string(),
+                        subject: "Add the analysis engine".to_string(),
+                        body: String::new(),
+                        published: *published,
+                        refs: Vec::new(),
+                    },
+                )
+                .collect(),
+            dependents: Vec::new(),
+        }
+    }
+
+    fn upstream_request() -> PlanRequest {
+        PlanRequest {
+            branch: Some("main".to_string()),
+            base: Base::Upstream,
+        }
+    }
+
+    #[test]
+    fn an_interactive_rebase_plans_from_a_base_and_asks_before_published_commits() {
+        use crate::todo_dialogs::TodoBlock;
+        let mut session = loaded_working();
+        assert_eq!(
+            session.todo_base_below(&[picked("b"), picked("c")], 0),
+            Some(Base::Commit(CommitHash("a".into()))),
+            "the parent of the oldest, so every commit is in range"
+        );
+        assert_eq!(
+            session.todo_base_below(&[picked("a"), picked("b"), picked("c")], 0),
+            Some(Base::Root),
+            "the oldest of the three is the root"
+        );
+        assert_eq!(
+            session.todo_base_below(&[picked("c")], 1),
+            Some(Base::Commit(CommitHash("a".into())))
+        );
+        assert_eq!(session.todo_base_below(&[picked("a")], 0), Some(Base::Root));
+        assert_eq!(session.todo_base_below(&[picked("b")], 1), Some(Base::Root));
+        assert_eq!(session.todo_base_below(&[picked("z")], 0), None);
+        assert_eq!(session.todo_base_below(&[], 0), None);
+
+        assert!(session.open_todo_dialog(upstream_request(), TodoPreset::None));
+        assert!(
+            !session.open_todo_dialog(upstream_request(), TodoPreset::None),
+            "one question at a time"
+        );
+        assert_eq!(todo_draft(&session).title(), "Rebase main");
+        assert_eq!(todo_draft(&session).backup_name.text(), "backup/main-1");
+        assert_eq!(todo_draft(&session).blocked(), Some(TodoBlock::Loading));
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Refused);
+        assert!(session.ref_dialog().is_some(), "the plan is still coming");
+        assert!(
+            !session.set_todo_plan("main root", Ok(todo_plan(&[("b", false), ("c", false)]))),
+            "an answer to another request is dropped"
+        );
+        assert!(
+            session.set_todo_plan("main upstream", Ok(todo_plan(&[("b", false), ("c", true)])))
+        );
+        assert!(!session.set_todo_plan(
+            "main upstream",
+            Ok(todo_plan(&[("b", false), ("c", false)]))
+        ));
+        assert_eq!(todo_draft(&session).title(), "Rebase main onto origin/main");
+        assert_eq!(todo_draft(&session).steps.len(), 2);
+        assert_eq!(todo_draft(&session).blocked(), None);
+        assert!(
+            !session.set_todo_plan("main upstream", Err("late".to_string())),
+            "the plan lands once"
+        );
+
+        // A published commit is rewritten: the question sits over the dialog.
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Asking);
+        let Some(ConfirmKind::RewriteHistory {
+            branch,
+            published,
+            backup,
+        }) = session.confirm().map(|confirm| confirm.kind().clone())
+        else {
+            panic!("the question about published commits");
+        };
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(published, 1);
+        assert_eq!(backup.as_deref(), Some("backup/main-1"));
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Enter),
+            RefEdit::Ignored,
+            "a key beneath the question is no answer to the dialog"
+        );
+        assert_eq!(
+            session.ref_field_key(RefField::Message, Key::Char('x')),
+            RefEdit::Ignored
+        );
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Escape),
+            RefEdit::Escape
+        );
+        assert!(session.confirm().is_none());
+        assert!(session.ref_dialog().is_some(), "the dialog stays");
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Asking);
+        let ConfirmKind::RewriteHistory { .. } = session.confirm_pending().expect("confirmed")
+        else {
+            panic!("the question about published commits");
+        };
+        assert!(session.run_confirmed_todo());
+        assert!(session.ref_dialog().is_none(), "a yes closes the dialog");
+        let job = session.begin_ref().expect("the rebase is queued");
+        match &job {
+            RefJob::RebaseTodo { rebase, branch } => {
+                assert_eq!(branch.as_deref(), Some("main"));
+                assert_eq!(rebase.steps.len(), 2);
+                assert_eq!(rebase.backup.as_deref(), Some("backup/main-1"));
+                assert!(!rebase.update_refs, "no branch depends on these");
+                assert!(rebase.autostash, "the working tree has changes");
+            }
+            other => panic!("an interactive rebase, not {other:?}"),
+        }
+        assert!(session.finish_ref(&job, Ok(RefOutcome::done("Rebased."))));
+
+        // Nothing published: Enter in the backup field runs it at once.
+        assert!(session.open_todo_dialog(upstream_request(), TodoPreset::None));
+        assert!(session.set_todo_plan(
+            "main upstream",
+            Ok(todo_plan(&[("b", false), ("c", false)]))
+        ));
+        assert_eq!(
+            session.ref_field_key(RefField::Name, Key::Enter),
+            RefEdit::Submitted
+        );
+        assert!(matches!(
+            session.begin_ref(),
+            Some(RefJob::RebaseTodo { .. })
+        ));
+
+        // An operation in progress stands in the way, as for a merge.
+        let mut busy = loaded_working();
+        busy.apply_progress(running(merge_of(&[])), Vec::new());
+        assert!(!busy.open_todo_dialog(upstream_request(), TodoPreset::None));
+    }
+
+    #[test]
+    fn the_subject_editor_of_the_todo_takes_enter_and_escape_and_never_runs_the_rebase() {
+        use crate::todo_dialogs::TodoBlock;
+        let mut session = loaded_working();
+        assert!(
+            session.open_todo_dialog(upstream_request(), TodoPreset::Reword { oid: full("c") })
+        );
+        assert!(
+            !session.todo_set_review(true),
+            "nothing to review before the plan"
+        );
+        assert!(
+            !session.todo_toggle(TodoOption::Backup),
+            "nothing to back up before the plan"
+        );
+        assert!(session.set_todo_plan(
+            "main upstream",
+            Ok(todo_plan(&[("b", false), ("c", false)]))
+        ));
+        assert_eq!(todo_draft(&session).steps[1].verb, TodoVerb::Reword);
+        assert_eq!(todo_draft(&session).blocked(), Some(TodoBlock::Message(1)));
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Refused);
+        assert_eq!(
+            session.ref_field_key(RefField::Message, Key::Enter),
+            RefEdit::Ignored,
+            "no editor is open"
+        );
+        assert!(!session.todo_begin_message(0), "a pick edits no subject");
+        assert!(session.todo_begin_message(1));
+        assert_eq!(todo_draft(&session).blocked(), Some(TodoBlock::Editing));
+        session
+            .ref_field_mut(RefField::Message)
+            .expect("the editor")
+            .set_text("Add the engine");
+        assert_eq!(
+            session.ref_field_key(RefField::Message, Key::Char('!')),
+            RefEdit::Changed
+        );
+        assert_eq!(
+            session.submit_ref_dialog(),
+            RefSubmit::Refused,
+            "Enter in the backup field is no answer while a subject is edited"
+        );
+        assert_eq!(
+            session.ref_field_key(RefField::Message, Key::Enter),
+            RefEdit::Changed,
+            "Enter takes the subject; the dialog stays"
+        );
+        assert!(session.ref_dialog().is_some());
+        assert!(session.begin_ref().is_none());
+        assert_eq!(todo_draft(&session).blocked(), None);
+        assert_eq!(
+            todo_draft(&session).subjects(),
+            ["Add the analysis engine", "Add the engine!"]
+        );
+        assert!(session.todo_set_review(true));
+        assert!(!session.todo_set_review(true));
+        assert!(session.todo_set_review(false));
+        assert_eq!(session.answer_ref_dialog(), RefSubmit::Queued);
+        let job = session.begin_ref().expect("queued");
+        assert!(session.finish_ref(&job, Ok(RefOutcome::done("Rebased."))));
+
+        // Escape in the editor closes the editor alone, and a blank subject is
+        // none.
+        assert!(
+            session.open_todo_dialog(upstream_request(), TodoPreset::Reword { oid: full("c") })
+        );
+        assert!(session.set_todo_plan(
+            "main upstream",
+            Ok(todo_plan(&[("b", false), ("c", false)]))
+        ));
+        assert!(session.todo_begin_message(1));
+        session
+            .ref_field_mut(RefField::Message)
+            .expect("the editor")
+            .set_text("   ");
+        assert_eq!(
+            session.ref_field_key(RefField::Message, Key::Escape),
+            RefEdit::Escape
+        );
+        assert!(session.ref_dialog().is_some(), "the dialog stays");
+        assert_eq!(todo_draft(&session).blocked(), Some(TodoBlock::Message(1)));
+    }
+
+    #[test]
+    fn todo_edits_pass_through_and_a_bisect_goes_through_jobs() {
+        let mut session = loaded_working();
+        assert!(session.open_todo_dialog(upstream_request(), TodoPreset::None));
+        assert!(session.set_todo_plan(
+            "main upstream",
+            Ok(todo_plan(&[("a", false), ("b", false), ("c", false)]))
+        ));
+        assert!(!session.todo_move_selection_by(-1), "the first step");
+        assert!(session.todo_move_selection_by(1));
+        assert_eq!(todo_draft(&session).selected, Some(1));
+        assert!(session.todo_move_selection(-1));
+        assert!(session.todo_select(Some(2), true));
+        assert_eq!(todo_draft(&session).selected_rows(), [0, 1, 2]);
+        assert!(session.todo_set_verb(TodoVerb::Drop));
+        assert!(session.todo_move_step(2, 0));
+        assert!(session.todo_toggle(TodoOption::UpdateRefs));
+        assert!(session.todo_toggle(TodoOption::Autostash));
+        assert!(session.todo_toggle(TodoOption::Backup), "off");
+        assert!(session.todo_toggle(TodoOption::Backup), "and on again");
+        assert_eq!(todo_draft(&session).error, None);
+        assert!(!session.todo_set_verb(TodoVerb::Drop), "the same again");
+        assert!(session.cancel_ref_dialog());
+        assert!(!session.todo_toggle(TodoOption::Autostash), "closed");
+
+        assert!(
+            !session.mark_bisect(Mark::Good, vec![CommitHash("a".into())]),
+            "no bisect is in progress"
+        );
+        assert!(session.start_bisect(None));
+        let job = session.begin_ref().expect("queued");
+        match &job {
+            RefJob::BisectStart { bad, good } => {
+                assert!(bad.is_none() && good.is_empty());
+            }
+            other => panic!("a bisect start, not {other:?}"),
+        }
+        assert!(session.finish_ref(&job, Ok(RefOutcome::done("Started."))));
+
+        // An operation in progress stands in the way of a bisect too.
+        let mut busy = loaded_working();
+        busy.apply_progress(running(merge_of(&[])), Vec::new());
+        assert!(!busy.start_bisect(None));
+    }
 
     fn picked(oid: &str) -> ChosenCommit {
         ChosenCommit {

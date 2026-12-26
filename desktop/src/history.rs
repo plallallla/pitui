@@ -1,6 +1,7 @@
 //! History pane: column heads, the virtualized commit list with its lane
 //! gutter, and the details of the selected commit.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::time::SystemTime;
 
@@ -9,8 +10,12 @@ use gpui::{
     MouseDownEvent, SharedString, Stateful, Window, canvas, div, prelude::*, px, rgb, size,
     uniform_list,
 };
-use pitui_core::{EdgeKind, GraphRow, TrackId};
-use pitui_git::desktop::{HistoryRow, reflog_ops::ReflogEntry};
+use pitui_core::{CommitHash, EdgeKind, GraphRow, TrackId};
+use pitui_git::desktop::{
+    HistoryRow,
+    bisect_ops::{BisectCommit, BisectState},
+    reflog_ops::ReflogEntry,
+};
 
 use crate::details;
 use crate::state::{self, Session};
@@ -24,6 +29,9 @@ const COLUMN_DATE: f32 = 104.0;
 /// Trailing column that names the ends of a comparison, wide enough for
 /// `▶ target` at the badge's 10px.
 const COLUMN_END: f32 = 56.0;
+/// Trailing column that names the marks of a bisect in progress, wide enough
+/// for `first bad` at the badge's 10px.
+const COLUMN_BISECT: f32 = 60.0;
 /// `HEAD@{N}` of a reflog row, wide enough for four digits at 11.5px.
 const COLUMN_SELECTOR: f32 = 80.0;
 const MAX_REF_BADGES: usize = 2;
@@ -88,7 +96,11 @@ pub(crate) fn render_history(
         .child(if session.reflog_open() {
             render_reflog_columns()
         } else {
-            render_columns(gutter.width, session.compare_ends().is_some())
+            render_columns(
+                gutter.width,
+                session.compare_ends().is_some(),
+                session.bisect().is_some(),
+            )
         })
         .children(render_conditions(session, cx))
         // The reflog is listed over an empty history too: it names where HEAD
@@ -414,7 +426,7 @@ fn column_head() -> Div {
         .border_color(theme::border())
 }
 
-fn render_columns(gutter: f32, comparing: bool) -> Div {
+fn render_columns(gutter: f32, comparing: bool, bisecting: bool) -> Div {
     column_head()
         .child(div().flex_none().w(px(gutter)))
         .child(theme::caption("MESSAGE").flex_1().min_w(px(0.0)))
@@ -424,6 +436,9 @@ fn render_columns(gutter: f32, comparing: bool) -> Div {
         .child(theme::caption("DATE").flex_none().w(px(COLUMN_DATE)))
         .when(comparing, |this| {
             this.child(theme::caption("").flex_none().w(px(COLUMN_END)))
+        })
+        .when(bisecting, |this| {
+            this.child(theme::caption("BISECT").flex_none().w(px(COLUMN_BISECT)))
         })
 }
 
@@ -465,6 +480,19 @@ fn render_list(
                 // the row selected, since they are what a pick would take.
                 let selection = session.selection_positions();
                 let ends = session.compare_ends();
+                // A bisect in progress tints its suspects and names its ends;
+                // the suspects are looked up by id, once per range drawn.
+                let bisect = session.bisect();
+                let suspects: HashSet<&str> = bisect
+                    .map(|_| {
+                        session
+                            .bisect_regions()
+                            .suspects
+                            .iter()
+                            .map(String::as_str)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut rows: Vec<Stateful<Div>> =
                     Vec::with_capacity(range.end.saturating_sub(range.start));
                 for position in range {
@@ -496,6 +524,11 @@ fn render_list(
                         stash,
                         end_role(session, index),
                         ends.is_some(),
+                        Bisect {
+                            running: bisect.is_some(),
+                            suspect: suspects.contains(row.oid.0.as_str()),
+                            mark: mark_of(bisect, &row.oid),
+                        },
                         session.is_own_commit(index),
                         session.has_body(index),
                         cx,
@@ -766,6 +799,8 @@ fn commit_row(
     stash: Option<String>,
     end: End,
     comparing: bool,
+    // What the bisect in progress makes of the row, if one runs.
+    bisect: Bisect,
     own: bool,
     has_body: bool,
     cx: &Context<Workspace>,
@@ -788,7 +823,13 @@ fn commit_row(
         .when(!selected && end != End::None, |this| {
             this.bg(theme::accent_soft())
         })
-        .when(!selected && end == End::None, |this| {
+        // A suspect of a bisect in progress is tinted too, so the range still
+        // to test stands out from the commits around it; it still hovers.
+        .when(!selected && end == End::None && bisect.suspect, |this| {
+            this.bg(theme::notice_soft())
+                .hover(|style| style.bg(theme::hover()))
+        })
+        .when(!selected && end == End::None && !bisect.suspect, |this| {
             this.hover(|style| style.bg(theme::hover()))
         })
         .on_click(cx.listener(move |view, event: &ClickEvent, _window, cx| {
@@ -841,6 +882,77 @@ fn commit_row(
         // The end column is reserved on every row, or the columns would slide
         // sideways between the two ends and the rest.
         .when(comparing, |this| this.child(end_cell(end)))
+        // So is the bisect column, between the marked rows and the rest.
+        .when(bisect.running, |this| this.child(bisect_cell(bisect.mark)))
+}
+
+/// What a row is in the bisect in progress, if anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BisectMark {
+    None,
+    Good,
+    Bad,
+    Skip,
+    /// The commit Git named the first bad one, once no other suspect is left.
+    FirstBad,
+}
+
+/// How the bisect in progress bears on a row: whether its column is reserved
+/// at all, whether the row is a suspect, and which mark it carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Bisect {
+    running: bool,
+    suspect: bool,
+    mark: BisectMark,
+}
+
+/// Which mark of the bisect `oid` carries. The first bad commit outranks a
+/// plain bad one, since it is the answer the bisect was for.
+fn mark_of(bisect: Option<&BisectState>, oid: &CommitHash) -> BisectMark {
+    let Some(state) = bisect else {
+        return BisectMark::None;
+    };
+    if state
+        .first_bad
+        .as_ref()
+        .is_some_and(|commit| &commit.oid == oid)
+    {
+        return BisectMark::FirstBad;
+    }
+    let marked = |commits: &[BisectCommit]| commits.iter().any(|commit| &commit.oid == oid);
+    if marked(&state.bad) {
+        BisectMark::Bad
+    } else if marked(&state.good) {
+        BisectMark::Good
+    } else if marked(&state.skipped) {
+        BisectMark::Skip
+    } else {
+        BisectMark::None
+    }
+}
+
+/// The trailing column that names the marks of a bisect in progress: good in
+/// the success tone, bad and the first bad one in the danger tone, skipped
+/// faint.
+fn bisect_cell(mark: BisectMark) -> Div {
+    div()
+        .flex_none()
+        .w(px(COLUMN_BISECT))
+        .pr_1()
+        .flex()
+        .flex_row()
+        .items_center()
+        .children(match mark {
+            BisectMark::None => None,
+            BisectMark::Good => Some(theme::badge("good", theme::success(), rgb(0xe4f0e8).into())),
+            BisectMark::Bad => Some(theme::badge("bad", theme::danger(), theme::danger_soft())),
+            BisectMark::Skip => Some(theme::badge("skip", theme::text_muted(), theme::chip())),
+            BisectMark::FirstBad => Some(theme::badge(
+                "first bad",
+                theme::danger(),
+                theme::danger_soft(),
+            )),
+        })
 }
 
 /// The commit graph of one row, drawn as orthogonal segments: every line
@@ -1154,7 +1266,57 @@ fn render_load_more(paging: bool, cx: &Context<Workspace>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{reflog_description, selected_text};
+    use pitui_core::CommitHash;
+    use pitui_git::desktop::bisect_ops::{BisectCommit, BisectState};
+
+    use super::{BisectMark, mark_of, reflog_description, selected_text};
+
+    fn marked(char: char) -> BisectCommit {
+        BisectCommit {
+            oid: CommitHash(char.to_string().repeat(40)),
+            short: char.to_string().repeat(8),
+            subject: String::new(),
+        }
+    }
+
+    fn bisect(good: &str, bad: &str, skipped: &str, first_bad: Option<char>) -> BisectState {
+        BisectState {
+            running: true,
+            started_from: Some("main".to_string()),
+            good: good.chars().map(marked).collect(),
+            bad: bad.chars().map(marked).collect(),
+            skipped: skipped.chars().map(marked).collect(),
+            step: None,
+            candidates: Vec::new(),
+            candidates_total: 0,
+            candidates_known: true,
+            first_bad: first_bad.map(marked),
+            ambiguous: false,
+        }
+    }
+
+    fn oid(char: char) -> CommitHash {
+        CommitHash(char.to_string().repeat(40))
+    }
+
+    #[test]
+    fn a_bisect_marks_its_ends_and_names_the_first_bad_one() {
+        let state = bisect("a", "b", "c", Some('d'));
+        assert_eq!(mark_of(Some(&state), &oid('a')), BisectMark::Good);
+        assert_eq!(mark_of(Some(&state), &oid('b')), BisectMark::Bad);
+        assert_eq!(mark_of(Some(&state), &oid('c')), BisectMark::Skip);
+        assert_eq!(mark_of(Some(&state), &oid('d')), BisectMark::FirstBad);
+        assert_eq!(mark_of(Some(&state), &oid('e')), BisectMark::None);
+        assert_eq!(mark_of(None, &oid('a')), BisectMark::None);
+    }
+
+    #[test]
+    fn the_first_bad_mark_outranks_a_plain_bad_one() {
+        let mut state = bisect("", "d", "", Some('d'));
+        assert_eq!(mark_of(Some(&state), &oid('d')), BisectMark::FirstBad);
+        state.first_bad = None;
+        assert_eq!(mark_of(Some(&state), &oid('d')), BisectMark::Bad);
+    }
 
     #[test]
     fn a_description_splits_into_its_verb_and_the_rest() {

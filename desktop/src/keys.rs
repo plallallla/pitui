@@ -67,7 +67,10 @@ actions!(
         MergeTakeOurs,
         MergeTakeTheirs,
         MergeTakeBoth,
-        ToggleReflog
+        ToggleReflog,
+        BisectGood,
+        BisectBad,
+        BisectSkip
     ]
 );
 
@@ -136,6 +139,12 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     // The reflog of HEAD in place of the history; Fork reaches it from the
     // sidebar only, and ⌘⇧R is the compare swap here.
     ("ToggleReflog", "cmd-alt-r", "ctrl-alt-r"),
+    // The bisect marks the commit selected in the history while it runs;
+    // Fork reaches the marks from the commit's menu only, and ⌘G, ⌘B and ⌘K
+    // are the find next, the branch picker and the push here.
+    ("BisectGood", "cmd-alt-shift-g", "ctrl-alt-shift-g"),
+    ("BisectBad", "cmd-alt-shift-b", "ctrl-alt-shift-b"),
+    ("BisectSkip", "cmd-alt-shift-k", "ctrl-alt-shift-k"),
 ];
 
 /// The merge editor's own bindings — ⌘/Ctrl+S saves and resolves,
@@ -250,6 +259,9 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(keys("Clone"), Clone, None),
         KeyBinding::new(keys("ShowActivity"), ShowActivity, None),
         KeyBinding::new(keys("ToggleReflog"), ToggleReflog, None),
+        KeyBinding::new(keys("BisectGood"), BisectGood, None),
+        KeyBinding::new(keys("BisectBad"), BisectBad, None),
+        KeyBinding::new(keys("BisectSkip"), BisectSkip, None),
         // Space stages or unstages the selected files where the file column of
         // the Local Changes pane has the focus — the only element that carries
         // the `FileColumn` context. Everywhere else the key stays free for the
@@ -410,9 +422,11 @@ mod tests {
             "ShowConflicts",
             "Merge",
             "Rebase",
+            "InteractiveRebase",
             "CherryPick",
             "Revert",
             "Reset",
+            "BisectStart",
         ];
         for (action, ..) in crate::palette::ACTIONS {
             let listed = global_less.contains(action);
@@ -442,6 +456,9 @@ mod tests {
             assert_eq!(shortcut("Push").as_deref(), Some("⌘⇧K"));
             assert_eq!(shortcut("CycleLayout").as_deref(), Some("⌘⌥⇧L"));
             assert_eq!(shortcut("ToggleReflog").as_deref(), Some("⌘⌥R"));
+            assert_eq!(shortcut("BisectGood").as_deref(), Some("⌘⌥⇧G"));
+            assert_eq!(shortcut("BisectBad").as_deref(), Some("⌘⌥⇧B"));
+            assert_eq!(shortcut("BisectSkip").as_deref(), Some("⌘⌥⇧K"));
             assert_eq!(commit_keys("Commit"), "cmd-enter");
             assert_eq!(commit_keys("CommitAndPush"), "cmd-shift-enter");
         } else {
@@ -459,6 +476,9 @@ mod tests {
             assert_eq!(shortcut("Push").as_deref(), Some("Ctrl+Shift+K"));
             assert_eq!(shortcut("CycleLayout").as_deref(), Some("Ctrl+Alt+Shift+L"));
             assert_eq!(shortcut("ToggleReflog").as_deref(), Some("Ctrl+Alt+R"));
+            assert_eq!(shortcut("BisectGood").as_deref(), Some("Ctrl+Alt+Shift+G"));
+            assert_eq!(shortcut("BisectBad").as_deref(), Some("Ctrl+Alt+Shift+B"));
+            assert_eq!(shortcut("BisectSkip").as_deref(), Some("Ctrl+Alt+Shift+K"));
             assert_eq!(commit_keys("Commit"), "ctrl-enter");
             assert_eq!(commit_keys("CommitAndPush"), "ctrl-shift-enter");
         }
@@ -471,6 +491,10 @@ mod tests {
         assert_eq!(shortcut("CherryPick"), None);
         assert_eq!(shortcut("Revert"), None);
         assert_eq!(shortcut("Reset"), None);
+        // The interactive rebase opens from the commit's menu as the pick
+        // does; the bisect marks have keys of their own.
+        assert_eq!(shortcut("InteractiveRebase"), None);
+        assert_eq!(shortcut("BisectStart"), None);
     }
 
     #[test]

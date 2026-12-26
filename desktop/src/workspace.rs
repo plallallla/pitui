@@ -17,9 +17,11 @@ use gpui::{
     UTF16Selection, Window, WindowId as NativeWindowId, div, prelude::*, px, rgb,
 };
 use pitui_core::{CommitHash, GitPath};
+use pitui_git::desktop::bisect_ops::Mark;
 use pitui_git::desktop::merge_ops::{MergeMode, Side};
 use pitui_git::desktop::reset_ops::ResetMode;
 use pitui_git::desktop::sync_ops::{PullStrategy, PushError, PushReport};
+use pitui_git::desktop::todo_ops::{Base, PlanRequest, TodoVerb};
 use pitui_git::desktop::{
     Action, Refs,
     discard::RestoreTarget,
@@ -43,13 +45,14 @@ use crate::history::render_history;
 use crate::image_state::ImageMode;
 use crate::image_view::to_render_image;
 use crate::keys::{
-    ApplyPatch, Clone, CloseTab, Commit, CommitAndPush, ConfirmGo, CopyAuthor, CopyMessage,
-    CopyOid, CopySubject, CycleFocus, CycleFocusBack, CycleLayout, Escape, ExportPatch, Fetch,
-    FetchAll, Find, FindNext, FindPrev, FoldAll, FoldMerge, GoBack, GoForward, GoToParent,
-    HunkNext, NewTab, NewWindow, NextTab, OpenManager, OpenRepository, OpenReviewWindow,
-    PastePatch, PreviousTab, Pull, Push, QuickBranch, QuickLaunch, Quit, Refresh, ReopenTab,
-    SelectNext, SelectPrev, ShowActivity, ShowRemotes, ShowSearch, StageLines, SwapCompareEnds,
-    ToggleDetails, ToggleStage, UnfoldAll, UnfoldMerge, UnstageLines,
+    ApplyPatch, BisectBad, BisectGood, BisectSkip, Clone, CloseTab, Commit, CommitAndPush,
+    ConfirmGo, CopyAuthor, CopyMessage, CopyOid, CopySubject, CycleFocus, CycleFocusBack,
+    CycleLayout, Escape, ExportPatch, Fetch, FetchAll, Find, FindNext, FindPrev, FoldAll,
+    FoldMerge, GoBack, GoForward, GoToParent, HunkNext, NewTab, NewWindow, NextTab, OpenManager,
+    OpenRepository, OpenReviewWindow, PastePatch, PreviousTab, Pull, Push, QuickBranch,
+    QuickLaunch, Quit, Refresh, ReopenTab, SelectNext, SelectPrev, ShowActivity, ShowRemotes,
+    ShowSearch, StageLines, SwapCompareEnds, ToggleDetails, ToggleReflog, ToggleStage, UnfoldAll,
+    UnfoldMerge, UnstageLines,
 };
 use crate::merge_dialogs::{MergeOption, RebaseOption};
 use crate::merge_editor::Choice;
@@ -59,7 +62,7 @@ use crate::patches::{self, Destination, ExportRequest};
 use crate::pick_dialogs::{ChosenCommit, PickKind};
 use crate::quick_launch::{LaunchId, LaunchItem, Outcome as LaunchOutcome};
 use crate::ref_actions::{
-    RefField, RefJob, StashOption, count_text, start_label, switch_target, track_text,
+    RefDialog, RefField, RefJob, StashOption, count_text, start_label, switch_target, track_text,
 };
 use crate::ref_dialog;
 use crate::ref_menu::{self, MenuId, MenuKind, MenuTarget, RefMenu};
@@ -79,6 +82,7 @@ use crate::sync_dialogs::{
 use crate::tabs::{TabId, WindowId};
 use crate::text_input::{Key, Outcome, TextInput, is_paste, key_from_keystroke};
 use crate::theme;
+use crate::todo_dialogs::{TodoDraft, TodoOption, TodoPreset};
 use pitui_git::desktop::patch_io::ImportMode;
 
 pub struct Workspace {
@@ -110,6 +114,12 @@ pub struct Workspace {
     /// The fields of the ref dialog, one handle each.
     ref_name_focus: FocusHandle,
     ref_message_focus: FocusHandle,
+    /// The step list of the interactive rebase dialog, which has the focus
+    /// while that dialog is open: the arrow bindings reach it as actions.
+    todo_focus: FocusHandle,
+    /// The step dragged in that list and where it would land, as its rows saw
+    /// the pointer; the release is read here, since it can end over anything.
+    todo_drag: Rc<Cell<Option<(usize, usize)>>>,
     /// The menu a ref row opened on a right click, while it is open.
     ref_menu: Option<RefMenu>,
     /// Where the focus was when the ref dialog opened, to put it back there.
@@ -255,6 +265,8 @@ impl Workspace {
             palette_return: None,
             ref_name_focus: cx.focus_handle(),
             ref_message_focus: cx.focus_handle(),
+            todo_focus: cx.focus_handle(),
+            todo_drag: Rc::new(Cell::new(None)),
             ref_menu: None,
             ref_return: None,
             remotes: None,
@@ -2525,6 +2537,11 @@ impl Workspace {
             "CherryPick" => self.pick_selected(PickKind::CherryPick, window, cx),
             "Revert" => self.pick_selected(PickKind::Revert, window, cx),
             "Reset" => self.reset_to_selected(window, cx),
+            "InteractiveRebase" => self.interactive_rebase_from_selected(window, cx),
+            "BisectStart" => self.start_bisect_at_selected(cx),
+            "BisectGood" => self.mark_selected(Mark::Good, cx),
+            "BisectBad" => self.mark_selected(Mark::Bad, cx),
+            "BisectSkip" => self.mark_selected(Mark::Skip, cx),
             "ToggleReflog" => self.toggle_reflog(cx),
             "Fetch" => self.fetch(false, cx),
             "FetchAll" => self.fetch(true, cx),
@@ -2811,6 +2828,64 @@ impl Workspace {
                 };
                 self.open_reset_dialog(&commit, window, cx);
             }
+            // The rebase from here replays what comes after the commit; the
+            // quick rewrites open the rebase with the edit made, to be looked
+            // over before anything runs.
+            (MenuKind::Commit { oid, .. }, MenuId::RebaseFrom) => {
+                let request = PlanRequest {
+                    branch: self
+                        .session(cx)
+                        .and_then(|session| session.current_branch().map(str::to_string)),
+                    base: Base::Commit(oid.clone()),
+                };
+                self.open_todo_dialog(request, TodoPreset::None, window, cx);
+            }
+            (MenuKind::Commit { commits, .. }, MenuId::Reword) => {
+                self.open_quick_rewrite(
+                    commits,
+                    0,
+                    |oids| TodoPreset::Reword {
+                        oid: oids[0].clone(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            (MenuKind::Commit { commits, .. }, MenuId::Squash) => {
+                let back = usize::from(commits.len() == 1);
+                self.open_quick_rewrite(
+                    commits,
+                    back,
+                    |oids| TodoPreset::Squash { oids, fixup: false },
+                    window,
+                    cx,
+                );
+            }
+            (MenuKind::Commit { commits, .. }, MenuId::Fixup) => {
+                let back = usize::from(commits.len() == 1);
+                self.open_quick_rewrite(
+                    commits,
+                    back,
+                    |oids| TodoPreset::Squash { oids, fixup: true },
+                    window,
+                    cx,
+                );
+            }
+            (MenuKind::Commit { commits, .. }, MenuId::Drop) => {
+                self.open_quick_rewrite(commits, 0, |oids| TodoPreset::Drop { oids }, window, cx);
+            }
+            (MenuKind::Commit { oid, .. }, MenuId::BisectStart) => {
+                self.start_bisect(Some(oid.clone()), cx);
+            }
+            (MenuKind::Commit { oid, .. }, MenuId::BisectGood) => {
+                self.mark_bisect(Mark::Good, oid.clone(), cx);
+            }
+            (MenuKind::Commit { oid, .. }, MenuId::BisectBad) => {
+                self.mark_bisect(Mark::Bad, oid.clone(), cx);
+            }
+            (MenuKind::Commit { oid, .. }, MenuId::BisectSkip) => {
+                self.mark_bisect(Mark::Skip, oid.clone(), cx);
+            }
             (_, MenuId::NewBranch) => {
                 let label = start_label(&start);
                 self.open_ref_dialog(window, cx, |app, id, cx| {
@@ -2973,7 +3048,13 @@ impl Workspace {
         );
         let window_id = self.window;
         if self.with_app(cx, |app, cx| open(app, window_id, cx)) {
-            self.ref_name_focus.focus(window, cx);
+            // The interactive rebase has no name to type first: its step list
+            // takes the focus, so the arrows act on it at once.
+            if self.todo_draft(cx).is_some() {
+                self.todo_focus.focus(window, cx);
+            } else {
+                self.ref_name_focus.focus(window, cx);
+            }
         } else {
             self.ref_return = None;
         }
@@ -3142,6 +3223,206 @@ impl Workspace {
         });
     }
 
+    /// Opens the interactive rebase of `request` over the active tab, with
+    /// `preset` to apply once the plan is here; a dialog already open, an
+    /// operation in progress or unmerged paths keep it from opening.
+    pub(crate) fn open_todo_dialog(
+        &mut self,
+        request: PlanRequest,
+        preset: TodoPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ref_dialog(window, cx, |app, id, cx| {
+            app.open_todo_dialog(id, request.clone(), preset.clone(), cx)
+        });
+    }
+
+    /// Opens the interactive rebase with the quick rewrite `preset` over
+    /// `commits`, from the base that keeps every one of them in range — and
+    /// `back` generations of commits before, which a squash of one commit
+    /// needs, since it folds into the commit before it.
+    fn open_quick_rewrite(
+        &mut self,
+        commits: &[ChosenCommit],
+        back: usize,
+        preset: impl FnOnce(Vec<CommitHash>) -> TodoPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self.session(cx).and_then(|session| {
+            session
+                .todo_base_below(commits, back)
+                .map(|base| PlanRequest {
+                    branch: session.current_branch().map(str::to_string),
+                    base,
+                })
+        }) else {
+            return;
+        };
+        let oids = commits.iter().map(|commit| commit.oid.clone()).collect();
+        self.open_todo_dialog(request, preset(oids), window, cx);
+    }
+
+    /// Selects the step `index` of the todo, or grows the range to it with
+    /// `extend`.
+    pub(crate) fn todo_select(
+        &mut self,
+        index: Option<usize>,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.todo_select(window_id, index, extend, cx));
+    }
+
+    /// Moves the selection of the todo up or down a step.
+    pub(crate) fn todo_move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.todo_move_selection(window_id, delta, cx));
+    }
+
+    /// Moves the selected steps of the todo up or down a place.
+    pub(crate) fn todo_move_selection_by(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.todo_move_selection_by(window_id, delta, cx)
+        });
+    }
+
+    /// Drags the step at `from` of the todo to `to`.
+    pub(crate) fn todo_move_step(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.todo_move_step(window_id, from, to, cx));
+    }
+
+    /// Gives the selected steps of the todo `verb`.
+    pub(crate) fn todo_set_verb(&mut self, verb: TodoVerb, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.todo_set_verb(window_id, verb, cx));
+    }
+
+    /// Opens the subject editor of the step `index` of the todo.
+    pub(crate) fn todo_begin_message(&mut self, index: usize, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.todo_begin_message(window_id, index, cx));
+    }
+
+    /// Closes the subject editor of the todo, taking the subject as it stands.
+    pub(crate) fn todo_save_message(&mut self, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.todo_save_message(window_id, cx));
+    }
+
+    /// Flips a switch of the todo.
+    pub(crate) fn todo_toggle(&mut self, option: TodoOption, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.todo_toggle(window_id, option, cx));
+    }
+
+    /// Shows the review page of the todo instead of the list, or the list.
+    pub(crate) fn todo_set_review(&mut self, review: bool, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.todo_set_review(window_id, review, cx));
+    }
+
+    /// The focus of the todo's step list, for the list to track.
+    pub(crate) fn todo_focus(&self) -> FocusHandle {
+        self.todo_focus.clone()
+    }
+
+    /// The step dragged in the todo's list and where it would land, while a
+    /// drag is under way.
+    pub(crate) fn todo_drag(&self) -> Option<(usize, usize)> {
+        self.todo_drag.get()
+    }
+
+    /// Follows the pointer over the rows while a step is dragged: where it
+    /// would land, or nowhere once it left the rows.
+    pub(crate) fn set_todo_drag(&mut self, drag: Option<(usize, usize)>, cx: &mut Context<Self>) {
+        if self.todo_drag.replace(drag) != drag {
+            cx.notify();
+        }
+    }
+
+    /// Ends a drag on release: the step lands where the pointer left it, and
+    /// nowhere when the release came outside the rows.
+    pub(crate) fn todo_drop(&mut self, cx: &mut Context<Self>) {
+        let Some((from, to)) = self.todo_drag.take() else {
+            return;
+        };
+        self.todo_move_step(from, to, cx);
+        cx.notify();
+    }
+
+    /// The draft of the interactive rebase dialog, while it is the one open.
+    fn todo_draft<'a>(&self, cx: &'a App) -> Option<&'a TodoDraft> {
+        match self.session(cx)?.ref_dialog()? {
+            RefDialog::RebaseTodo(draft) => Some(draft),
+            _ => None,
+        }
+    }
+
+    /// A key of the todo's list that no binding claims: Enter opens the
+    /// subject editor of the reword or squash step selected. The arrows are
+    /// bindings, so they reach the list as actions instead.
+    pub(crate) fn todo_list_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.field_key(keystroke, cx) != Some(Key::Enter) {
+            return;
+        }
+        let Some(index) = self.todo_draft(cx).and_then(|draft| draft.selected) else {
+            return;
+        };
+        if self.todo_edit_subject(index, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Opens the subject editor of step `index` and puts the focus in its
+    /// field; `false` when the step takes no message to edit — a pick, an
+    /// edit, a fixup or a drop — or the dialog is not open.
+    pub(crate) fn todo_edit_subject(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.todo_begin_message(index, cx);
+        let open = self
+            .todo_draft(cx)
+            .is_some_and(|draft| draft.editing == Some(index));
+        if open {
+            self.ref_message_focus.focus(window, cx);
+        }
+        open
+    }
+
+    /// Closes the subject editor taking the subject as it stands, and puts
+    /// the focus back on the list.
+    pub(crate) fn todo_finish_subject(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.todo_save_message(cx);
+        self.todo_focus.focus(window, cx);
+    }
+
+    /// Starts a bisect with `bad` marked bad — `None` for `HEAD`.
+    pub(crate) fn start_bisect(&mut self, bad: Option<CommitHash>, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| app.start_bisect(window_id, bad, cx));
+    }
+
+    /// Marks `oid` good, bad or skipped in the bisect in progress.
+    pub(crate) fn mark_bisect(&mut self, mark: Mark, oid: CommitHash, cx: &mut Context<Self>) {
+        let window_id = self.window;
+        self.with_app(cx, |app, cx| {
+            app.mark_bisect(window_id, mark, vec![oid], cx)
+        });
+    }
+
     /// The cherry-pick or the revert of the rows selected in the history, from
     /// the palette.
     pub(crate) fn pick_selected(
@@ -3170,6 +3451,52 @@ impl Workspace {
             return;
         };
         self.open_reset_dialog(&commit, window, cx);
+    }
+
+    /// The interactive rebase of the current branch from the row selected in
+    /// the history, from the palette; the commit HEAD is replays nothing.
+    pub(crate) fn interactive_rebase_from_selected(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self.session(cx).and_then(|session| {
+            let oid = session.selected_oid()?;
+            if session.head_oid() == Some(oid) {
+                return None;
+            }
+            Some(PlanRequest {
+                branch: session.current_branch().map(str::to_string),
+                base: Base::Commit(oid.clone()),
+            })
+        }) else {
+            return;
+        };
+        self.open_todo_dialog(request, TodoPreset::None, window, cx);
+    }
+
+    /// Starts the bisect with the row selected in the history marked bad,
+    /// from the palette.
+    pub(crate) fn start_bisect_at_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(oid) = self
+            .session(cx)
+            .and_then(|session| session.selected_oid().cloned())
+        else {
+            return;
+        };
+        self.start_bisect(Some(oid), cx);
+    }
+
+    /// Marks the row selected in the history `mark` in the bisect in
+    /// progress, from the palette or the keys.
+    pub(crate) fn mark_selected(&mut self, mark: Mark, cx: &mut Context<Self>) {
+        let Some(oid) = self
+            .session(cx)
+            .and_then(|session| session.selected_oid().cloned())
+        else {
+            return;
+        };
+        self.mark_bisect(mark, oid, cx);
     }
 
     /// Flips whether the picked commits record where they came from.
@@ -3461,6 +3788,16 @@ impl Workspace {
             self.refocus_after_dialog(window, cx);
         } else {
             cx.notify();
+        }
+        // The todo's subject editor closed on that key — Enter took the
+        // subject, Esc kept the old one — so the list takes the focus back
+        // for the arrows.
+        if which == RefField::Message
+            && self
+                .todo_draft(cx)
+                .is_some_and(|draft| draft.editing.is_none())
+        {
+            self.todo_focus.focus(window, cx);
         }
         cx.stop_propagation();
     }
@@ -5117,6 +5454,16 @@ impl Render for Workspace {
                 cx.listener(|view, _: &ShowRemotes, window, cx| view.open_remotes(window, cx)),
             )
             .on_action(cx.listener(|view, _: &ShowActivity, _, cx| view.toggle_activity(cx)))
+            // ⌘/Ctrl+⌥R shows the reflog of HEAD; ⌘/Ctrl+⌥⇧G, -B and -K mark
+            // the commit selected in the history for the bisect in progress.
+            .on_action(cx.listener(|view, _: &ToggleReflog, _, cx| view.toggle_reflog(cx)))
+            .on_action(
+                cx.listener(|view, _: &BisectGood, _, cx| view.mark_selected(Mark::Good, cx)),
+            )
+            .on_action(cx.listener(|view, _: &BisectBad, _, cx| view.mark_selected(Mark::Bad, cx)))
+            .on_action(
+                cx.listener(|view, _: &BisectSkip, _, cx| view.mark_selected(Mark::Skip, cx)),
+            )
             .on_action(cx.listener(|view, _: &CycleLayout, _, cx| view.cycle_layout(cx)))
             .on_action(cx.listener(|view, _: &Find, window, cx| view.open_find(window, cx)))
             .on_action(cx.listener(|view, _: &FindNext, _, cx| view.find_jump(true, cx)))

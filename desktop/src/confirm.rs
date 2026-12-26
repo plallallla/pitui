@@ -70,6 +70,16 @@ pub enum ConfirmKind {
         paths: Vec<GitPath>,
         backup: Option<String>,
     },
+    /// An interactive rebase rewrites `published` commits a remote already
+    /// has: publishing the result takes a force push, and whoever works on
+    /// `branch` from the remote has to cope with that. `branch` is `None`
+    /// while HEAD is detached; `backup` names the ref that keeps the commits
+    /// before, when one is made.
+    RewriteHistory {
+        branch: Option<String>,
+        published: usize,
+        backup: Option<String>,
+    },
 }
 
 /// One line of the dialog: a path, what will happen to it, or a sentence.
@@ -113,6 +123,11 @@ const HARD_RESET_LOST: &str = "Nothing is saved: the discarded changes cannot be
 /// as long as Git keeps the reflog, which is not a promise.
 const NO_BACKUP_REF: &str =
     "No backup branch is made; the commits before stay in the reflog of HEAD until Git prunes it.";
+/// What rewriting a published commit costs everyone working on the branch.
+const PUBLISHED_REWRITTEN: &str = "A force push replaces these commits on the remote; work based on them has to be rebased onto \
+     the new ones.";
+const NO_BACKUP_BEFORE_REWRITE: &str = "No backup branch is made; the commits before stay in the reflog of the branch until Git \
+     prunes it.";
 
 impl Confirmation {
     /// The question about `kind`, with the directory a backup is saved in when
@@ -192,6 +207,15 @@ impl Confirmation {
                     (None, count) => {
                         format!("Reset HEAD to {short} and discard the changes to {count} paths?")
                     }
+                }
+            }
+            ConfirmKind::RewriteHistory {
+                branch, published, ..
+            } => {
+                let who = branch.as_deref().unwrap_or("HEAD");
+                match published {
+                    1 => format!("Rewrite 1 published commit of {who}?"),
+                    count => format!("Rewrite {count} published commits of {who}?"),
                 }
             }
         }
@@ -277,6 +301,18 @@ impl Confirmation {
                 }));
                 lines
             }
+            ConfirmKind::RewriteHistory { backup, .. } => {
+                vec![
+                    Line::Note(PUBLISHED_REWRITTEN.to_string()),
+                    Line::Note(match backup {
+                        Some(backup) => format!(
+                            "The commits before stay on {backup}, which holds committed history \
+                             only."
+                        ),
+                        None => NO_BACKUP_BEFORE_REWRITE.to_string(),
+                    }),
+                ]
+            }
         }
     }
 
@@ -318,6 +354,7 @@ impl Confirmation {
             },
             ConfirmKind::DiscardMergeEdit { .. } => "Discard",
             ConfirmKind::HardReset { .. } => "Reset",
+            ConfirmKind::RewriteHistory { .. } => "Rebase",
         }
     }
 
@@ -354,7 +391,8 @@ impl Confirmation {
             | ConfirmKind::Skip { .. }
             | ConfirmKind::Abort { .. }
             | ConfirmKind::DiscardMergeEdit { .. }
-            | ConfirmKind::HardReset { .. } => true,
+            | ConfirmKind::HardReset { .. }
+            | ConfirmKind::RewriteHistory { .. } => true,
             ConfirmKind::ResolveSide {
                 deleted, unsaved, ..
             } => !deleted.is_empty() || unsaved.is_some(),
@@ -753,6 +791,45 @@ mod tests {
         assert!(confirm.is_discard());
         assert_eq!(confirm.lines(), [Line::Note(NOTHING_SAVED.to_string())]);
         assert_eq!(confirm.restore_target(), None);
+    }
+
+    #[test]
+    fn rewriting_published_commits_asks_about_the_force_push() {
+        let confirm = Confirmation::new(
+            ConfirmKind::RewriteHistory {
+                branch: Some("main".to_string()),
+                published: 3,
+                backup: Some("backup/main-1".to_string()),
+            },
+            None,
+        );
+        assert_eq!(confirm.title(), "Rewrite 3 published commits of main?");
+        assert_eq!(confirm.confirm_label(), "Rebase");
+        assert!(confirm.is_discard());
+        assert_eq!(
+            confirm.lines(),
+            [
+                Line::Note(PUBLISHED_REWRITTEN.to_string()),
+                Line::Note(
+                    "The commits before stay on backup/main-1, which holds committed history \
+                     only."
+                        .to_string()
+                ),
+            ]
+        );
+        let one = Confirmation::new(
+            ConfirmKind::RewriteHistory {
+                branch: None,
+                published: 1,
+                backup: None,
+            },
+            None,
+        );
+        assert_eq!(one.title(), "Rewrite 1 published commit of HEAD?");
+        assert_eq!(
+            one.lines()[1],
+            Line::Note(NO_BACKUP_BEFORE_REWRITE.to_string())
+        );
     }
 
     #[test]

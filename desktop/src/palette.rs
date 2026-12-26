@@ -81,6 +81,31 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
         "Reset the current branch to the selected commit",
     ),
     (
+        "InteractiveRebase",
+        "Interactive Rebase from Here…",
+        "Replay the commits after the selected one, edited first",
+    ),
+    (
+        "BisectStart",
+        "Start Bisect Here",
+        "Mark the selected commit bad and let Git pick what to test",
+    ),
+    (
+        "BisectGood",
+        "Mark Good",
+        "The selected commit works, so the bisect goes older",
+    ),
+    (
+        "BisectBad",
+        "Mark Bad",
+        "The selected commit fails, so the bisect goes newer",
+    ),
+    (
+        "BisectSkip",
+        "Mark Skipped",
+        "Leave the selected commit out of the bisect",
+    ),
+    (
         "ToggleReflog",
         "Reflog of HEAD",
         "Show where HEAD has been, with the commits no ref holds",
@@ -186,15 +211,25 @@ impl Palette {
 /// platform. "Reopen Closed Tab" is offered only while a closed tab waits in
 /// some window, "Conflicts…" only while unmerged paths wait, the merge and
 /// rebase dialogs only with a repository open and no operation in progress,
-/// and the cherry-pick, the revert and the reset only then too, with a commit
-/// of the history selected: an action that would do nothing is not listed.
+/// and the cherry-pick, the revert, the reset, the interactive rebase and
+/// the bisect start only then too, with a commit of the history selected —
+/// the interactive rebase not on the commit HEAD is, which has nothing after
+/// it; the bisect marks only while a bisect runs, on a selected commit: an
+/// action that would do nothing is not listed.
 pub(crate) fn action_items(app: &AppState, window: WindowId) -> Vec<LaunchItem> {
     let session = app.session(window);
     let conflicts = session.is_some_and(|session| session.conflict_rows() > 0);
     let idle = session
         .is_some_and(|session| session.ongoing().is_none() && session.conflicts().is_empty());
+    let bisecting = session.is_some_and(|session| session.bisect().is_some());
     let on_commit =
         session.is_some_and(|session| session.selected_oid().is_some() && !session.reflog_open());
+    let below_head = session.is_some_and(|session| {
+        session
+            .selected_oid()
+            .zip(session.head_oid())
+            .is_some_and(|(selected, head)| selected != head)
+    });
     ACTIONS
         .iter()
         .filter(|(name, ..)| *name != "ReopenTab" || app.can_reopen())
@@ -202,10 +237,25 @@ pub(crate) fn action_items(app: &AppState, window: WindowId) -> Vec<LaunchItem> 
         .filter(|(name, ..)| {
             !matches!(
                 *name,
-                "Merge" | "Rebase" | "CherryPick" | "Revert" | "Reset"
+                "Merge"
+                    | "Rebase"
+                    | "CherryPick"
+                    | "Revert"
+                    | "Reset"
+                    | "InteractiveRebase"
+                    | "BisectStart"
             ) || idle
         })
-        .filter(|(name, ..)| !matches!(*name, "CherryPick" | "Revert" | "Reset") || on_commit)
+        .filter(|(name, ..)| {
+            !matches!(
+                *name,
+                "CherryPick" | "Revert" | "Reset" | "InteractiveRebase" | "BisectStart"
+            ) || on_commit
+        })
+        .filter(|(name, ..)| *name != "InteractiveRebase" || below_head)
+        .filter(|(name, ..)| {
+            !matches!(*name, "BisectGood" | "BisectBad" | "BisectSkip") || (bisecting && on_commit)
+        })
         .map(|(name, label, detail)| LaunchItem {
             id: LaunchId::Action(name),
             label: (*label).to_owned(),
@@ -535,6 +585,11 @@ mod tests {
         // while an operation is in progress.
         assert!(names.contains(&"Merge"), "the merge dialog is listed");
         assert!(names.contains(&"Rebase"), "the rebase dialog is listed");
+        // The bisect marks are listed only while a bisect runs, but they are
+        // among the actions, so the keys name them.
+        for name in ["BisectStart", "BisectGood", "BisectBad", "BisectSkip"] {
+            assert!(names.contains(&name), "{name} is listed");
+        }
     }
 
     #[test]

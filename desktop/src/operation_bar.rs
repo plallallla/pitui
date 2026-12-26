@@ -10,6 +10,7 @@
 
 use gpui::{Context, Div, Stateful, div, prelude::*, px, rgb};
 use pitui_core::GitPath;
+use pitui_git::desktop::bisect_ops::{BisectState, Mark};
 use pitui_git::desktop::merge_ops::Side;
 use pitui_git::desktop::{Action, Conflict, ConflictKind, Ongoing, Operation, Progress, Version};
 
@@ -135,12 +136,39 @@ fn running(session: &Session, ongoing: &Ongoing, cx: &Context<Workspace>) -> Div
                 .text_color(theme::danger()),
             );
         }
+        // A bisect asks about the commit HEAD is at, so the strip marks it;
+        // once the first bad commit is known there is nothing left to mark.
+        if let (Operation::Bisect { .. }, Some(state)) = (&ongoing.operation, session.bisect())
+            && state.first_bad.is_none()
+            && let Some(oid) = session.head_oid().cloned()
+        {
+            for (id, mark, word) in [
+                ("operation-bisect-good", Mark::Good, "Good"),
+                ("operation-bisect-bad", Mark::Bad, "Bad"),
+                ("operation-bisect-skip", Mark::Skip, "Skip"),
+            ] {
+                let oid = oid.clone();
+                actions.push(details::small_button(
+                    id,
+                    word,
+                    cx.listener(move |view, _, _, cx| view.mark_bisect(mark, oid.clone(), cx)),
+                ));
+            }
+        }
         if ongoing.supports(Action::End) {
             actions.push(details::small_button(
                 "operation-end",
                 "End bisect\u{2026}",
                 cx.listener(|view, _, _, cx| view.request_ongoing(Action::End, cx)),
             ));
+        }
+        // The bisect says what is left when nothing else claims the hint: the
+        // first bad commit once Git named it, the doubts when it could not,
+        // otherwise how many commits are still suspect.
+        if hint.is_none()
+            && let Some(state) = session.bisect()
+        {
+            hint = Some(bisect_hint(state));
         }
     }
     let count = (unresolved > 0).then(|| unresolved_count(unresolved, cx));
@@ -271,6 +299,29 @@ pub(crate) fn title(ongoing: &Ongoing) -> String {
         title.push_str(&format!(" \u{b7} {done}/{total}"));
     }
     title
+}
+
+/// What the bisect is waiting for, in one line: the first bad commit once
+/// Git named it, the skipped commits it cannot choose between, or how many
+/// commits are still suspect.
+fn bisect_hint(state: &BisectState) -> String {
+    if let Some(commit) = &state.first_bad {
+        return crate::bisect_dialogs::first_bad_line(commit);
+    }
+    if state.ambiguous {
+        return format!(
+            "only skipped commits are left to test ({}); Git cannot name the first bad commit",
+            state.candidates.len()
+        );
+    }
+    if !state.candidates_known {
+        return "mark a commit good and one bad to narrow the search".to_string();
+    }
+    match state.candidates_total {
+        0 => "no commit left to test".to_string(),
+        1 => "1 commit left to test".to_string(),
+        count => format!("{count} commits left to test"),
+    }
 }
 
 /// What stands between the operation and its continue.
@@ -681,10 +732,11 @@ fn kind_sentence(kind: ConflictKind, binary: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        continue_hint, kind_sentence, mode_name, position_label, side_label, title, unmerged_title,
-        unrecognised_title,
+        bisect_hint, continue_hint, kind_sentence, mode_name, position_label, side_label, title,
+        unmerged_title, unrecognised_title,
     };
     use pitui_core::CommitHash;
+    use pitui_git::desktop::bisect_ops::{BisectCommit, BisectState};
     use pitui_git::desktop::{Commit, Conflict, ConflictKind, Ongoing, Operation, Rebase};
 
     fn commit(short: &str, subject: &str, refs: &[&str]) -> Commit {
@@ -811,6 +863,59 @@ mod tests {
             bad: None,
         };
         assert_eq!(title(&ongoing(bisect, &[])), "Bisect \u{b7} 0 good");
+    }
+
+    fn suspect() -> BisectCommit {
+        BisectCommit {
+            oid: CommitHash("d90e123".repeat(5)),
+            short: "d90e123".to_string(),
+            subject: "Add parser".to_string(),
+        }
+    }
+
+    fn bisect_state() -> BisectState {
+        BisectState {
+            running: true,
+            started_from: Some("main".to_string()),
+            good: vec![],
+            bad: vec![],
+            skipped: vec![],
+            step: None,
+            candidates: vec![],
+            candidates_total: 0,
+            candidates_known: true,
+            first_bad: None,
+            ambiguous: false,
+        }
+    }
+
+    #[test]
+    fn the_bisect_hint_names_what_is_left() {
+        assert_eq!(bisect_hint(&bisect_state()), "no commit left to test");
+        let mut state = bisect_state();
+        state.candidates_total = 1;
+        assert_eq!(bisect_hint(&state), "1 commit left to test");
+        state.candidates_total = 7;
+        assert_eq!(bisect_hint(&state), "7 commits left to test");
+        let mut state = bisect_state();
+        state.candidates_known = false;
+        assert_eq!(
+            bisect_hint(&state),
+            "mark a commit good and one bad to narrow the search"
+        );
+        let mut state = bisect_state();
+        state.ambiguous = true;
+        state.candidates = vec![suspect()];
+        assert_eq!(
+            bisect_hint(&state),
+            "only skipped commits are left to test (1); Git cannot name the first bad commit"
+        );
+        let mut state = bisect_state();
+        state.first_bad = Some(suspect());
+        assert_eq!(
+            bisect_hint(&state),
+            "d90e123 Add parser is the first bad commit"
+        );
     }
 
     #[test]

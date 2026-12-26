@@ -2,7 +2,8 @@
 //! changes, naming a new branch or tag, renaming, deleting, choosing an
 //! upstream, what a tag says about itself, the stashes — saving, renaming and
 //! deleting — and merging and rebasing, whose bodies are in
-//! [`crate::merge_dialog`]. Nothing here decides anything
+//! [`crate::merge_dialog`], and the interactive rebase, whose body is in
+//! [`crate::todo_dialog`]. Nothing here decides anything
 //! — the model in [`crate::ref_actions`] holds the answers so far and the
 //! job they describe, and the buttons report to the workspace. Esc cancels;
 //! Enter submits what the focused field's dialog has.
@@ -171,6 +172,13 @@ fn panel(
             false,
             true,
         ),
+        RefDialog::RebaseTodo(draft) => (
+            draft.title(),
+            crate::todo_dialog::todo_body(draft, view, window, cx).into_any_element(),
+            "Rebase".to_string(),
+            false,
+            true,
+        ),
         RefDialog::Pick(draft) => (
             draft.title(),
             crate::pick_dialog::pick_body(draft, cx).into_any_element(),
@@ -186,7 +194,12 @@ fn panel(
             true,
         ),
     };
-    let ready = !busy && (!has_job || matches!(dialog.job(), Some(Ok(_))));
+    // The interactive rebase also waits for what its model blocks on: the
+    // commits still being read, a reword without a subject, a todo Git would
+    // refuse or a backup name that is not a ref's.
+    let ready = !busy
+        && (!has_job || matches!(dialog.job(), Some(Ok(_))))
+        && !matches!(dialog, RefDialog::RebaseTodo(draft) if draft.blocked().is_some());
     div()
         .id("ref-dialog")
         .flex_none()
@@ -393,6 +406,40 @@ fn choice_row(
     detail: &str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
+    switch_row(
+        id,
+        if chosen { on } else { off },
+        chosen,
+        label,
+        detail,
+        false,
+    )
+    .cursor_pointer()
+    .hover(|style| style.bg(theme::hover()))
+    .on_click(on_click)
+}
+
+/// A switch that cannot be flipped: the empty box, the label and the reason
+/// beside it, all faint, and no click — nothing would happen, so nothing is
+/// offered.
+pub(crate) fn greyed_check_row(
+    id: &'static str,
+    label: &'static str,
+    reason: &str,
+) -> Stateful<Div> {
+    switch_row(id, "\u{2610}", false, label, reason, true)
+}
+
+/// The row of a switch without its click: the box, the label and what the
+/// switch does; greyed, the label is faint like the detail.
+fn switch_row(
+    id: &'static str,
+    glyph: &'static str,
+    chosen: bool,
+    label: &'static str,
+    detail: &str,
+    greyed: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .px_2()
@@ -402,9 +449,6 @@ fn choice_row(
         .items_start()
         .gap_2()
         .rounded(px(4.0))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::hover()))
-        .on_click(on_click)
         .child(
             div()
                 .flex_none()
@@ -415,7 +459,7 @@ fn choice_row(
                 } else {
                     theme::text_faint()
                 })
-                .child(if chosen { on } else { off }),
+                .child(glyph),
         )
         .child(
             div()
@@ -428,7 +472,11 @@ fn choice_row(
                     div()
                         .text_size(px(11.5))
                         .line_height(px(16.0))
-                        .text_color(theme::text())
+                        .text_color(if greyed {
+                            theme::text_faint()
+                        } else {
+                            theme::text()
+                        })
                         .child(label),
                 )
                 .child(

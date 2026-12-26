@@ -10,6 +10,7 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use pitui_core::{CommitHash, GitPath};
@@ -22,6 +23,7 @@ use pitui_git::desktop::{
     Conflict, Details, DiffEnd, HistoryPage, InitError, InitOptions, InitReport, MAX_PATCH_BYTES,
     PatchOptions, PatchText, Progress, Refs, RepoSummary, ScanError, ScanLimits, ScanOutcome,
     Snapshot,
+    bisect_ops::{self, BisectError, BisectRegions, BisectState},
     blob::{self, BlobRead},
     discard,
     discovery::Repository,
@@ -39,6 +41,7 @@ use pitui_git::desktop::{
     stash_ops::{
         self, ApplyOutcome, Deletion as StashDeletion, SaveOutcome, Stash, StashError, StashOptions,
     },
+    todo_ops::{self, PlanRequest, TodoError, TodoPlan},
 };
 
 /// Why a selection of lines was not applied, as [`WriteFailure::Selection`]
@@ -49,12 +52,14 @@ use pitui_git::desktop::select::SelectionError;
 /// own so the wrapper below can keep the obvious one.
 use pitui_git::desktop::patch as patches;
 
+use crate::bisect_dialogs::bisect_outcome;
 use crate::diff_state::PatchRequest;
 use crate::merge_dialogs::{merge_outcome, rebase_outcome};
 use crate::patches::ExportRequest;
 use crate::pick_dialogs::{PickKind, pick_outcome, reset_outcome};
 use crate::ref_actions::{RefJob, RefOutcome, first_sentence, start_label};
 use crate::state::{LoadRequest, PageRequest, WriteJob, plural};
+use crate::todo_dialogs::todo_outcome;
 
 /// Resolves the repository and worktree identity of `cwd`; see
 /// [`pitui_git::desktop::discovery::discover`].
@@ -278,6 +283,12 @@ pub enum RefFailure {
     /// a backup ref Git could not make.
     Pick(PickError),
     Reset(ResetError),
+    /// An interactive rebase Git would not plan or run: an unsupported
+    /// topology, a todo Git refused, a backup ref Git could not make.
+    Todo(TodoError),
+    /// A bisect Git would not start or mark: a revision that names no commit,
+    /// or Git's own refusal.
+    Bisect(BisectError),
     Git(GitFailure),
 }
 
@@ -294,10 +305,17 @@ impl RefFailure {
             Self::Merge(MergeError::Git(failure)) => failure.stderr.clone(),
             Self::Merge(MergeError::Refused { stderr, .. }) => stderr.clone(),
             Self::Pick(PickError::Refused { stderr, .. })
-            | Self::Reset(ResetError::Refused { stderr, .. }) => stderr.clone(),
+            | Self::Reset(ResetError::Refused { stderr, .. })
+            | Self::Todo(TodoError::Refused { stderr, .. })
+            | Self::Bisect(BisectError::Refused { stderr, .. }) => stderr.clone(),
+            Self::Todo(TodoError::Git(failure)) | Self::Bisect(BisectError::Git(failure)) => {
+                failure.stderr.clone()
+            }
             Self::Merge(error) => error.to_string(),
             Self::Pick(error) => error.to_string(),
             Self::Reset(error) => error.to_string(),
+            Self::Todo(error) => error.to_string(),
+            Self::Bisect(error) => error.to_string(),
             Self::Stash(error) => error.to_string(),
             Self::Ref(error) => error.to_string(),
             Self::FastForward(FastForwardError::Git(failure)) => failure.stderr.clone(),
@@ -328,6 +346,8 @@ impl fmt::Display for RefFailure {
             Self::Merge(error) => write!(formatter, "{error}"),
             Self::Pick(error) => write!(formatter, "{error}"),
             Self::Reset(error) => write!(formatter, "{error}"),
+            Self::Todo(error) => write!(formatter, "{error}"),
+            Self::Bisect(error) => write!(formatter, "{error}"),
             Self::Git(failure) => write!(formatter, "{failure}"),
         }
     }
@@ -381,6 +401,28 @@ impl From<ResetError> for RefFailure {
     fn from(error: ResetError) -> Self {
         Self::Reset(error)
     }
+}
+
+impl From<TodoError> for RefFailure {
+    fn from(error: TodoError) -> Self {
+        Self::Todo(error)
+    }
+}
+
+impl From<BisectError> for RefFailure {
+    fn from(error: BisectError) -> Self {
+        Self::Bisect(error)
+    }
+}
+
+/// A new directory for the helper scripts of one interactive rebase: Git's
+/// sequence editor and message editor live here for as long as the rebase
+/// runs, and nothing else does.
+fn helper_dir() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |passed| passed.as_nanos());
+    std::env::temp_dir().join(format!("pitui-rebase-{}-{nanos}", std::process::id()))
 }
 
 /// The one ref entry point of the client, on the worktree at `root`; every
@@ -591,6 +633,54 @@ pub async fn run_ref(root: PathBuf, job: RefJob) -> Result<RefOutcome, RefFailur
             let report = reset_ops::reset(&root, target, *mode, backup.as_deref())?;
             Ok(reset_outcome(&report, branch.as_deref(), discarded))
         }
+        RefJob::RebaseTodo { rebase, branch } => {
+            // The helper scripts are written under a directory of their own,
+            // gone once Git's editors have run; nothing of the todo goes
+            // through a shell string.
+            let helpers = helper_dir();
+            std::fs::create_dir_all(&helpers).map_err(|error| {
+                RefFailure::Todo(TodoError::Options(format!(
+                    "The rebase helpers could not be written under {}: {error}",
+                    helpers.display()
+                )))
+            })?;
+            let report = todo_ops::run(&root, rebase, &helpers)?;
+            let _ = std::fs::remove_dir_all(&helpers);
+            // The result is compared with what the plan said it should be;
+            // a comparison Git could not make is said, not hidden.
+            let checked = match &report.outcome {
+                todo_ops::RebaseOutcome::Finished { .. } => Some(
+                    todo_ops::check(
+                        &root,
+                        &rebase.plan,
+                        &rebase.steps,
+                        &rebase.messages,
+                        &report.to,
+                    )
+                    .map_err(|error| error.to_string()),
+                ),
+                todo_ops::RebaseOutcome::Stopped { .. } => None,
+            };
+            let compared = checked.as_ref().map(|result| match result {
+                Ok(check) => Ok(check),
+                Err(sentence) => Err(sentence.as_str()),
+            });
+            Ok(todo_outcome(&report, branch.as_deref(), compared))
+        }
+        RefJob::BisectStart { bad, good } => {
+            let mark = bisect_ops::start(
+                &root,
+                &bisect_ops::BisectStart {
+                    bad: bad.clone(),
+                    good: good.clone(),
+                },
+            )?;
+            Ok(bisect_outcome(&mark))
+        }
+        RefJob::BisectMark { mark, oids } => {
+            let report = bisect_ops::mark(&root, *mark, oids)?;
+            Ok(bisect_outcome(&report))
+        }
         RefJob::TakeSide { paths, side } => {
             let report = merge_ops::take_side(&root, paths, *side)?;
             Ok(taken_side(&report, *side))
@@ -730,6 +820,14 @@ pub async fn rebase_preview(
     request: RebaseRequest,
 ) -> Result<RebasePreview, String> {
     merge_ops::preview_rebase(&root, &request).map_err(|error| error.to_string())
+}
+
+/// Asks Git which commits an interactive rebase of `request` would replay,
+/// in order, and whether it can; see
+/// [`pitui_git::desktop::todo_ops::plan`]. The sentence of a failure is what
+/// the dialog shows in place of the list.
+pub async fn todo_plan(root: PathBuf, request: PlanRequest) -> Result<TodoPlan, String> {
+    todo_ops::plan(&root, &request).map_err(|error| error.to_string())
 }
 
 /// What taking `side` for `paths` would do, deleting included; see
@@ -926,6 +1024,10 @@ pub struct Loaded {
     /// The stash entries of the worktree, as the sidebar lists them; `Err`
     /// when the snapshot failed or Git could not list them.
     pub stashes: Result<Vec<Stash>, StashError>,
+    /// The bisect in progress and the regions its terms draw over the
+    /// history; `None` and empty when none is.
+    pub bisect: Option<BisectState>,
+    pub bisect_regions: BisectRegions,
 }
 
 /// [`load`] followed by the commit context of the worktree the snapshot named
@@ -937,11 +1039,25 @@ pub struct Loaded {
 /// so a repository reached through a symlink is asked once.
 pub async fn load_with_context(request: LoadRequest) -> Loaded {
     let snapshot = load(request).await;
-    let (context, progress, conflicts, stashes) = match &snapshot {
+    let (context, progress, conflicts, stashes, bisect, bisect_regions) = match &snapshot {
         Ok(snapshot) => {
             let root = &snapshot.root;
             let stashes = stash_ops::list(root);
             let progress = ongoing::probe(root).unwrap_or(Progress::None);
+            // Read only while a bisect runs: Git's state files are asked for
+            // the terms, and the history for the commits between them.
+            let bisect = match &progress {
+                Progress::Running(ongoing)
+                    if matches!(ongoing.operation, ongoing::Operation::Bisect { .. }) =>
+                {
+                    bisect_ops::state(root).ok().filter(|state| state.running)
+                }
+                _ => None,
+            };
+            let bisect_regions = match &bisect {
+                Some(_) => bisect_ops::regions(root).unwrap_or_default(),
+                None => BisectRegions::default(),
+            };
             let conflicts = match &progress {
                 Progress::Running(ongoing) => ongoing.conflicts.clone(),
                 _ if snapshot.changes.iter().any(|change| change.is_conflicted()) => {
@@ -954,9 +1070,18 @@ pub async fn load_with_context(request: LoadRequest) -> Loaded {
                 progress,
                 conflicts,
                 stashes,
+                bisect,
+                bisect_regions,
             )
         }
-        Err(_) => (None, Progress::None, Vec::new(), Err(no_repository())),
+        Err(_) => (
+            None,
+            Progress::None,
+            Vec::new(),
+            Err(no_repository()),
+            None,
+            BisectRegions::default(),
+        ),
     };
     Loaded {
         snapshot,
@@ -964,6 +1089,8 @@ pub async fn load_with_context(request: LoadRequest) -> Loaded {
         progress,
         conflicts,
         stashes,
+        bisect,
+        bisect_regions,
     }
 }
 

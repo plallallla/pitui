@@ -138,6 +138,24 @@ pub enum MenuId {
     Revert,
     /// The reset dialog, with this commit as the target.
     Reset,
+    /// The interactive rebase of the current branch from this commit: the
+    /// commits after it, this one left where it is.
+    RebaseFrom,
+    /// The interactive rebase with the commit's message to edit.
+    Reword,
+    /// The interactive rebase with the commits folded into the first of them,
+    /// or one into the commit before it.
+    Squash,
+    /// As [`Self::Squash`], keeping the first commit's message.
+    Fixup,
+    /// The interactive rebase with the commits dropped.
+    Drop,
+    /// Start a bisect with this commit marked bad.
+    BisectStart,
+    /// Mark this commit good, bad or skipped in the bisect in progress.
+    BisectGood,
+    BisectBad,
+    BisectSkip,
 }
 
 impl MenuId {
@@ -182,23 +200,32 @@ const IN_PROGRESS: &str = "finish the operation in progress first";
 const GONE: &str = "object no longer exists";
 /// Cherry-picking the commit HEAD is does nothing but stop on an empty pick.
 const ALREADY_HEAD: &str = "already the current commit";
+/// An interactive rebase from the commit HEAD is replays nothing.
+const NOTHING_AFTER_HEAD: &str = "no commit after it";
+/// One message is edited at a time; a range folds or drops instead.
+const ONE_COMMIT: &str = "select one commit";
+/// A bisect is in progress: the rewrites wait for it to end, since they
+/// would move the commits it is asking about.
+const BISECTING: &str = "end the bisect first";
 
 /// The commands for the ref, frequent first; the ones Git would refuse are
 /// listed greyed with the reason, so the menu never hides why. The session
 /// tells whether an operation is in progress, which holds the merge and
-/// rebase rows off whatever the ref.
+/// rebase rows off whatever the ref, and whether a bisect is running, which
+/// changes what a commit's rows offer.
 pub fn menu_items(target: &MenuTarget, session: Option<&Session>) -> Vec<MenuItem> {
     commands(
         target,
         session
             .is_some_and(|session| session.ongoing().is_some() || !session.conflicts().is_empty()),
+        session.is_some_and(|session| session.bisect().is_some()),
     )
 }
 
 /// The commands for the ref with whether an operation is in progress or has
 /// left unmerged paths — both a merge and a rebase would stack on it, so the
-/// rows wait for it to finish.
-fn commands(target: &MenuTarget, busy: bool) -> Vec<MenuItem> {
+/// rows wait for it to finish — and whether a bisect is running.
+fn commands(target: &MenuTarget, busy: bool, bisect: bool) -> Vec<MenuItem> {
     match &target.kind {
         MenuKind::Local {
             name,
@@ -319,7 +346,7 @@ fn commands(target: &MenuTarget, busy: bool) -> Vec<MenuItem> {
             // operation in progress, for what would stack on it. Cherry-picking
             // the commit HEAD is would only stop on an empty pick.
             let gone = (!present).then_some(GONE);
-            let held = gone.or(busy.then_some(IN_PROGRESS));
+            let held = gone.or(busy.then_some(if bisect { BISECTING } else { IN_PROGRESS }));
             let count = commits.len();
             let caption = match count {
                 1 => short.clone(),
@@ -343,17 +370,84 @@ fn commands(target: &MenuTarget, busy: bool) -> Vec<MenuItem> {
                 Some(reason) => reset.greyed(reason),
                 None => reset,
             };
-            vec![
+            // The quick rewrites open the interactive rebase with the edit
+            // made, to be looked over before anything runs. A rebase from
+            // the commit HEAD is has nothing to replay.
+            let rebase_from = MenuId::RebaseFrom.item("Interactive rebase from here\u{2026}");
+            let rebase_from = match held {
+                Some(reason) => rebase_from.greyed(reason),
+                None if *is_head => rebase_from.greyed(NOTHING_AFTER_HEAD),
+                None => rebase_from,
+            };
+            let fold = |id: MenuId, verb: &str| {
+                let label = match count {
+                    1 => format!("{verb} into previous commit\u{2026}"),
+                    count => format!("{verb} {count} commits\u{2026}"),
+                };
+                match held {
+                    Some(reason) => id.item(label).greyed(reason),
+                    None => id.item(label),
+                }
+            };
+            let reword = MenuId::Reword.item("Edit message\u{2026}");
+            let reword = match held {
+                Some(reason) => reword.greyed(reason),
+                None if count > 1 => reword.greyed(ONE_COMMIT),
+                None => reword,
+            };
+            let drop = MenuId::Drop
+                .item(match count {
+                    1 => "Delete commit\u{2026}".to_string(),
+                    count => format!("Delete {count} commits\u{2026}"),
+                })
+                .danger();
+            let drop = match held {
+                Some(reason) => drop.greyed(reason),
+                None => drop,
+            };
+            // A bisect runs beside nothing else, so none starts under an
+            // operation; its marks are offered for the commit clicked, whatever
+            // Git has checked out, and only while the bisect runs.
+            let bisect_rows: Vec<MenuItem> = if bisect {
+                [
+                    (MenuId::BisectGood, "good"),
+                    (MenuId::BisectBad, "bad"),
+                    (MenuId::BisectSkip, "skipped"),
+                ]
+                .into_iter()
+                .map(|(id, verb)| {
+                    let item = id.item(format!("Mark {short} {verb}"));
+                    match gone {
+                        Some(reason) => item.greyed(reason),
+                        None => item,
+                    }
+                })
+                .collect()
+            } else {
+                let start = MenuId::BisectStart.item(format!("Start bisect, mark {short} bad"));
+                vec![match held {
+                    Some(reason) => start.greyed(reason),
+                    None => start,
+                }]
+            };
+            let mut items = vec![
                 pick,
                 revert,
                 reset,
+                rebase_from,
+                reword,
+                fold(MenuId::Squash, "Squash"),
+                fold(MenuId::Fixup, "Fixup"),
+                drop,
                 MenuId::NewBranch
                     .item(format!("New branch from {short}\u{2026}"))
                     .greyed_if(gone.is_some(), GONE),
                 MenuId::NewTag
                     .item(format!("New tag at {short}\u{2026}"))
                     .greyed_if(gone.is_some(), GONE),
-            ]
+            ];
+            items.extend(bisect_rows);
+            items
         }
         MenuKind::Stashes {
             has_changes,
@@ -824,7 +918,7 @@ mod tests {
         };
         for target in [&remote, &tag] {
             for id in [MenuId::Merge, MenuId::Rebase] {
-                let item = commands(target, true)
+                let item = commands(target, true, false)
                     .into_iter()
                     .find(|item| item.id == id)
                     .expect("the row is listed");
@@ -848,12 +942,12 @@ mod tests {
         // On the current branch the operation outranks the branch itself as
         // the reason: the merge would wait for it either way.
         let current = local("main", true, None, None);
-        let item = commands(&current, true)
+        let item = commands(&current, true, false)
             .into_iter()
             .find(|item| item.id == MenuId::Merge)
             .expect("the row is listed");
         assert_eq!(item.reason, Some(IN_PROGRESS));
-        let item = commands(&current, true)
+        let item = commands(&current, true, false)
             .into_iter()
             .find(|item| item.id == MenuId::Rebase)
             .expect("the row is listed");
@@ -892,17 +986,96 @@ mod tests {
                 MenuId::CherryPick,
                 MenuId::Revert,
                 MenuId::Reset,
+                MenuId::RebaseFrom,
+                MenuId::Reword,
+                MenuId::Squash,
+                MenuId::Fixup,
+                MenuId::Drop,
                 MenuId::NewBranch,
-                MenuId::NewTag
+                MenuId::NewTag,
+                MenuId::BisectStart,
             ]
         );
         assert_eq!(items[0].label, "Cherry-pick abc12345\u{2026}");
         assert_eq!(items[1].label, "Revert abc12345\u{2026}");
         assert_eq!(items[2].label, "Reset current branch to abc12345\u{2026}");
         assert!(items[2].danger);
-        assert_eq!(items[3].label, "New branch from abc12345\u{2026}");
-        assert_eq!(items[4].label, "New tag at abc12345\u{2026}");
+        assert_eq!(items[3].label, "Interactive rebase from here\u{2026}");
+        assert_eq!(items[4].label, "Edit message\u{2026}");
+        assert_eq!(items[5].label, "Squash into previous commit\u{2026}");
+        assert_eq!(items[6].label, "Fixup into previous commit\u{2026}");
+        assert_eq!(items[7].label, "Delete commit\u{2026}");
+        assert!(items[7].danger);
+        assert_eq!(items[8].label, "New branch from abc12345\u{2026}");
+        assert_eq!(items[9].label, "New tag at abc12345\u{2026}");
+        assert_eq!(items[10].label, "Start bisect, mark abc12345 bad");
         assert!(items.iter().all(|item| item.enabled()));
+    }
+
+    #[test]
+    fn a_quick_rewrite_names_its_count_and_the_bisect_rows_follow_the_bisect() {
+        let target = commit("abc12345", false, 3, true);
+        let items = menu_items(&target, None);
+        let row = |id: MenuId| {
+            items
+                .iter()
+                .find(|item| item.id == id)
+                .expect("the row is listed")
+        };
+        assert_eq!(row(MenuId::Reword).label, "Edit message\u{2026}");
+        assert_eq!(row(MenuId::Reword).reason, Some(ONE_COMMIT));
+        assert_eq!(row(MenuId::Squash).label, "Squash 3 commits\u{2026}");
+        assert_eq!(row(MenuId::Fixup).label, "Fixup 3 commits\u{2026}");
+        assert_eq!(row(MenuId::Drop).label, "Delete 3 commits\u{2026}");
+        assert!(row(MenuId::Drop).danger);
+        // The commit HEAD is has nothing after it to rebase; the other
+        // rewrites still apply to it.
+        let head = commit("abc12345", true, 1, true);
+        let items = menu_items(&head, None);
+        let rebase_from = items
+            .iter()
+            .find(|item| item.id == MenuId::RebaseFrom)
+            .expect("the row is listed");
+        assert_eq!(rebase_from.reason, Some(NOTHING_AFTER_HEAD));
+        // Under an operation nothing of the rewrites runs, nor does a bisect
+        // start; a bisect running replaces the start row with the marks,
+        // which stay on offer.
+        let busy = commit("abc12345", false, 1, true);
+        for id in [
+            MenuId::RebaseFrom,
+            MenuId::Reword,
+            MenuId::Squash,
+            MenuId::Fixup,
+            MenuId::Drop,
+            MenuId::BisectStart,
+        ] {
+            let item = commands(&busy, true, false)
+                .into_iter()
+                .find(|item| item.id == id)
+                .expect("the row is listed");
+            assert_eq!(item.reason, Some(IN_PROGRESS));
+        }
+        let items = commands(&busy, true, true);
+        let count = items.len();
+        let ids: Vec<MenuId> = items.iter().map(|item| item.id).collect();
+        assert_eq!(
+            &ids[count - 3..],
+            [MenuId::BisectGood, MenuId::BisectBad, MenuId::BisectSkip]
+        );
+        assert_eq!(items[count - 3].label, "Mark abc12345 good");
+        assert!(items[count - 3..].iter().all(|item| item.enabled()));
+        // The rewrites name the bisect as what holds them.
+        for id in [MenuId::RebaseFrom, MenuId::Reword, MenuId::Drop] {
+            let item = items
+                .iter()
+                .find(|item| item.id == id)
+                .expect("the row is listed");
+            assert_eq!(item.reason, Some(BISECTING));
+        }
+        let gone = commit("abc12345", false, 1, false);
+        for item in commands(&gone, true, true) {
+            assert_eq!(item.reason, Some(GONE));
+        }
     }
 
     #[test]
@@ -935,7 +1108,7 @@ mod tests {
             assert_eq!(item.reason, None);
         }
         for id in [MenuId::CherryPick, MenuId::Revert, MenuId::Reset] {
-            let item = commands(&busy, true)
+            let item = commands(&busy, true, false)
                 .into_iter()
                 .find(|item| item.id == id)
                 .expect("the row is listed");

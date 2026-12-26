@@ -12,16 +12,19 @@
 
 use pitui_core::{CommitHash, GitPath};
 use pitui_git::desktop::{
+    bisect_ops::Mark,
     merge_ops::{MergeRequest, RebaseRequest, Side},
     pick_ops::{PickRequest, RevertRequest},
     ref_ops::{Changes, Deletion, Start, SwitchTarget, TagDetails, Track, Which},
     reset_ops::ResetMode,
+    todo_ops::InteractiveRebase,
 };
 
 use crate::merge_dialogs::{MergeDraft, RebaseDraft};
 use crate::pick_dialogs::{PickDraft, ResetDraft};
 use crate::state::plural;
 use crate::text_input::TextInput;
+use crate::todo_dialogs::TodoDraft;
 
 /// A ref operation waiting for the user's answer. The fields are the user's,
 /// kept as typed while the job runs and after Git refused, so a refusal never
@@ -131,6 +134,10 @@ pub enum RefDialog {
     /// Resetting the current branch to a commit: the mode, what it touches,
     /// and the backup ref that keeps the committed history it moves from.
     Reset(ResetDraft),
+    /// An interactive rebase: the commits of the branch after a base, in the
+    /// order and with the verbs the user gave them; see
+    /// [`crate::todo_dialogs`].
+    RebaseTodo(TodoDraft),
 }
 
 /// Why a stash dialog refuses to answer: the two options cannot both hold.
@@ -248,6 +255,26 @@ pub enum RefJob {
         mode: ResetMode,
         backup: Option<String>,
         branch: Option<String>,
+    },
+    /// Replays the commits of `rebase` as its todo says, through a
+    /// controlled helper that hands Git the verified todo and the messages; a
+    /// step that stops, on a conflict or for an Edit, is left to the operation
+    /// strip. `branch` names what is rebased, `None` while HEAD is detached.
+    RebaseTodo {
+        rebase: InteractiveRebase,
+        branch: Option<String>,
+    },
+    /// Starts a bisect with `bad` marked bad — `None` for `HEAD` — and `good`
+    /// marked good; the terms are commit ids Git resolves again.
+    BisectStart {
+        bad: Option<CommitHash>,
+        good: Vec<CommitHash>,
+    },
+    /// Marks `oids` in the bisect in progress; the outcome says whether Git
+    /// found the first bad commit, or cannot.
+    BisectMark {
+        mark: Mark,
+        oids: Vec<CommitHash>,
     },
     /// Settles each unmerged path with `side`'s version — deleting the paths
     /// that side has no version of — and stages the result.
@@ -624,6 +651,10 @@ impl RefDialog {
             Self::Rebase(draft) => Some(draft.job()),
             Self::Pick(draft) => Some(draft.job()),
             Self::Reset(draft) => Some(draft.job()),
+            Self::RebaseTodo(draft) => Some(draft.job().map(|rebase| RefJob::RebaseTodo {
+                rebase,
+                branch: draft.branch.clone(),
+            })),
         }
     }
 
@@ -644,6 +675,7 @@ impl RefDialog {
             Self::Rebase(draft) => draft.error.as_deref(),
             Self::Pick(draft) => draft.error.as_deref(),
             Self::Reset(draft) => draft.error.as_deref(),
+            Self::RebaseTodo(draft) => draft.error.as_deref(),
             Self::TagDetails { details, .. } => match details {
                 Some(Err(error)) => Some(error),
                 _ => None,
@@ -668,6 +700,7 @@ impl RefDialog {
             Self::Rebase(draft) => draft.error = error,
             Self::Pick(draft) => draft.error = error,
             Self::Reset(draft) => draft.error = error,
+            Self::RebaseTodo(draft) => draft.set_error(error),
             Self::TagDetails { details, .. } => {
                 if let Some(error) = error {
                     *details = Some(Err(error));
